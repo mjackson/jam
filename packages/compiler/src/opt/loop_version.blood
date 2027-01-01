@@ -1693,14 +1693,274 @@ priv fn opt_lv_collect_rc_freed(f: SsaFunc, cfg: OptCfg) -> Set<u64> {
     freed
 }
 
+priv struct OptLvImmutCellInfo {
+    /// fn_id -> set of bb0 capture-param indices holding a globally immutable,
+    /// initialized-before-use heap Cell.
+    fn_caps: Map<u64, Set<u64>>
+    /// fn_id -> (bb0 capture-param index -> refined Proven TypedArray SsaTypedVal).
+    fn_cap_tv: Map<u64, Map<u64, SsaTypedVal>>
+}
+
+/// Find module-level heap Cells allocated in module init, written exactly once
+/// (never mutated anywhere else, no EvalDynamic), and initialized before any
+/// closure capturing them can escape or be called. Also recovers Proven
+/// TypedArray element types through `Narrow` for single-assigned cells.
+priv fn opt_lv_collect_immut_cell_info(m: SsaModule) -> OptLvImmutCellInfo {
+    let out = OptLvImmutCellInfo { fn_caps: Map.new(), fn_cap_tv: Map.new() }
+    let init_set: Set<u64> = Set.new()
+    for iid in m.module_init_fn_ids { init_set.insert(iid) }
+    if m.module_init_fn_id is .Some(iid) { init_set.insert(iid) }
+    if init_set.is_empty() { return out }
+
+    // Abort on any EvalDynamic across the module.
+    for f in m.functions {
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .EvalDynamic { .. } { return out }
+            }
+        }
+    }
+
+    // Track (init_fn_id, cell_val) -> single write info, and alias maps per init fn.
+    let cell_to_init: Map<u64, u64> = Map.new()
+    let init_fn_alias: Map<u64, Map<u64, u64>> = Map.new()
+    let poisoned_cells: Set<u64> = Set.new()
+    let cell_writes: Map<u64, u64> = Map.new()
+    let cell_write_tv: Map<u64, Option<SsaTypedVal>> = Map.new()
+    let fn_closures: Map<u64, Vec<(u64, Vec<u64>)>> = Map.new()
+    let fn_cap_seen: Map<u64, u64> = Map.new()
+    let poisoned_fns: Set<u64> = Set.new()
+
+    // First pass: record non-init closure captures and mark any CellSet inside non-init fns.
+    // Encode globally unique init cell keys as `(fi << 32) | val_id`.
+    let non_init_cap_cell_written = false
+    for f in m.functions {
+        if init_set.contains(f.id) { continue }
+        let local_param_slots: Set<u64> = Set.new()
+        let param_cells: Set<u64> = Set.new()
+        if !f.blocks.is_empty() && f.capture_count > 0u64 && f.capture_count <= f.blocks[0].params.len() {
+            let start = f.blocks[0].params.len() - f.capture_count
+            for pi in start..f.blocks[0].params.len() {
+                param_cells.insert(f.blocks[0].params[pi].val)
+            }
+        }
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .StoreLocal { slot, src } => {
+                        if param_cells.contains(src) { local_param_slots.insert(slot) }
+                    },
+                    .LoadLocal { dst, slot, .. } => {
+                        if local_param_slots.contains(slot) { param_cells.insert(dst) }
+                    },
+                    .CellSet { cell, .. } => {
+                        // Any mutation of a captured cell param poisons conservatism for that fn's callers.
+                        if param_cells.contains(cell) {
+                            non_init_cap_cell_written = true
+                        }
+                    },
+                    .MakeClosure { fn_id, .. } | .MakeAsyncFrame { fn_id, .. } => {
+                        poisoned_fns.insert(fn_id)
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    if non_init_cap_cell_written {
+        // Conservative: if any non-init function mutates a captured cell, fall back to
+        // checking per-function cell writes; bail fast for simplicity and soundness.
+        return out
+    }
+
+    for fi in 0..m.functions.len() {
+        let f = m.functions[fi]
+        if !init_set.contains(f.id) { continue }
+        let fi_tag = (fi + 1u64) << 32u64
+        let val_cell: Map<u64, u64> = Map.new()
+        let slot_cell: Map<u64, u64> = Map.new()
+        let bad_slots: Set<u64> = Set.new()
+        let val_tv: Map<u64, SsaTypedVal> = Map.new()
+        let val_narrow_src: Map<u64, u64> = Map.new()
+        let param_incoming: Map<u64, Vec<u64>> = Map.new()
+
+        for b in f.blocks {
+            for inst in b.insts {
+                if ssa_inst_def(inst) is .Some(d) {
+                    val_tv.insert(d, ssa_inst_typed_val(inst))
+                }
+                match inst {
+                    .Narrow { dst, src, .. } => {
+                        val_narrow_src.insert(dst, src)
+                    },
+                    .CellNew { dst, .. } => {
+                        let cid = fi_tag | dst
+                        val_cell.insert(dst, cid)
+                        cell_to_init.insert(cid, f.id)
+                    },
+                    .StoreLocal { slot, src } => {
+                        match val_cell.lookup(src) {
+                            .Some(cid) => {
+                                if slot_cell.lookup(slot) is .Some(prev) {
+                                    if prev != cid { bad_slots.insert(slot) }
+                                } else {
+                                    slot_cell.insert(slot, cid)
+                                }
+                            },
+                            .None => { bad_slots.insert(slot) },
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if b.term is .Br { target, args } {
+                for tb in f.blocks {
+                    if tb.id == target {
+                        let n = if args.len() < tb.params.len() { args.len() } else { tb.params.len() }
+                        for k in 0..n {
+                            let pv = tb.params[k].val
+                            let list = param_incoming.lookup(pv) ?? []
+                            list.push(args[k])
+                            param_incoming.insert(pv, move list)
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        // Record unique single-predecessor Br copies in `val_narrow_src` so cell-write
+        // TypedArray refinement follows inlined function return blocks (`bb5 -> bb13`).
+        for b in f.blocks {
+            for p in b.params {
+                if param_incoming.lookup(p.val) is .Some(list) && list.len() == 1u64 {
+                    val_narrow_src.insert(p.val, list[0])
+                }
+            }
+        }
+        // Propagate cell aliases through clean LoadLocals (fixed small pass).
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .LoadLocal { dst, slot, .. } {
+                    if !bad_slots.contains(slot) {
+                        if slot_cell.lookup(slot) is .Some(cid) {
+                            val_cell.insert(dst, cid)
+                        }
+                    }
+                }
+            }
+        }
+        init_fn_alias.insert(f.id, val_cell.clone())
+
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .CellSet { cell, val } => {
+                        if val_cell.lookup(cell) is .Some(cid) {
+                            let w = (cell_writes.lookup(cid) ?? 0u64) + 1u64
+                            cell_writes.insert(cid, w)
+                            if w > 1u64 {
+                                poisoned_cells.insert(cid)
+                            } else {
+                                // Resolve refined Proven TypedArray tv through Narrow chain.
+                                let cur = val
+                                let refined: Option<SsaTypedVal> = .None
+                                for _hop in 0..4 {
+                                    if val_tv.lookup(cur) is .Some(tv) {
+                                        if tv.prov == .Proven && opt_lv_is_typed_array_ty(tv.ty) {
+                                            refined = .Some(SsaTypedVal { ty: tv.ty, prov: .Proven, rc: .Owned })
+                                            break
+                                        }
+                                    }
+                                    if val_narrow_src.lookup(cur) is .Some(ns) {
+                                        cur = ns
+                                    } else {
+                                        break
+                                    }
+                                }
+                                cell_write_tv.insert(cid, refined)
+                            }
+                        }
+                    },
+                    .MakeClosure { fn_id, captures, .. } | .MakeAsyncFrame { fn_id, captures, .. } => {
+                        let cids: Vec<u64> = []
+                        for cv in captures {
+                            cids.push(val_cell.lookup(cv) ?? 0u64)
+                        }
+                        let list = fn_closures.lookup(fn_id) ?? []
+                        list.push((f.id, move cids))
+                        fn_closures.insert(fn_id, move list)
+                        fn_cap_seen.insert(fn_id, (fn_cap_seen.lookup(fn_id) ?? 0u64) + 1u64)
+                    },
+                    .CallDirect { args, .. } | .CallIndirect { args, .. } | .IntrinsicCall { args, .. } => {
+                        for a in args {
+                            if val_cell.lookup(a) is .Some(cid) { poisoned_cells.insert(cid) }
+                        }
+                    },
+                    .IcSet { val, .. } | .IcSetElem { val, .. } | .FieldSet { val, .. }
+                    | .ArrayPush { val, .. } | .ModuleSet { val, .. } => {
+                        if val_cell.lookup(val) is .Some(cid) { poisoned_cells.insert(cid) }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    // Build per-function immutable capture param sets and optional refined TypedArray tvs.
+    for f in m.functions {
+        if init_set.contains(f.id) || poisoned_fns.contains(f.id) || f.capture_count == 0u64 { continue }
+        let sites = fn_closures.lookup(f.id) ?? continue
+        if sites.len() != 1u64 { continue }
+        let (_, cids) = sites[0]
+        if cids.len() != f.capture_count { continue }
+        let cap_set: Set<u64> = Set.new()
+        let tv_map: Map<u64, SsaTypedVal> = Map.new()
+        for ci in 0..cids.len() {
+            let cid = cids[ci]
+            if cid == 0u64 || poisoned_cells.contains(cid) { continue }
+            if (cell_writes.lookup(cid) ?? 0u64) != 1u64 { continue }
+            cap_set.insert(ci)
+            if cell_write_tv.lookup(cid) is .Some(.Some(rtv)) {
+                tv_map.insert(ci, rtv)
+            }
+        }
+        if !cap_set.is_empty() {
+            out.fn_caps.insert(f.id, move cap_set)
+        }
+        if !tv_map.is_empty() {
+            out.fn_cap_tv.insert(f.id, move tv_map)
+        }
+    }
+    let _ = cell_to_init
+    let _ = init_fn_alias
+    out
+}
+
 priv fn opt_lv_collect_proven_cells(
     f: SsaFunc,
     cfg: OptCfg,
     lp: OptLvLoopInfo,
-) -> (Set<u64>, Set<u64>) {
-    // Only cells originating from a dominating outside `CellNew` are provably
-    // non-null initialized cells safe to read speculatively in a pre-header.
+    immut_cap_idxs: Set<u64>,
+    immut_cap_tv: Map<u64, SsaTypedVal>,
+) -> (Set<u64>, Set<u64>, Set<u64>, Set<u64>, Map<u64, SsaTypedVal>) {
+    // Only cells originating from a dominating outside `CellNew` or a globally
+    // immutable module-init capture parameter are safe to hoist to a pre-header.
     let proven_cells: Set<u64> = Set.new()
+    let immut_cells: Set<u64> = Set.new()
+    let immut_cell_tv: Map<u64, SsaTypedVal> = Map.new()
+    if !f.blocks.is_empty() && !immut_cap_idxs.is_empty() && f.capture_count <= f.blocks[0].params.len() {
+        let start = f.blocks[0].params.len() - f.capture_count
+        for ci in 0..f.capture_count {
+            if immut_cap_idxs.contains(ci) {
+                let pv = f.blocks[0].params[start + ci].val
+                proven_cells.insert(pv)
+                immut_cells.insert(pv)
+                if immut_cap_tv.lookup(ci) is .Some(rtv) {
+                    immut_cell_tv.insert(pv, rtv)
+                }
+            }
+        }
+    }
     for bi in 0..f.blocks.len() {
         if lp.body_set.contains(bi) || !cfg.reachable[bi] { continue }
         if !opt_cfg_dom_has(cfg, lp.header_idx, bi) { continue }
@@ -1712,6 +1972,9 @@ priv fn opt_lv_collect_proven_cells(
     }
     let saw_store: Set<u64> = Set.new()
     let non_cell_slot: Set<u64> = Set.new()
+    let non_immut_slot: Set<u64> = Set.new()
+    let slot_tv: Map<u64, SsaTypedVal> = Map.new()
+    let bad_slot_tv: Set<u64> = Set.new()
     for bi in 0..f.blocks.len() {
         if lp.body_set.contains(bi) || !cfg.reachable[bi] { continue }
         for inst in f.blocks[bi].insts {
@@ -1720,10 +1983,27 @@ priv fn opt_lv_collect_proven_cells(
                 if !proven_cells.contains(src) {
                     non_cell_slot.insert(slot)
                 }
+                if !immut_cells.contains(src) {
+                    non_immut_slot.insert(slot)
+                    bad_slot_tv.insert(slot)
+                } else {
+                    match immut_cell_tv.lookup(src) {
+                        .Some(rtv) => {
+                            if slot_tv.lookup(slot) is .Some(prev) {
+                                if prev.ty != rtv.ty { bad_slot_tv.insert(slot) }
+                            } else {
+                                slot_tv.insert(slot, rtv)
+                            }
+                        },
+                        .None => { bad_slot_tv.insert(slot) },
+                    }
+                }
             }
         }
     }
     let proven_cell_slots: Set<u64> = Set.new()
+    let immut_cell_slots: Set<u64> = Set.new()
+    let immut_slot_tv: Map<u64, SsaTypedVal> = Map.new()
     for bi in 0..f.blocks.len() {
         if lp.body_set.contains(bi) || !cfg.reachable[bi] { continue }
         if !opt_cfg_dom_has(cfg, lp.header_idx, bi) { continue }
@@ -1732,10 +2012,18 @@ priv fn opt_lv_collect_proven_cells(
                 if saw_store.contains(slot) && !non_cell_slot.contains(slot) && proven_cells.contains(src) {
                     proven_cell_slots.insert(slot)
                 }
+                if saw_store.contains(slot) && !non_immut_slot.contains(slot) && immut_cells.contains(src) {
+                    immut_cell_slots.insert(slot)
+                    if !bad_slot_tv.contains(slot) {
+                        if slot_tv.lookup(slot) is .Some(rtv) {
+                            immut_slot_tv.insert(slot, rtv)
+                        }
+                    }
+                }
             }
         }
     }
-    (move proven_cells, move proven_cell_slots)
+    (move proven_cells, move proven_cell_slots, move immut_cell_slots, move immut_cells, move immut_slot_tv)
 }
 
 priv fn opt_lv_hoist_invariants(
@@ -1744,6 +2032,7 @@ priv fn opt_lv_hoist_invariants(
     lp: OptLvLoopInfo,
     val_info: OptLvValInfo,
     immut_mod_bindings: Set<u64>,
+    immut_cell_info: OptLvImmutCellInfo,
     is_init_fn: bool,
     sum_db: SummaryDb,
     cat: IntrinsicCatalog,
@@ -1752,8 +2041,10 @@ priv fn opt_lv_hoist_invariants(
     if lp.has_unwind || is_init_fn || lp.header_idx == 0u64 {
         return false
     }
+    let fn_immut_caps = immut_cell_info.fn_caps.lookup(f.id) ?? Set.new()
+    let fn_immut_cap_tv = immut_cell_info.fn_cap_tv.lookup(f.id) ?? Map.new()
     let (has_mod_mut, has_cell_mut) = opt_lv_loop_mutation_flags(f, lp, val_info, sum_db, cat)
-    if has_mod_mut && has_cell_mut {
+    if has_mod_mut && has_cell_mut && fn_immut_caps.is_empty() {
         return false
     }
     let rc_freed = opt_lv_collect_rc_freed(f, cfg)
@@ -1772,12 +2063,14 @@ priv fn opt_lv_hoist_invariants(
             }
         }
     }
-    let (proven_cells, proven_cell_slots) = opt_lv_collect_proven_cells(f, cfg, lp)
+    let (proven_cells, proven_cell_slots, immut_cell_slots, immut_cells, immut_slot_tv) =
+        opt_lv_collect_proven_cells(f, cfg, lp, fn_immut_caps, fn_immut_cap_tv)
 
     let hoisted: Vec<SsaInst> = []
     let hoisted_vals: Set<u64> = Set.new()
+    let hoisted_immut_vals: Map<u64, Option<SsaTypedVal>> = Map.new()
     let cell_used_in_loop: Set<u64> = Set.new()
-    if !has_cell_mut {
+    if !has_cell_mut || !fn_immut_caps.is_empty() {
         for bi in lp.body_idxs {
             for inst in f.blocks[bi].insts {
                 if inst is .CellGet { cell, .. } {
@@ -1792,6 +2085,7 @@ priv fn opt_lv_hoist_invariants(
         let keep_insts: Vec<SsaInst> = []
         let changed_bb = false
         for inst in orig_insts {
+            let refined_tv_opt: Option<SsaTypedVal> = .None
             let can_hoist = match inst {
                 .ModuleGet { dst, binding_id, tv } => {
                     !has_mod_mut
@@ -1800,14 +2094,44 @@ priv fn opt_lv_hoist_invariants(
                         && !(loop_has_rc_free && tv.rc != .Unboxed)
                 },
                 .LoadLocal { dst, slot, .. } => {
-                    !has_cell_mut
+                    let ok_immut = immut_cell_slots.contains(slot)
+                    let ok_mut = !has_cell_mut && proven_cell_slots.contains(slot)
+                    if (ok_immut || ok_mut)
                         && cell_used_in_loop.contains(dst)
                         && !stored_in_loop.contains(slot)
                         && !rc_freed.contains(dst)
-                        && proven_cell_slots.contains(slot)
+                    {
+                        if ok_immut {
+                            hoisted_immut_vals.insert(dst, immut_slot_tv.lookup(slot))
+                        }
+                        true
+                    } else {
+                        false
+                    }
                 },
                 .CellGet { dst, cell, tv } => {
-                    if has_cell_mut || rc_freed.contains(dst) || (loop_has_rc_free && tv.rc != .Unboxed) {
+                    let is_immut = hoisted_immut_vals.contains(cell) || immut_cells.contains(cell)
+                    if rc_freed.contains(dst) || (loop_has_rc_free && tv.rc != .Unboxed) {
+                        false
+                    } else if is_immut {
+                        if hoisted_immut_vals.lookup(cell) is .Some(.Some(rtv)) {
+                            refined_tv_opt = .Some(rtv)
+                        } else if fn_immut_cap_tv.len() > 0u64 {
+                            // Direct capture-param CellGet (without LoadLocal) lookup.
+                            if !f.blocks.is_empty() && f.capture_count <= f.blocks[0].params.len() {
+                                let start = f.blocks[0].params.len() - f.capture_count
+                                for ci in 0..f.capture_count {
+                                    if f.blocks[0].params[start + ci].val == cell {
+                                        if fn_immut_cap_tv.lookup(ci) is .Some(rtv) {
+                                            refined_tv_opt = .Some(rtv)
+                                        }
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        true
+                    } else if has_cell_mut {
                         false
                     } else if hoisted_vals.contains(cell) {
                         true
@@ -1821,7 +2145,16 @@ priv fn opt_lv_hoist_invariants(
                 if ssa_inst_def(inst) is .Some(d) {
                     hoisted_vals.insert(d)
                 }
-                hoisted.push(inst.clone())
+                let final_inst: SsaInst = match inst {
+                    .CellGet { dst, cell, tv } => {
+                        match refined_tv_opt {
+                            .Some(rtv) => .CellGet { dst, cell, tv: rtv },
+                            .None => .CellGet { dst, cell, tv },
+                        }
+                    },
+                    _ => inst.clone(),
+                }
+                hoisted.push(final_inst)
                 changed_bb = true
             } else {
                 keep_insts.push(inst.clone())
@@ -1876,6 +2209,7 @@ pub fn opt_lv_module(m: SsaModule, sum_db: SummaryDb) -> (SsaModule, OptLvStats)
     let cat = build_intrinsic_catalog()
     let tbl = out.type_table
     let immut_mod_bindings = opt_lv_collect_immut_mod_bindings(out)
+    let immut_cell_info = opt_lv_collect_immut_cell_info(out)
     let init_fn_set: Set<u64> = Set.new()
     for iid in out.module_init_fn_ids {
         init_fn_set.insert(iid)
@@ -1897,7 +2231,7 @@ pub fn opt_lv_module(m: SsaModule, sum_db: SummaryDb) -> (SsaModule, OptLvStats)
         for _licm_round in 0..8 {
             let hoisted_round = false
             for lp in loops {
-                if opt_lv_hoist_invariants(mut f, cfg, lp, val_info, immut_mod_bindings, is_init_fn, sum_db, cat, mut stats) {
+                if opt_lv_hoist_invariants(mut f, cfg, lp, val_info, immut_mod_bindings, immut_cell_info, is_init_fn, sum_db, cat, mut stats) {
                     hoisted_in_fn = true
                     hoisted_round = true
                     cfg = opt_cfg_build(f)

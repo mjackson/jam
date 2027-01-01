@@ -334,6 +334,131 @@ priv fn ssa_emit_assign_from(mut out: str, mut st: SsaEmitFnState, dst: u64, llv
 
 // ---- Preemption poll (belt-and-suspenders timeout guard) ----
 
+/// Sound ECMA-262 `ToInt32` for unboxed scalar LLVM values (`i32`, `i1`, `double`).
+/// Fast path handles `[-2^31, 2^31-1]` via `fptosi` and `[0, 2^32-1]` via `fptoui`;
+/// cold slow path handles NaN/±Inf (`0`) and `|x| >= 2^32` via `fmod(trunc(x), 2^32)`.
+priv fn ssa_emit_to_int32(mut out: str, mut st: SsaEmitFnState, val_name: str, from_ty: str) -> str {
+    if from_ty == "i32" { return val_name.clone() }
+    if from_ty == "i1" { return ssa_ir_cvt(mut out, mut st, "b2i32", "zext i1", val_name, "i32") }
+    if from_ty != "double" { return ssa_emit_coerce(mut out, mut st, val_name, from_ty, "i32") }
+    let seq = st.tmp_seq; st.tmp_seq += 1
+    let seq_s = ssa_ir_u64_str(seq)
+    ssa_ir_tmpl_seq(
+        mut out,
+        "%ti_lo_~ = fcmp oge double `, -2147483648.0\n%ti_hi_~ = fcmp ole double `, 2147483647.0\n%ti_si_~ = and i1 %ti_lo_~, %ti_hi_~\n%ti_se_~ = call i1 @llvm.expect.i1(i1 %ti_si_~, i1 true)\nbr i1 %ti_se_~, label %ti_s_~, label %ti_uc_~\nti_s_~:\n%ti_sv_~ = fptosi double ` to i32\nbr label %ti_j_~\nti_uc_~:\n%ti_u0_~ = fcmp oge double `, 0.0\n%ti_u1_~ = fcmp olt double `, 4294967296.0\n%ti_ui_~ = and i1 %ti_u0_~, %ti_u1_~\n%ti_ue_~ = call i1 @llvm.expect.i1(i1 %ti_ui_~, i1 true)\nbr i1 %ti_ue_~, label %ti_u_~, label %ti_c_~\nti_u_~:\n%ti_uv_~ = fptoui double ` to i32\nbr label %ti_j_~\nti_c_~:\n%ti_ab_~ = call double @llvm.fabs.f64(double `)\n%ti_inf_~ = fcmp uge double %ti_ab_~, 0x7FF0000000000000\nbr i1 %ti_inf_~, label %ti_j_~, label %ti_m_~\nti_m_~:\n%ti_tr_~ = call double @llvm.trunc.f64(double `)\n",
+        seq_s, val_name, "", "",
+    )
+    st.cur_lbl = ssa_ir_lbl_seq("ti_m_", seq)
+    let fmod_fn = ssa_load_api_fn(mut out, mut st, HOST_API_F_FMOD_F64)
+    let rem = ssa_ir_call_f64_2(mut out, mut st, "ti_rm", fmod_fn, ssa_ir_lbl_seq("%ti_tr_", seq), "4294967296.0")
+    ssa_ir_tmpl_seq(
+        mut out,
+        "%ti_ng_~ = fcmp olt double `, 0.0\n%ti_pl_~ = fadd double `, 4294967296.0\n%ti_nn_~ = select i1 %ti_ng_~, double %ti_pl_~, double `\n%ti_mv_~ = fptoui double %ti_nn_~ to i32\nbr label %ti_j_~\nti_j_~:\n",
+        seq_s, rem, "", "",
+    )
+    st.cur_lbl = ssa_ir_lbl_seq("ti_j_", seq)
+    let res = ssa_next_tmp(mut st, "ti_r")
+    ssa_ir_tmpl_seq(
+        mut out,
+        "  ~ = phi i32 [ %ti_sv_`, %ti_s_` ], [ %ti_uv_`, %ti_u_` ], [ 0, %ti_c_` ], [ %ti_mv_`, %ti_m_` ]\n",
+        res, seq_s, "", "",
+    )
+    res
+}
+
+/// NanBox64 inline fast path for bitwise/shift ops when operands are `i64` / `i32` / `double`.
+/// Accepts both `JS_TAG_INT` and IEEE-754 `double` (using sound `ToInt32`); falls back on non-numbers.
+priv fn ssa_emit_binop_bitwise_nanbox(
+    mut out: str,
+    mut st: SsaEmitFnState,
+    dst: u64,
+    op: SsaBinOp,
+    ln: str,
+    lty: str,
+    rn: str,
+    rty: str,
+    dst_ty: str,
+) {
+    let seq = st.tmp_seq; st.tmp_seq += 1
+    let seq_s = ssa_ir_u64_str(seq)
+    let fast_lbl = ssa_ir_lbl_seq("bw_f_", seq)
+    let slow_lbl = ssa_ir_lbl_seq("bw_s_", seq)
+    let join_lbl = ssa_ir_lbl_seq("bw_j_", seq)
+    let ok_cond = "true"
+    let l_is_i = "false"
+    let r_is_i = "false"
+    if lty == "i64" {
+        let lh = ssa_ir_lshr48(mut out, mut st, "bw_lh", ln)
+        let (li_c, l_ok) = ssa_emit_is_num_tag(mut out, mut st, lh, "bw_li", "bw_lf", "bw_lo")
+        l_is_i = li_c
+        ok_cond = l_ok
+    }
+    if rty == "i64" {
+        let rh = ssa_ir_lshr48(mut out, mut st, "bw_rh", rn)
+        let (ri_c, r_ok) = ssa_emit_is_num_tag(mut out, mut st, rh, "bw_ri", "bw_rf", "bw_ro")
+        r_is_i = ri_c
+        ok_cond = if ok_cond == "true" { r_ok } else { ssa_ir_and1(mut out, mut st, "bw_bo", ok_cond, r_ok) }
+    }
+    ssa_ir_cond_br(mut out, ok_cond, fast_lbl, slow_lbl)
+    ssa_ir_label(mut out, fast_lbl); st.cur_lbl = fast_lbl.clone()
+    let li = if lty == "i64" {
+        let li_lbl = ssa_ir_lbl_seq("bw_ld_", seq)
+        let li_j = ssa_ir_lbl_seq("bw_lj_", seq)
+        let li_prev = st.cur_lbl.clone()
+        ssa_ir_cond_br(mut out, l_is_i, ssa_ir_lbl_seq("bw_l1_", seq), li_lbl)
+        ssa_ir_label(mut out, ssa_ir_lbl_seq("bw_l1_", seq))
+        let l_t = ssa_cvt_t64_32(mut out, mut st, "bw_lt", ln)
+        ssa_ir_br(mut out, li_j)
+        ssa_ir_label(mut out, li_lbl); st.cur_lbl = li_lbl.clone()
+        let l_fd = ssa_ir_cvt(mut out, mut st, "bw_lfd", "bitcast i64", ln, "double")
+        let l_fi = ssa_emit_to_int32(mut out, mut st, l_fd, "double")
+        let l_fend = st.cur_lbl.clone()
+        ssa_ir_br(mut out, li_j)
+        ssa_ir_label(mut out, li_j); st.cur_lbl = li_j.clone()
+        let _ = li_prev
+        ssa_ir_phi2_t(mut out, mut st, "bw_lv", "i32", l_t, ssa_ir_lbl_seq("bw_l1_", seq), l_fi, l_fend)
+    } else {
+        ssa_emit_to_int32(mut out, mut st, ln, lty)
+    }
+    let ri_raw = if rty == "i64" {
+        let ri_lbl = ssa_ir_lbl_seq("bw_rd_", seq)
+        let ri_j = ssa_ir_lbl_seq("bw_rj_", seq)
+        ssa_ir_cond_br(mut out, r_is_i, ssa_ir_lbl_seq("bw_r1_", seq), ri_lbl)
+        ssa_ir_label(mut out, ssa_ir_lbl_seq("bw_r1_", seq))
+        let r_t = ssa_cvt_t64_32(mut out, mut st, "bw_rt", rn)
+        ssa_ir_br(mut out, ri_j)
+        ssa_ir_label(mut out, ri_lbl); st.cur_lbl = ri_lbl.clone()
+        let r_fd = ssa_ir_cvt(mut out, mut st, "bw_rfd", "bitcast i64", rn, "double")
+        let r_fi = ssa_emit_to_int32(mut out, mut st, r_fd, "double")
+        let r_fend = st.cur_lbl.clone()
+        ssa_ir_br(mut out, ri_j)
+        ssa_ir_label(mut out, ri_j); st.cur_lbl = ri_j.clone()
+        ssa_ir_phi2_t(mut out, mut st, "bw_rv", "i32", r_t, ssa_ir_lbl_seq("bw_r1_", seq), r_fi, r_fend)
+    } else {
+        ssa_emit_to_int32(mut out, mut st, rn, rty)
+    }
+    let ri = if op is .Shl | .Shr | .UShr {
+        ssa_ir_bop(mut out, mut st, "bw_sm", "and i32", ri_raw, "31")
+    } else { ri_raw }
+    let mnem = match op {
+        .BitAnd => "and i32", .BitOr => "or i32", .BitXor => "xor i32",
+        .Shl => "shl i32", .Shr => "ashr i32", _ => "lshr i32",
+    }
+    let rv = ssa_ir_bop(mut out, mut st, "bw_op", mnem, li, ri)
+    let fast_val = if op == .UShr {
+        let neg = ssa_icmp(mut out, mut st, "bw_un", "slt", "i32", rv, "0")
+        let iz = ssa_ir_nanbox_i32(mut out, mut st, "bw_uz", "bw_ui", rv)
+        let ud = ssa_ir_cvt(mut out, mut st, "bw_ud", "uitofp i32", rv, "double")
+        let uf = ssa_ir_cvt(mut out, mut st, "bw_uf", "bitcast double", ud, "i64")
+        ssa_ir_sel(mut out, mut st, "bw_ub", neg, "i64", uf, iz)
+    } else {
+        ssa_ir_nanbox_i32(mut out, mut st, "bw_z", "bw_bx", rv)
+    }
+    let fast_end = st.cur_lbl.clone()
+    let _ = seq_s
+    ssa_emit_binop_slow_join(mut out, mut st, dst, dst_ty, op, slow_lbl, join_lbl, fast_val, fast_end, ln, lty, rn, rty, "bw_m")
+}
+
 priv fn ssa_emit_check_interrupt(mut out: str, mut st: SsaEmitFnState) {
     let fptr = if !st.intr_ptr.is_empty() {
         st.intr_ptr.clone()
@@ -412,8 +537,8 @@ priv fn ssa_emit_binop_unboxed(
                 ssa_ir_assign_binop_dst(mut out, dst, mnem, ln, rn)
                 return true
             }
-            let li = ssa_emit_coerce(mut out, mut st, ln, lty, "i32")
-            let ri_raw = ssa_emit_coerce(mut out, mut st, rn, rty, "i32")
+            let li = ssa_emit_to_int32(mut out, mut st, ln, lty)
+            let ri_raw = ssa_emit_to_int32(mut out, mut st, rn, rty)
             let ri = if op == .Shl || op == .Shr || op == .UShr {
                 ssa_ir_bop(mut out, mut st, "sh_m", "and i32", ri_raw, "31")
             } else { ri_raw }
@@ -884,6 +1009,15 @@ priv fn ssa_emit_binop(
         ssa_emit_binop_num_nanbox(mut out, mut st, dst, op, ln, rn, dst_ty)
         return
     }
+    let is_bw_op = op is .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr
+    if st.rep == .NanBox64 && is_bw_op
+        && (lty == "i64" || lty == "i32" || lty == "double")
+        && (rty == "i64" || rty == "i32" || rty == "double")
+        && (lty == "i64" || rty == "i64")
+    {
+        ssa_emit_binop_bitwise_nanbox(mut out, mut st, dst, op, ln, lty, rn, rty, dst_ty)
+        return
+    }
     let l_is_i32 = lty == "i32"
     let r_is_i32 = rty == "i32"
     if st.rep == .NanBox64 && (lty == "i64" || l_is_i32) && (rty == "i64" || r_is_i32) && (lty == "i64" || rty == "i64")
@@ -1022,7 +1156,7 @@ priv fn ssa_emit_unop(
             },
             .BitNot => {
                 if dst_ty == "i32" && (sty == "i32" || sty == "double") {
-                    let i = ssa_emit_coerce(mut out, mut st, sn, sty, "i32")
+                    let i = ssa_emit_to_int32(mut out, mut st, sn, sty)
                     ssa_ir_ln4(mut out, ssa_ir_val_name(dst), " = xor i32 ", i, ", -1")
                     return
                 }
