@@ -1057,6 +1057,398 @@ priv fn aopt_prim_guard(ty: SsaType) -> Option<(SsaGuardKind, SsaType)> {
     }
 }
 
+/// Eliminate redundant `BoxJsVal`/`UnboxJsVal` round-trips for `mem2reg`-promoted
+/// unboxed scalar SSA values across `Await`/`Yield`/`YieldStar` suspension boundaries,
+/// and materialize typed raw coroutine frame slots for non-const unboxed scalar SSA
+/// values live across suspension points.
+priv fn aopt_unbox_promoted_across_suspend(
+    tbl: SsaTypeTable,
+    mut f: SsaFunc,
+    mut stats: OptAsyncStats,
+) {
+    if !(f.is_async || f.is_generator || aopt_has_any_suspend(f)) || f.blocks.is_empty() {
+        return
+    }
+    let cfg = opt_cfg_build(f)
+    let val_tv: Map<u64, SsaTypedVal> = Map.new()
+    let box_src: Map<u64, u64> = Map.new()
+    let narrow_src: Map<u64, u64> = Map.new()
+    let def_bb: Map<u64, u64> = Map.new()
+    let is_const_or_load: Set<u64> = Set.new()
+    let rc_or_cond: Set<u64> = Set.new()
+
+    for bi in 0..f.blocks.len() {
+        if !cfg.reachable[bi] { continue }
+        for p in f.blocks[bi].params {
+            val_tv.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+            def_bb.insert(p.val, bi)
+        }
+        for inst in f.blocks[bi].insts {
+            if ssa_inst_def(inst) is .Some(d) {
+                val_tv.insert(d, ssa_inst_typed_val(inst))
+                def_bb.insert(d, bi)
+            }
+            match inst {
+                .BoxJsVal { dst, src } => { box_src.insert(dst, src) },
+                .Narrow { dst, src, .. } => { narrow_src.insert(dst, src) },
+                .ConstUndef { dst }
+                | .ConstNull { dst }
+                | .ConstBool { dst, .. }
+                | .ConstI32 { dst, .. }
+                | .ConstF64 { dst, .. }
+                | .LoadLocal { dst, .. } => { is_const_or_load.insert(dst) },
+                .RcDup { src, .. } | .RcFree { src } => { rc_or_cond.insert(src) },
+                _ => {},
+            }
+        }
+        if f.blocks[bi].term is .Invoke { dst, tv, .. } {
+            val_tv.insert(dst, tv)
+            def_bb.insert(dst, bi)
+        }
+        if f.blocks[bi].term is .CondBr { cond, .. } {
+            rc_or_cond.insert(cond)
+        }
+    }
+
+    // 1. Strip dominated BoxJsVal -> UnboxJsVal round-trips on unboxed scalars.
+    let val_repl: Map<u64, u64> = Map.new()
+    let dead_unboxes: Set<u64> = Set.new()
+    let dead_boxes: Set<u64> = Set.new()
+    for bi in 0..f.blocks.len() {
+        if !cfg.reachable[bi] { continue }
+        for inst in f.blocks[bi].insts {
+            if inst is .UnboxJsVal { dst, src, guard: _, tv } {
+                let (eff_src, unwrapped) = aopt_unwrap_box(box_src, src)
+                if !unwrapped { continue }
+                let etv = match val_tv.lookup(eff_src) {
+                    .Some(t) => t,
+                    .None => continue,
+                }
+                let edb = match def_bb.lookup(eff_src) {
+                    .Some(b) => b,
+                    .None => continue,
+                }
+                if etv.prov == .Proven
+                    && etv.rc == .Unboxed
+                    && ssa_type_is_unboxed_scalar(etv.ty)
+                    && etv.ty != .Never
+                    && tv.rc == .Unboxed
+                    && etv.ty == tv.ty
+                    && opt_cfg_dom_has(cfg, bi, edb)
+                    && !(rc_or_cond.contains(dst) && etv.ty != .Bool)
+                {
+                    let _ = tbl
+                    val_repl.insert(dst, eff_src)
+                    dead_unboxes.insert(dst)
+                    dead_boxes.insert(src)
+                    stats.box_unbox_pairs_elided += 1
+                }
+            }
+        }
+    }
+    if !val_repl.is_empty() {
+        aopt_apply_unbox_repl(mut f, val_repl, dead_unboxes)
+    }
+    if !dead_boxes.is_empty() {
+        aopt_sweep_dead_boxes(mut f, dead_boxes)
+    }
+
+    // 2. Identify non-const, non-LoadLocal proven unboxed scalar SSA values live across
+    //    an Await/Yield/YieldStar suspension point and assign them typed raw coroutine frame slots.
+    let n = f.blocks.len()
+    let all_vals: Vec<u64> = []
+    let val_to_idx: Map<u64, u64> = Map.new()
+    for bi in 0..n {
+        if !cfg.reachable[bi] { continue }
+        for p in f.blocks[bi].params {
+            if !val_to_idx.contains(p.val) {
+                val_to_idx.insert(p.val, all_vals.len())
+                all_vals.push(p.val)
+            }
+        }
+        for inst in f.blocks[bi].insts {
+            if ssa_inst_def(inst) is .Some(d) {
+                if !val_to_idx.contains(d) {
+                    val_to_idx.insert(d, all_vals.len())
+                    all_vals.push(d)
+                }
+            }
+        }
+    }
+    let n_vals = all_vals.len()
+    if n_vals == 0u64 { return }
+
+    let (_, succs) = aopt_build_bb_maps(f)
+    let live_in: Vec<Set<u64>> = []
+    let live_out: Vec<Set<u64>> = []
+    for _ in 0..n {
+        live_in.push(Set.new())
+        live_out.push(Set.new())
+    }
+    let iter: u64 = 0u64
+    let changed = true
+    while changed && iter < 32u64 {
+        changed = false
+        iter += 1u64
+        let bi = n
+        while bi > 0u64 {
+            bi -= 1u64
+            if !cfg.reachable[bi] { continue }
+            let lo: Set<u64> = Set.new()
+            for s in succs[bi] {
+                if s < n && cfg.reachable[s] {
+                    for v in all_vals {
+                        if live_in[s].contains(v) { lo.insert(v) }
+                    }
+                }
+            }
+            let cur = lo.clone()
+            let tuses: Vec<u64> = []
+            ssa_term_uses(f.blocks[bi].term, mut tuses)
+            for u in tuses { cur.insert(u) }
+            let ii = f.blocks[bi].insts.len()
+            while ii > 0u64 {
+                ii -= 1u64
+                let inst = f.blocks[bi].insts[ii]
+                if ssa_inst_def(inst) is .Some(d) { cur.remove(d) }
+                let uses: Vec<u64> = []
+                ssa_inst_uses(inst, mut uses)
+                for u in uses { cur.insert(u) }
+            }
+            for p in f.blocks[bi].params { cur.remove(p.val) }
+            let lo_diff = false
+            for v in all_vals {
+                if lo.contains(v) != live_out[bi].contains(v) { lo_diff = true; break }
+            }
+            let li_diff = false
+            for v in all_vals {
+                if cur.contains(v) != live_in[bi].contains(v) { li_diff = true; break }
+            }
+            if lo_diff || li_diff {
+                live_out[bi] = move lo
+                live_in[bi] = move cur
+                changed = true
+            }
+        }
+    }
+    if changed { return }
+
+    let crossed: Set<u64> = Set.new()
+    for bi in 0..n {
+        if !cfg.reachable[bi] { continue }
+        let cur = live_out[bi].clone()
+        let tuses: Vec<u64> = []
+        ssa_term_uses(f.blocks[bi].term, mut tuses)
+        for u in tuses { cur.insert(u) }
+        let ii = f.blocks[bi].insts.len()
+        while ii > 0u64 {
+            ii -= 1u64
+            let inst = f.blocks[bi].insts[ii]
+            if aopt_is_suspend(inst) {
+                for v in all_vals {
+                    if cur.contains(v) { crossed.insert(v) }
+                }
+            }
+            if ssa_inst_def(inst) is .Some(d) { cur.remove(d) }
+            let uses: Vec<u64> = []
+            ssa_inst_uses(inst, mut uses)
+            for u in uses { cur.insert(u) }
+        }
+    }
+    if crossed.is_empty() { return }
+
+    // Count unboxed scalar SSA values crossing suspension points (excluding entry params,
+    // constants, existing LoadLocals, and values passed to RcDup/RcFree).
+    let promote_vals: Set<u64> = Set.new()
+    let promote_list: Vec<u64> = []
+    let promote_slot: Map<u64, u64> = Map.new()
+    let promote_tv: Map<u64, SsaTypedVal> = Map.new()
+    let entry_params: Set<u64> = Set.new()
+    if !f.blocks.is_empty() {
+        for p in f.blocks[0].params { entry_params.insert(p.val) }
+    }
+    let val_is_unbox_guard_src: Set<u64> = Set.new()
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .Narrow { src, guard, .. } | .UnboxJsVal { src, guard, .. } => {
+                    val_is_unbox_guard_src.insert(src)
+                    if guard is .Some(g) { val_is_unbox_guard_src.insert(g) }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    for v in all_vals {
+        if !crossed.contains(v) || is_const_or_load.contains(v) || entry_params.contains(v) {
+            continue
+        }
+        if rc_or_cond.contains(v) || val_is_unbox_guard_src.contains(v) {
+            continue
+        }
+        let tv = match val_tv.lookup(v) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        if tv.prov == .Proven && tv.rc == .Unboxed && ssa_type_is_unboxed_scalar(tv.ty) && tv.ty != .Never {
+            // Only promote non-entry defs inside blocks without unwind predecessors so
+            // reload slots are strictly dominated and definitely initialized before suspend.
+            let dbi = match def_bb.lookup(v) {
+                .Some(b) => b,
+                .None => continue,
+            }
+            if cfg.in_unwind_region[dbi] { continue }
+            let sl = f.locals.len()
+            f.locals.push(SsaLocal {
+                name: "__async_unboxed",
+                ty: tv.ty,
+                prov: .Proven,
+                rc: .Unboxed,
+                tier: .Stack,
+                is_param: false,
+            })
+            promote_vals.insert(v)
+            promote_list.push(v)
+            promote_slot.insert(v, sl)
+            promote_tv.insert(v, tv)
+            stats.frame_locals_unboxed += 1
+        }
+    }
+    if promote_vals.is_empty() { return }
+
+    // Materialize StoreLocal right after definition and LoadLocal right before uses
+    // that occur after a suspend point in the same or successor blocks.
+    let susp_reach: Vec<bool> = []
+    for _ in 0..n { susp_reach.push(false) }
+    let work: Vec<u64> = []
+    for bi in 0..n {
+        if !cfg.reachable[bi] { continue }
+        let has_s = false
+        for inst in f.blocks[bi].insts {
+            if aopt_is_suspend(inst) { has_s = true; break }
+        }
+        if has_s {
+            for s in succs[bi] {
+                if s < n && cfg.reachable[s] && !susp_reach[s] {
+                    susp_reach[s] = true
+                    work.push(s)
+                }
+            }
+        }
+    }
+    while !work.is_empty() {
+        let u = work.pop() ?? 0u64
+        for s in succs[u] {
+            if s < n && cfg.reachable[s] && !susp_reach[s] {
+                susp_reach[s] = true
+                work.push(s)
+            }
+        }
+    }
+
+    for bi in 0..n {
+        if !cfg.reachable[bi] { continue }
+        let new_insts: Vec<SsaInst> = []
+        // Store promoted block params at block entry.
+        for p in f.blocks[bi].params {
+            if promote_vals.contains(p.val) {
+                if promote_slot.lookup(p.val) is .Some(sl) {
+                    new_insts.push(.StoreLocal { slot: sl, src: p.val })
+                }
+            }
+        }
+        let saw_susp = susp_reach[bi]
+        let reloaded_here: Map<u64, u64> = Map.new()
+        let stored_before_susp: Set<u64> = Set.new()
+        for p in f.blocks[bi].params {
+            if promote_vals.contains(p.val) {
+                stored_before_susp.insert(p.val)
+            }
+        }
+        let stored_since_susp: Set<u64> = Set.new()
+        for inst in f.blocks[bi].insts {
+            if aopt_is_suspend(inst) {
+                saw_susp = true
+                reloaded_here = Map.new()
+                for sv in promote_list {
+                    if stored_since_susp.contains(sv) {
+                        stored_before_susp.insert(sv)
+                    }
+                }
+                stored_since_susp = Set.new()
+                new_insts.push(inst.clone())
+                continue
+            }
+            if saw_susp {
+                let uses: Vec<u64> = []
+                ssa_inst_uses(inst, mut uses)
+                let rw: Map<u64, u64> = Map.new()
+                for u in uses {
+                    let cross_bb = (def_bb.lookup(u) ?? bi) != bi
+                    let same_bb_crossed = !cross_bb && stored_before_susp.contains(u) && !stored_since_susp.contains(u)
+                    if promote_vals.contains(u) && (cross_bb || same_bb_crossed) {
+                        if reloaded_here.lookup(u) is .Some(lv) {
+                            rw.insert(u, lv)
+                        } else if promote_slot.lookup(u) is .Some(sl) {
+                            if promote_tv.lookup(u) is .Some(ptv) {
+                                let lv = ssa_alloc_val(mut f)
+                                new_insts.push(.LoadLocal { dst: lv, slot: sl, tv: ptv })
+                                reloaded_here.insert(u, lv)
+                                rw.insert(u, lv)
+                            }
+                        }
+                    }
+                }
+                if rw.is_empty() {
+                    new_insts.push(inst.clone())
+                } else {
+                    new_insts.push(aopt_rw_inst(inst, rw))
+                }
+            } else {
+                new_insts.push(inst.clone())
+            }
+            if ssa_inst_def(inst) is .Some(d) {
+                if promote_vals.contains(d) {
+                    if promote_slot.lookup(d) is .Some(sl) {
+                        new_insts.push(.StoreLocal { slot: sl, src: d })
+                        if saw_susp {
+                            stored_since_susp.insert(d)
+                        } else {
+                            stored_before_susp.insert(d)
+                        }
+                    }
+                }
+            }
+        }
+        if saw_susp {
+            let tuses: Vec<u64> = []
+            ssa_term_uses(f.blocks[bi].term, mut tuses)
+            let rw: Map<u64, u64> = Map.new()
+            for u in tuses {
+                let cross_bb = (def_bb.lookup(u) ?? bi) != bi
+                let same_bb_crossed = !cross_bb && stored_before_susp.contains(u) && !stored_since_susp.contains(u)
+                if promote_vals.contains(u) && (cross_bb || same_bb_crossed) {
+                    if reloaded_here.lookup(u) is .Some(lv) {
+                        rw.insert(u, lv)
+                    } else if promote_slot.lookup(u) is .Some(sl) {
+                        if promote_tv.lookup(u) is .Some(ptv) {
+                            let lv = ssa_alloc_val(mut f)
+                            new_insts.push(.LoadLocal { dst: lv, slot: sl, tv: ptv })
+                            reloaded_here.insert(u, lv)
+                            rw.insert(u, lv)
+                        }
+                    }
+                }
+            }
+            if !rw.is_empty() {
+                f.blocks[bi].term = aopt_rw_term(f.blocks[bi].term.clone(), rw)
+            }
+        }
+        f.blocks[bi].insts = move new_insts
+    }
+}
+
 priv fn aopt_pick_dynamic_guard(tbl: SsaTypeTable, ty: SsaType) -> Option<(SsaGuardKind, SsaType)> {
     match ty {
         .Dynamic => .Some((.IsF64, .F64)),
@@ -1073,6 +1465,29 @@ priv fn aopt_pick_dynamic_guard(tbl: SsaTypeTable, ty: SsaType) -> Option<(SsaGu
         },
         _ => aopt_prim_guard(ty),
     }
+}
+
+/// Infer a tighter primitive guard kind for a `Dynamic` value traceable through
+/// `BoxJsVal` / `Narrow` to a proven primitive type (falling back to `.IsF64`).
+priv fn aopt_infer_dynamic_guard(
+    tbl: SsaTypeTable,
+    box_src: Map<u64, u64>,
+    narrow_src: Map<u64, u64>,
+    val_tv: Map<u64, SsaTypedVal>,
+    src: u64,
+    ty: SsaType,
+) -> Option<(SsaGuardKind, SsaType)> {
+    if ty == .Dynamic {
+        let orig = aopt_trace_origin(box_src, narrow_src, src)
+        if orig != src {
+            if val_tv.lookup(orig) is .Some(otv) && otv.prov == .Proven {
+                if aopt_prim_guard(otv.ty) is .Some(pair) {
+                    return .Some(pair)
+                }
+            }
+        }
+    }
+    aopt_pick_dynamic_guard(tbl, ty)
 }
 
 priv fn aopt_opt_settled_awaits(tbl: SsaTypeTable, mut f: SsaFunc, mut stats: OptAsyncStats) {
@@ -1176,7 +1591,7 @@ priv fn aopt_opt_settled_awaits(tbl: SsaTypeTable, mut f: SsaFunc, mut stats: Op
                     }
 
                     // Case 2: Dynamic / Hinted / Union-with-primitive -> guarded settled fast path.
-                    if aopt_pick_dynamic_guard(tbl, stv.ty) is .Some((gkind, gty)) {
+                    if aopt_infer_dynamic_guard(tbl, box_src, narrow_src, val_tv, src, stv.ty) is .Some((gkind, gty)) {
                         let g_rc: RcOwnership = if ssa_type_is_unboxed_scalar(gty) { .Unboxed } else { stv.rc }
                         let gtv = SsaTypedVal { ty: gty, prov: .Proven, rc: g_rc }
                         let need_box = tv.ty == .Dynamic && tv.prov == .Dynamic && tv.rc == .Owned && ssa_type_is_unboxed_scalar(gty)
@@ -1366,12 +1781,34 @@ priv fn aopt_compute_sync_await_eligible_fns(m: SsaModule) -> Set<u64> {
             for ii in 0..b.insts.len() {
                 if b.insts[ii] is .CallDirect { dst, fn_id, .. } {
                     fn_call_count.insert(fn_id, (fn_call_count.lookup(fn_id) ?? 0u64) + 1u64)
-                    let is_imm_await = (uses.lookup(dst) ?? 0u64) == 1u64
-                        && (ii + 1u64) < b.insts.len()
-                        && (match b.insts[ii + 1u64] {
-                            .Await { src, .. } => src == dst,
-                            _ => false,
-                        })
+                    // Allow immediate Await in same block OR single-use forwarding through
+                    // Narrow/BoxJsVal/RcDup to an Await in the same block.
+                    let is_imm_await = false
+                    if (uses.lookup(dst) ?? 0u64) == 1u64 {
+                        let cur = dst
+                        let scan = ii + 1u64
+                        let hops: u64 = 0u64
+                        while scan < b.insts.len() && hops < 4u64 {
+                            match b.insts[scan] {
+                                .Await { src, .. } if src == cur => {
+                                    is_imm_await = true
+                                    break
+                                },
+                                .Narrow { dst: nd, src, .. }
+                                | .BoxJsVal { dst: nd, src }
+                                | .RcDup { dst: nd, src } => {
+                                    if src == cur && (uses.lookup(nd) ?? 0u64) == 1u64 {
+                                        cur = nd
+                                        hops += 1u64
+                                        scan += 1u64
+                                    } else {
+                                        break
+                                    }
+                                },
+                                _ => break,
+                            }
+                        }
+                    }
                     if !is_imm_await {
                         bad_call.insert(fn_id)
                     } else {
@@ -1445,6 +1882,7 @@ pub fn opt_async_opt_module_with_opts(
         aopt_prune_dead_awaits(mut fn_item)
         aopt_tier_async_frames(mut fn_item, esc_db, mut stats)
         aopt_unbox_frame_locals(mut out.type_table, mut fn_item, esc_db, mut stats)
+        aopt_unbox_promoted_across_suspend(out.type_table, mut fn_item, mut stats)
         if opts.allow_sync_settled_await {
             if !opts.require_non_escaping_context || eligible_fns.contains(fn_item.id) {
                 aopt_opt_settled_awaits(out.type_table, mut fn_item, mut stats)

@@ -1109,3 +1109,143 @@ test "opt_inline_devirtualizes_closure_with_captures" {
     opt_inline_t_assert_valid(out)
     assert(stats.devirtualized_calls >= 1u64)
 }
+
+test "opt_inline_capture_propagated_module_helper_and_dead_capture_prune" {
+    let src = "function roleTier(role: string): string { switch (role) { case \"admin\": return \"privileged\"; case \"ops\": case \"sre\": return \"elevated\"; default: return \"standard\"; } }\nexport default { async fetch(req: Request): Promise<Response> { const u = new URL(req.url, \"http://localhost\"); const role = u.searchParams.get(\"role\") ?? \"guest\"; const rawSegs = u.pathname.split(\"/\"); const segs: string[] = []; const lens: number[] = []; for (const s of rawSegs) { if (s.length > 0) { segs.push(s.toLowerCase()); lens.push(s.length); } } let total = 0; for (const n of lens) { total += n; } const reply = { version: \"v1\", role, tier: roleTier(role), count: segs.length, segs, total }; return new Response(JSON.stringify(reply), { status: 200, headers: { \"content-type\": \"application/json; charset=utf-8\" } }); } };\n"
+    let (sc, _) = compile_source_scorecard("/inline_cap_helper.ts", src, OptPipelineConfig { opt_level: 3u8, verify_each_pass: true })?
+    assert(sc.opt.verify_errors == 0u64)
+    assert(sc.opt.inline.devirtualized_calls >= 1u64)
+    assert(sc.opt.inline.inlined_calls >= 1u64)
+    assert(sc.opt.inline.closures_scalarized >= 1u64)
+}
+
+test "opt_inline_cost_model_loop_budget_and_closure_scalarization" {
+    let m = SsaModule { file_name: "/opt_inline_cost_model.ts" }
+    m.entry_fn_id = .Some(0u64)
+    let i32_tv = opt_inline_t_i32_tv()
+    let dyn_tv = opt_inline_t_dyn_tv()
+
+    // fn 1: 45-inst helper (> 32 base cutoff, <= 96 loop budget).
+    // Called inside a loop AND outside a loop -> only loop-interior call would pass
+    // base cost model, and here called twice so it is NOT single-use!
+    let mid = opt_inline_t_make_fn(1u64, "mid", 1u64, .I32, .Proven, .Unboxed)
+    let mb = ssa_add_block(mut mid, "entry")
+    let mp = ssa_alloc_val(mut mid)
+    mid.blocks[mb].params.push(SsaBlockParam { val: mp, ty: .I32, prov: .Proven, rc: .Unboxed })
+    let acc = mp
+    for _i in 0..22 {
+        let c = ssa_alloc_val(mut mid)
+        let n = ssa_alloc_val(mut mid)
+        mid.blocks[mb].insts.push(.ConstI32 { dst: c, val: 1 })
+        mid.blocks[mb].insts.push(.BinOp { dst: n, op: .Add, lhs: acc, rhs: c, tv: i32_tv })
+        acc = n
+    }
+    mid.blocks[mb].term = .Ret { val: .Some(acc) }
+
+    // fn 0: cold call in bb0 (must stay CallDirect), hot call inside loop bb1 (must inline).
+    let main = opt_inline_t_make_fn(0u64, "main", 1u64, .I32, .Proven, .Unboxed)
+    let b0 = ssa_add_block(mut main, "entry")
+    let b1 = ssa_add_block(mut main, "loop")
+    let b2 = ssa_add_block(mut main, "exit")
+    let cond = ssa_alloc_val(mut main)
+    main.blocks[b0].params.push(SsaBlockParam { val: cond, ty: .Bool, prov: .Proven, rc: .Unboxed })
+    let k0 = ssa_alloc_val(mut main)
+    let cold_r = ssa_alloc_val(mut main)
+    main.blocks[b0].insts.push(.ConstI32 { dst: k0, val: 0 })
+    main.blocks[b0].insts.push(.CallDirect { dst: cold_r, fn_id: 1u64, args: [k0], tv: i32_tv })
+    main.blocks[b0].term = .Br { target: b1, args: [cold_r] }
+
+    let lv = ssa_alloc_val(mut main)
+    let hot_r = ssa_alloc_val(mut main)
+    main.blocks[b1].params.push(SsaBlockParam { val: lv, ty: .I32, prov: .Proven, rc: .Unboxed })
+    main.blocks[b1].insts.push(.CallDirect { dst: hot_r, fn_id: 1u64, args: [lv], tv: i32_tv })
+    main.blocks[b1].term = .CondBr { cond, then_bb: b1, then_args: [hot_r], else_bb: b2, else_args: [hot_r] }
+
+    let ev = ssa_alloc_val(mut main)
+    main.blocks[b2].params.push(SsaBlockParam { val: ev, ty: .I32, prov: .Proven, rc: .Unboxed })
+    main.blocks[b2].term = .Ret { val: .Some(ev) }
+
+    // fn 2: capturing closure invoked via callback wrapper fn 3, mutating Cell!
+    let cb = opt_inline_t_make_fn(2u64, "cb", 2u64, .Dynamic, .Dynamic, .Owned)
+    cb.js_param_count = 1u64
+    cb.capture_count = 1u64
+    let cb0 = ssa_add_block(mut cb, "entry")
+    let cb_x = ssa_alloc_val(mut cb)
+    let cb_cell = ssa_alloc_val(mut cb)
+    cb.blocks[cb0].params.push(SsaBlockParam { val: cb_x, ty: .Dynamic, prov: .Dynamic, rc: .Owned })
+    cb.blocks[cb0].params.push(SsaBlockParam { val: cb_cell, ty: .Dynamic, prov: .Dynamic, rc: .Owned })
+    cb.blocks[cb0].insts.push(.CellSet { cell: cb_cell, val: cb_x })
+    cb.blocks[cb0].term = .Ret { val: .Some(cb_x) }
+
+    // fn 3: callback wrapper taking (f, x) -> CallIndirect(f, undef, [x]).
+    let apply = opt_inline_t_make_fn(3u64, "apply", 2u64, .Dynamic, .Dynamic, .Owned)
+    let ap0 = ssa_add_block(mut apply, "entry")
+    let ap_f = ssa_alloc_val(mut apply)
+    let ap_x = ssa_alloc_val(mut apply)
+    let ap_u = ssa_alloc_val(mut apply)
+    let ap_r = ssa_alloc_val(mut apply)
+    apply.blocks[ap0].params.push(SsaBlockParam { val: ap_f, ty: .Dynamic, prov: .Dynamic, rc: .Owned })
+    apply.blocks[ap0].params.push(SsaBlockParam { val: ap_x, ty: .Dynamic, prov: .Dynamic, rc: .Owned })
+    apply.blocks[ap0].insts.push(.ConstUndef { dst: ap_u })
+    apply.blocks[ap0].insts.push(.CallIndirect { dst: ap_r, callee: ap_f, this_val: ap_u, args: [ap_x], tv: dyn_tv })
+    apply.blocks[ap0].term = .Ret { val: .Some(ap_r) }
+
+    // fn 4: caller creates Cell + capturing closure(fn 2, [cell]) and calls apply(cl, x).
+    let wrap_caller = opt_inline_t_make_fn(4u64, "wrap_caller", 1u64, .Dynamic, .Dynamic, .Owned)
+    let wc0 = ssa_add_block(mut wrap_caller, "entry")
+    let wc_x = ssa_alloc_val(mut wrap_caller)
+    let wc_cell = ssa_alloc_val(mut wrap_caller)
+    let wc_cl = ssa_alloc_val(mut wrap_caller)
+    let wc_res = ssa_alloc_val(mut wrap_caller)
+    wrap_caller.blocks[wc0].params.push(SsaBlockParam { val: wc_x, ty: .Dynamic, prov: .Dynamic, rc: .Owned })
+    wrap_caller.blocks[wc0].insts.push(.CellNew { dst: wc_cell, init: wc_x, tier: .QuickJsHeap })
+    wrap_caller.blocks[wc0].insts.push(.MakeClosure { dst: wc_cl, fn_id: 2u64, captures: [wc_cell], lambda_set_id: 2u64, tier: .QuickJsHeap })
+    wrap_caller.blocks[wc0].insts.push(.CallDirect { dst: wc_res, fn_id: 3u64, args: [wc_cl, wc_x], tv: dyn_tv })
+    wrap_caller.blocks[wc0].term = .Ret { val: .Some(wc_res) }
+
+    // fn 5: extra cold caller so `mid` has call_count >= 2 even after loop call inlines,
+    // isolating the loop-interior budget (96) vs base budget (32).
+    let extra = opt_inline_t_make_fn(5u64, "extra", 1u64, .I32, .Proven, .Unboxed)
+    extra.is_exported = true
+    let ex0 = ssa_add_block(mut extra, "entry")
+    let ex_p = ssa_alloc_val(mut extra)
+    let ex_r = ssa_alloc_val(mut extra)
+    extra.blocks[ex0].params.push(SsaBlockParam { val: ex_p, ty: .I32, prov: .Proven, rc: .Unboxed })
+    extra.blocks[ex0].insts.push(.CallDirect { dst: ex_r, fn_id: 1u64, args: [ex_p], tv: i32_tv })
+    extra.blocks[ex0].term = .Ret { val: .Some(ex_r) }
+
+    m.functions.push(move main)
+    m.functions.push(move mid)
+    m.functions.push(move cb)
+    m.functions.push(move apply)
+    m.functions.push(move wrap_caller)
+    m.functions.push(move extra)
+    opt_inline_t_assert_valid(m)
+
+    let (out, stats) = opt_inline_module(m, ipa_build_summaries(m), ipa_analyze_escape(m))
+    opt_inline_t_assert_valid(out)
+    // Cold call in entry skipped by base 32-inst budget; hot loop call inlined under 96-inst loop budget!
+    assert(opt_inline_t_count_call_direct(out.functions[0]) == 1u64)
+    assert(stats.inlined_calls >= 2u64)
+    // Callback wrapper inlined -> capturing closure devirtualized + scalarized -> MakeClosure gone, Cell passed directly to fn 2 (which preserves CellSet)!
+    assert(stats.closures_scalarized >= 1u64)
+    let saw_cl = false
+    let saw_direct_cb = false
+    for b in out.functions[4].blocks {
+        for inst in b.insts {
+            if inst is .MakeClosure { .. } { saw_cl = true }
+            if inst is .CallDirect { fn_id, args, .. } && fn_id == 2u64 && args.len() == 2u64 {
+                saw_direct_cb = true
+            }
+        }
+    }
+    assert(!saw_cl)
+    assert(saw_direct_cb)
+    let saw_cell_set = false
+    for b in out.functions[2].blocks {
+        for inst in b.insts {
+            if inst is .CellSet { .. } { saw_cell_set = true }
+        }
+    }
+    assert(saw_cell_set)
+}
