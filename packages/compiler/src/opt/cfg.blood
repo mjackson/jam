@@ -1,0 +1,652 @@
+namespace jam_compiler
+
+// Shared CFG, Dominator, Dominance Frontier, Natural Loop & SSA Remapper Toolkit
+// for all optimization passes under `packages/compiler/src/opt/`.
+//
+// Dominance semantics match `ssa_verify.blood` identically:
+//   - Entry block 0 dominates only itself (`dom[0] = {0}`).
+//   - Unreachable blocks have empty dominator sets (`dom[i] = {}`),
+//     `idom[i] = .None`, and empty `df[i]`.
+//   - Exception edges (`block.unwind_target` and `Invoke.unwind_bb`) enforce
+//     strict dominance by excluding the source block `p` from `dom[p]` when
+//     intersecting into the landing-pad target.
+//   - Consequently, `idom` forms a dominator forest rooted at entry block 0
+//     plus any reachable block whose exception edges sever dominance from 0.
+
+/// Natural loop discovered from back-edges `u -> v` where `v` dominates `u`.
+pub struct OptCfgLoop {
+    pub header_idx: u64
+    pub latches: Vec<u64>
+    pub body_idxs: Vec<u64>
+    pub body_set: Set<u64>
+    pub has_outside_entry: bool
+    pub is_reducible: bool
+}
+
+/// Unified CFG & dominance structure shared across `opt/` passes.
+pub struct OptCfg {
+    pub n: u64
+    pub bb_idx: Map<u64, u64>
+    pub norm_preds: Vec<Vec<u64>>
+    pub exc_preds: Vec<Vec<u64>>
+    pub norm_succs: Vec<Vec<u64>>
+    pub exc_succs: Vec<Vec<u64>>
+    pub succs: Vec<Vec<u64>>
+    pub reachable: Vec<bool>
+    pub in_unwind_region: Vec<bool>
+    pub dom: Vec<u64>
+    pub words: u64
+    pub idom: Vec<Option<u64>>
+    pub df: Vec<Vec<u64>>
+}
+
+/// Append `v` to `xs` if not already present.
+pub fn opt_cfg_add_unique_u64(mut xs: Vec<u64>, v: u64) {
+    for x in xs {
+        if x == v { return }
+    }
+    xs.push(v)
+}
+
+priv fn opt_cfg_dom_bits_has(dom: Vec<u64>, words: u64, bi: u64, def_bi: u64) -> bool {
+    let w = def_bi / 64u64
+    let mask = 1u64 << (def_bi % 64u64)
+    (dom[bi * words + w] & mask) != 0u64
+}
+
+priv fn opt_cfg_popcount_u64(x: u64) -> u64 {
+    let v = x
+    let c = 0u64
+    while v != 0u64 {
+        v = v & (v - 1u64)
+        c += 1u64
+    }
+    c
+}
+
+/// Returns true iff `def_bi` dominates `bi` (reflexive for reachable blocks).
+pub fn opt_cfg_dom_has(cfg: OptCfg, bi: u64, def_bi: u64) -> bool {
+    opt_cfg_dom_bits_has(cfg.dom, cfg.words, bi, def_bi)
+}
+
+/// Returns true iff `def_bi` strictly dominates `bi`.
+pub fn opt_cfg_sdom_has(cfg: OptCfg, bi: u64, def_bi: u64) -> bool {
+    bi != def_bi && opt_cfg_dom_bits_has(cfg.dom, cfg.words, bi, def_bi)
+}
+
+/// Returns dominator-forest children `children[p]` = all reachable blocks `b`
+/// with `cfg.idom[b] == .Some(p)` (for SSA renaming DFS in passes like `mem2reg`).
+pub fn opt_cfg_dom_children(cfg: OptCfg) -> Vec<Vec<u64>> {
+    let children: Vec<Vec<u64>> = []
+    for _ in 0..cfg.n { children.push([]) }
+    for b in 0..cfg.n {
+        if !cfg.reachable[b] { continue }
+        if cfg.idom[b] is .Some(p) {
+            children[p].push(b)
+        }
+    }
+    children
+}
+
+/// Build the unified CFG, reachability, bitset dominators, `in_unwind_region`,
+/// immediate dominators (`idom`), and dominance frontiers (`df`) for `f`.
+pub fn opt_cfg_build(f: SsaFunc) -> OptCfg {
+    let n = f.blocks.len()
+    let bb_idx: Map<u64, u64> = Map.new()
+    for i in 0..n {
+        bb_idx.insert(f.blocks[i].id, i)
+    }
+
+    let norm_preds: Vec<Vec<u64>> = []
+    let exc_preds: Vec<Vec<u64>> = []
+    let norm_succs: Vec<Vec<u64>> = []
+    let exc_succs: Vec<Vec<u64>> = []
+    let succs: Vec<Vec<u64>> = []
+    for _ in 0..n {
+        norm_preds.push([])
+        exc_preds.push([])
+        norm_succs.push([])
+        exc_succs.push([])
+        succs.push([])
+    }
+
+    for i in 0..n {
+        let b = f.blocks[i]
+        if b.unwind_target is .Some(ut) {
+            if bb_idx.lookup(ut) is .Some(ti) {
+                opt_cfg_add_unique_u64(mut succs[i], ti)
+                opt_cfg_add_unique_u64(mut exc_succs[i], ti)
+                opt_cfg_add_unique_u64(mut exc_preds[ti], i)
+            }
+        }
+        match b.term {
+            .Br { target, .. } => {
+                if bb_idx.lookup(target) is .Some(ti) {
+                    opt_cfg_add_unique_u64(mut succs[i], ti)
+                    opt_cfg_add_unique_u64(mut norm_succs[i], ti)
+                    opt_cfg_add_unique_u64(mut norm_preds[ti], i)
+                }
+            },
+            .CondBr { then_bb, else_bb, .. } => {
+                if bb_idx.lookup(then_bb) is .Some(ti) {
+                    opt_cfg_add_unique_u64(mut succs[i], ti)
+                    opt_cfg_add_unique_u64(mut norm_succs[i], ti)
+                    opt_cfg_add_unique_u64(mut norm_preds[ti], i)
+                }
+                if bb_idx.lookup(else_bb) is .Some(ei) {
+                    opt_cfg_add_unique_u64(mut succs[i], ei)
+                    opt_cfg_add_unique_u64(mut norm_succs[i], ei)
+                    opt_cfg_add_unique_u64(mut norm_preds[ei], i)
+                }
+            },
+            .Switch { cases, default_bb, .. } => {
+                for c in cases {
+                    if bb_idx.lookup(c.target) is .Some(ti) {
+                        opt_cfg_add_unique_u64(mut succs[i], ti)
+                        opt_cfg_add_unique_u64(mut norm_succs[i], ti)
+                        opt_cfg_add_unique_u64(mut norm_preds[ti], i)
+                    }
+                }
+                if bb_idx.lookup(default_bb) is .Some(di) {
+                    opt_cfg_add_unique_u64(mut succs[i], di)
+                    opt_cfg_add_unique_u64(mut norm_succs[i], di)
+                    opt_cfg_add_unique_u64(mut norm_preds[di], i)
+                }
+            },
+            .Invoke { normal_bb, unwind_bb, .. } => {
+                if bb_idx.lookup(normal_bb) is .Some(ni) {
+                    opt_cfg_add_unique_u64(mut succs[i], ni)
+                    opt_cfg_add_unique_u64(mut norm_succs[i], ni)
+                    opt_cfg_add_unique_u64(mut norm_preds[ni], i)
+                }
+                if bb_idx.lookup(unwind_bb) is .Some(ui) {
+                    opt_cfg_add_unique_u64(mut succs[i], ui)
+                    opt_cfg_add_unique_u64(mut exc_succs[i], ui)
+                    opt_cfg_add_unique_u64(mut exc_preds[ui], i)
+                }
+            },
+            .Ret { .. } | .Throw { .. } | .Unreachable => {},
+        }
+    }
+
+    // Reachability DFS from entry block 0.
+    let reachable: Vec<bool> = []
+    for _ in 0..n { reachable.push(false) }
+    if n > 0u64 {
+        let work: Vec<u64> = [0u64]
+        reachable[0] = true
+        while !work.is_empty() {
+            let u = work.pop() ?? 0u64
+            for v in succs[u] {
+                if !reachable[v] {
+                    reachable[v] = true
+                    work.push(v)
+                }
+            }
+        }
+    }
+
+    // Iterative bitset dominators matching `ssa_verify.blood` (strict dominance across unwind edges).
+    let words = if n == 0u64 { 1u64 } else { (n + 63u64) / 64u64 }
+    let full_mask: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let dom: Vec<u64> = []
+    for i in 0..n {
+        for w in 0..words {
+            if i == 0u64 {
+                dom.push(if w == 0u64 { 1u64 } else { 0u64 })
+            } else if reachable[i] {
+                dom.push(full_mask)
+            } else {
+                dom.push(0u64)
+            }
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 1..n {
+            if !reachable[i] { continue }
+            let has_pred = false
+            let tmp: Vec<u64> = []
+            for _ in 0..words { tmp.push(full_mask) }
+            for p in norm_preds[i] {
+                if !reachable[p] { continue }
+                has_pred = true
+                for w in 0..words {
+                    tmp[w] = tmp[w] & dom[p * words + w]
+                }
+            }
+            for p in exc_preds[i] {
+                if !reachable[p] { continue }
+                has_pred = true
+                let pw = p / 64u64
+                let pmask = 1u64 << (p % 64u64)
+                for w in 0..words {
+                    let bits = if w == pw {
+                        dom[p * words + w] & (full_mask ^ pmask)
+                    } else {
+                        dom[p * words + w]
+                    }
+                    tmp[w] = tmp[w] & bits
+                }
+            }
+            if !has_pred {
+                for w in 0..words { tmp[w] = 0u64 }
+            }
+            let sw = i / 64u64
+            tmp[sw] = tmp[sw] | (1u64 << (i % 64u64))
+            for w in 0..words {
+                let idx = i * words + w
+                if dom[idx] != tmp[w] {
+                    dom[idx] = tmp[w]
+                    changed = true
+                }
+            }
+        }
+    }
+
+    // Immediate dominators directly from the converged bitset matrix.
+    // For each reachable block i with |dom[i]| > 1, idom[i] is the strict dominator
+    // d in dom[i] \ {i} with the largest |dom[d]|.
+    // Entry block 0 and blocks severed from entry by exception edges have idom = .None.
+    let dom_size: Vec<u64> = []
+    for i in 0..n {
+        if !reachable[i] {
+            dom_size.push(0u64)
+            continue
+        }
+        let sz = 0u64
+        for w in 0..words {
+            sz += opt_cfg_popcount_u64(dom[i * words + w])
+        }
+        dom_size.push(sz)
+    }
+
+    let idom: Vec<Option<u64>> = []
+    for i in 0..n {
+        if !reachable[i] || dom_size[i] <= 1u64 {
+            idom.push(.None)
+            continue
+        }
+        let best: Option<u64> = .None
+        let best_sz = 0u64
+        for w in 0..words {
+            let bits = dom[i * words + w]
+            let b = 0u64
+            while bits != 0u64 && b < 64u64 {
+                let mask = 1u64 << b
+                if (bits & mask) != 0u64 {
+                    let cand = w * 64u64 + b
+                    if cand < n && cand != i && dom_size[cand] > best_sz {
+                        best_sz = dom_size[cand]
+                        best = .Some(cand)
+                    }
+                    bits = bits & (full_mask ^ mask)
+                }
+                b += 1u64
+            }
+        }
+        idom.push(best)
+    }
+
+    // Dominance frontiers (Cooper-Harvey-Kennedy generalized for our idom forest
+    // and both normal + exception edges):
+    //   y in DF(x)  iff  (exists reachable p in norm_preds[y] U exc_preds[y]:
+    //                     x dom p)  and  not (x sdom y).
+    let df: Vec<Vec<u64>> = []
+    for _ in 0..n { df.push([]) }
+    for y in 0..n {
+        if !reachable[y] { continue }
+        for p in norm_preds[y] {
+            if !reachable[p] { continue }
+            let runner: Option<u64> = .Some(p)
+            while runner is .Some(r) {
+                if r != y && opt_cfg_dom_bits_has(dom, words, y, r) { break }
+                opt_cfg_add_unique_u64(mut df[r], y)
+                runner = idom[r]
+            }
+        }
+        for p in exc_preds[y] {
+            if !reachable[p] { continue }
+            let runner: Option<u64> = .Some(p)
+            while runner is .Some(r) {
+                if r != y && opt_cfg_dom_bits_has(dom, words, y, r) { break }
+                opt_cfg_add_unique_u64(mut df[r], y)
+                runner = idom[r]
+            }
+        }
+    }
+
+    // Identify landing-pad blocks and blocks exclusively reached from unwind pads.
+    let in_unwind_region: Vec<bool> = []
+    for i in 0..n {
+        in_unwind_region.push(!exc_preds[i].is_empty())
+    }
+    let uchg = true
+    while uchg {
+        uchg = false
+        for i in 1..n {
+            if !reachable[i] || in_unwind_region[i] { continue }
+            let saw_pred = false
+            let all_unwind = true
+            for p in norm_preds[i] {
+                if !reachable[p] { continue }
+                saw_pred = true
+                if !in_unwind_region[p] { all_unwind = false }
+            }
+            for p in exc_preds[i] {
+                if !reachable[p] { continue }
+                saw_pred = true
+            }
+            if saw_pred && all_unwind {
+                in_unwind_region[i] = true
+                uchg = true
+            }
+        }
+    }
+
+    OptCfg {
+        n,
+        bb_idx: move bb_idx,
+        norm_preds: move norm_preds,
+        exc_preds: move exc_preds,
+        norm_succs: move norm_succs,
+        exc_succs: move exc_succs,
+        succs: move succs,
+        reachable: move reachable,
+        in_unwind_region: move in_unwind_region,
+        dom: move dom,
+        words,
+        idom: move idom,
+        df: move df,
+    }
+}
+
+/// Detect all natural loops from normal back-edges `u -> v` where `v` dominates `u`.
+/// Each loop's `body_idxs` is deterministically ordered with `header_idx` first.
+pub fn opt_cfg_find_natural_loops(cfg: OptCfg) -> Vec<OptCfgLoop> {
+    let headers: Vec<u64> = []
+    let latches_by_header: Map<u64, Vec<u64>> = Map.new()
+
+    for u in 0..cfg.n {
+        if !cfg.reachable[u] { continue }
+        for v in cfg.norm_succs[u] {
+            if !cfg.reachable[v] { continue }
+            if opt_cfg_dom_bits_has(cfg.dom, cfg.words, u, v) {
+                if latches_by_header.lookup(v) is .Some(ls) {
+                    let next_ls = ls.clone()
+                    opt_cfg_add_unique_u64(mut next_ls, u)
+                    latches_by_header.insert(v, move next_ls)
+                } else {
+                    headers.push(v)
+                    latches_by_header.insert(v, [u])
+                }
+            }
+        }
+    }
+
+    let loops: Vec<OptCfgLoop> = []
+    for h_idx in headers {
+        let body_set: Set<u64> = Set.new()
+        body_set.insert(h_idx)
+
+        let latches = latches_by_header.lookup(h_idx) ?? []
+        let work: Vec<u64> = []
+        for l_idx in latches {
+            if !body_set.contains(l_idx) {
+                body_set.insert(l_idx)
+                work.push(l_idx)
+            }
+        }
+        while !work.is_empty() {
+            let cur = work.pop() ?? 0u64
+            for p in cfg.norm_preds[cur] {
+                if !cfg.reachable[p] { continue }
+                if !body_set.contains(p) {
+                    body_set.insert(p)
+                    work.push(p)
+                }
+            }
+        }
+
+        let has_outside_entry = for p in cfg.norm_preds[h_idx] {
+            if cfg.reachable[p] && !body_set.contains(p) {
+                break true
+            }
+        } else {
+            false
+        }
+
+        let is_reducible = true
+        let ordered: Vec<u64> = [h_idx]
+        for bi in 0..cfg.n {
+            if bi != h_idx && body_set.contains(bi) {
+                ordered.push(bi)
+                for p in cfg.norm_preds[bi] {
+                    if cfg.reachable[p] && !body_set.contains(p) {
+                        is_reducible = false
+                        break
+                    }
+                }
+            }
+        }
+
+        loops.push(OptCfgLoop {
+            header_idx: h_idx,
+            latches: move latches,
+            body_idxs: move ordered,
+            body_set: move body_set,
+            has_outside_entry,
+            is_reducible,
+        })
+    }
+
+    loops
+}
+
+// ---- Unified SSA value / block / instruction / terminator remappers ----
+
+/// Map an SSA value through `narrow_map` (when `allow_narrow` is true) then `val_map`.
+pub fn opt_map_val(val_map: Map<u64, u64>, narrow_map: Map<u64, u64>, v: u64, allow_narrow: bool) -> u64 {
+    if allow_narrow {
+        if narrow_map.lookup(v) is .Some(nv) {
+            return nv
+        }
+    }
+    val_map.lookup(v) ?? v
+}
+
+/// Map a vector of SSA values through `narrow_map` then `val_map`.
+pub fn opt_map_vec(args: Vec<u64>, val_map: Map<u64, u64>, narrow_map: Map<u64, u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for a in args {
+        out.push(opt_map_val(val_map, narrow_map, a, true))
+    }
+    out
+}
+
+/// Map an optional SSA value through `narrow_map` (when `allow_narrow` is true) then `val_map`.
+pub fn opt_map_opt_val(val_map: Map<u64, u64>, narrow_map: Map<u64, u64>, ov: Option<u64>, allow_narrow: bool) -> Option<u64> {
+    match ov {
+        .Some(v) => .Some(opt_map_val(val_map, narrow_map, v, allow_narrow)),
+        .None => .None,
+    }
+}
+
+/// Map a block ID through `bb_map`, returning `target` unchanged if unmapped.
+pub fn opt_map_bb(bb_map: Map<u64, u64>, target: u64) -> u64 {
+    bb_map.lookup(target) ?? target
+}
+
+priv fn opt_remap_dst(val_map: Map<u64, u64>, new_dst: Option<u64>, orig_dst: u64) -> u64 {
+    match new_dst {
+        .Some(d) => d,
+        .None => val_map.lookup(orig_dst) ?? orig_dst,
+    }
+}
+
+/// Remap an SSA instruction's operands, destination, and local slots.
+///
+/// - `new_dst`: if `.Some(d)`, forces the instruction's `dst` to `d`;
+///   if `.None`, remaps `dst` via `val_map.lookup(dst) ?? dst`.
+/// - `slot_base`: added to `LoadLocal.slot` and `StoreLocal.slot`.
+/// - `narrow_map`: consulted before `val_map` for value uses, EXCEPT for
+///   guard/narrow/unbox/RC identity operands (`TypeGuard.src`, `Narrow.{src,guard}`,
+///   `UnboxJsVal.{src,guard}`, `RcDup.src`, `RcFree.src`), which always use `val_map`
+///   to preserve exact SSA identity matching dominating `TypeGuard`s and RC owners.
+pub fn opt_remap_inst(
+    inst: SsaInst,
+    val_map: Map<u64, u64>,
+    narrow_map: Map<u64, u64>,
+    new_dst: Option<u64>,
+    slot_base: u64,
+) -> SsaInst {
+    match inst {
+        .ConstUndef { dst } => .ConstUndef { dst: opt_remap_dst(val_map, new_dst, dst) },
+        .ConstNull { dst } => .ConstNull { dst: opt_remap_dst(val_map, new_dst, dst) },
+        .ConstBool { dst, val } => .ConstBool { dst: opt_remap_dst(val_map, new_dst, dst), val },
+        .ConstI32 { dst, val } => .ConstI32 { dst: opt_remap_dst(val_map, new_dst, dst), val },
+        .ConstF64 { dst, val } => .ConstF64 { dst: opt_remap_dst(val_map, new_dst, dst), val },
+        .ConstStr { dst, str_id } => .ConstStr { dst: opt_remap_dst(val_map, new_dst, dst), str_id },
+        .LoadLocal { dst, slot, tv } => .LoadLocal { dst: opt_remap_dst(val_map, new_dst, dst), slot: slot + slot_base, tv },
+        .StoreLocal { slot, src } => .StoreLocal { slot: slot + slot_base, src: opt_map_val(val_map, narrow_map, src, true) },
+        .CellNew { dst, init, tier } => .CellNew { dst: opt_remap_dst(val_map, new_dst, dst), init: opt_map_val(val_map, narrow_map, init, true), tier },
+        .CellGet { dst, cell, tv } => .CellGet { dst: opt_remap_dst(val_map, new_dst, dst), cell: opt_map_val(val_map, narrow_map, cell, true), tv },
+        .CellSet { cell, val } => .CellSet { cell: opt_map_val(val_map, narrow_map, cell, true), val: opt_map_val(val_map, narrow_map, val, true) },
+        .ModuleGet { dst, binding_id, tv } => .ModuleGet { dst: opt_remap_dst(val_map, new_dst, dst), binding_id, tv },
+        .ModuleSet { binding_id, val } => .ModuleSet { binding_id, val: opt_map_val(val_map, narrow_map, val, true) },
+        .BinOp { dst, op, lhs, rhs, tv } => .BinOp { dst: opt_remap_dst(val_map, new_dst, dst), op, lhs: opt_map_val(val_map, narrow_map, lhs, true), rhs: opt_map_val(val_map, narrow_map, rhs, true), tv },
+        .UnaryOp { dst, op, src, tv } => .UnaryOp { dst: opt_remap_dst(val_map, new_dst, dst), op, src: opt_map_val(val_map, narrow_map, src, true), tv },
+        .NewObject { dst } => .NewObject { dst: opt_remap_dst(val_map, new_dst, dst) },
+        .NewAotObject { dst, shape_id, tier } => .NewAotObject { dst: opt_remap_dst(val_map, new_dst, dst), shape_id, tier },
+        .IcGet { dst, site_id, obj, name_id, tv } => .IcGet { dst: opt_remap_dst(val_map, new_dst, dst), site_id, obj: opt_map_val(val_map, narrow_map, obj, true), name_id, tv },
+        .IcSet { site_id, obj, name_id, val } => .IcSet { site_id, obj: opt_map_val(val_map, narrow_map, obj, true), name_id, val: opt_map_val(val_map, narrow_map, val, true) },
+        .IcGetElem { dst, site_id, obj, key, tv } => .IcGetElem { dst: opt_remap_dst(val_map, new_dst, dst), site_id, obj: opt_map_val(val_map, narrow_map, obj, true), key: opt_map_val(val_map, narrow_map, key, true), tv },
+        .IcSetElem { site_id, obj, key, val } => .IcSetElem { site_id, obj: opt_map_val(val_map, narrow_map, obj, true), key: opt_map_val(val_map, narrow_map, key, true), val: opt_map_val(val_map, narrow_map, val, true) },
+        .IcCallMethod { dst, site_id, recv, name_id, args, tv } => {
+            .IcCallMethod { dst: opt_remap_dst(val_map, new_dst, dst), site_id, recv: opt_map_val(val_map, narrow_map, recv, true), name_id, args: opt_map_vec(args, val_map, narrow_map), tv }
+        },
+        .FieldGet { dst, obj, shape_id, field_idx, tv } => {
+            .FieldGet { dst: opt_remap_dst(val_map, new_dst, dst), obj: opt_map_val(val_map, narrow_map, obj, true), shape_id, field_idx, tv }
+        },
+        .FieldSet { obj, shape_id, field_idx, val } => {
+            .FieldSet { obj: opt_map_val(val_map, narrow_map, obj, true), shape_id, field_idx, val: opt_map_val(val_map, narrow_map, val, true) }
+        },
+        .DeleteProp { dst, obj, key } => .DeleteProp { dst: opt_remap_dst(val_map, new_dst, dst), obj: opt_map_val(val_map, narrow_map, obj, true), key: opt_map_val(val_map, narrow_map, key, true) },
+        .ArrayNew { dst, elem, init_cap, tier } => .ArrayNew { dst: opt_remap_dst(val_map, new_dst, dst), elem, init_cap, tier },
+        .ArrayGet { dst, arr, idx, tv } => .ArrayGet { dst: opt_remap_dst(val_map, new_dst, dst), arr: opt_map_val(val_map, narrow_map, arr, true), idx: opt_map_val(val_map, narrow_map, idx, true), tv },
+        .ArraySet { arr, idx, val } => .ArraySet { arr: opt_map_val(val_map, narrow_map, arr, true), idx: opt_map_val(val_map, narrow_map, idx, true), val: opt_map_val(val_map, narrow_map, val, true) },
+        .ArrayPush { dst, arr, val } => .ArrayPush { dst: opt_remap_dst(val_map, new_dst, dst), arr: opt_map_val(val_map, narrow_map, arr, true), val: opt_map_val(val_map, narrow_map, val, true) },
+        .ArrayLen { dst, arr, tv } => .ArrayLen { dst: opt_remap_dst(val_map, new_dst, dst), arr: opt_map_val(val_map, narrow_map, arr, true), tv },
+        .ArraySpread { dst, dst_arr, src_iter } => {
+            .ArraySpread { dst: opt_remap_dst(val_map, new_dst, dst), dst_arr: opt_map_val(val_map, narrow_map, dst_arr, true), src_iter: opt_map_val(val_map, narrow_map, src_iter, true) }
+        },
+        .MakeClosure { dst, fn_id, captures, lambda_set_id, tier } => {
+            .MakeClosure { dst: opt_remap_dst(val_map, new_dst, dst), fn_id, captures: opt_map_vec(captures, val_map, narrow_map), lambda_set_id, tier }
+        },
+        .CallDirect { dst, fn_id, args, tv } => .CallDirect { dst: opt_remap_dst(val_map, new_dst, dst), fn_id, args: opt_map_vec(args, val_map, narrow_map), tv },
+        .CallIndirect { dst, callee, this_val, args, tv } => {
+            .CallIndirect { dst: opt_remap_dst(val_map, new_dst, dst), callee: opt_map_val(val_map, narrow_map, callee, true), this_val: opt_map_val(val_map, narrow_map, this_val, true), args: opt_map_vec(args, val_map, narrow_map), tv }
+        },
+        .Construct { dst, ctor, args, tv } => {
+            .Construct { dst: opt_remap_dst(val_map, new_dst, dst), ctor: opt_map_val(val_map, narrow_map, ctor, true), args: opt_map_vec(args, val_map, narrow_map), tv }
+        },
+        .NewClass { dst, ctor_fn_id, super_ctor, name_id } => {
+            .NewClass { dst: opt_remap_dst(val_map, new_dst, dst), ctor_fn_id, super_ctor: opt_map_opt_val(val_map, narrow_map, super_ctor, true), name_id }
+        },
+        .SuperCall { dst, super_ctor, args, tv } => {
+            .SuperCall { dst: opt_remap_dst(val_map, new_dst, dst), super_ctor: opt_map_val(val_map, narrow_map, super_ctor, true), args: opt_map_vec(args, val_map, narrow_map), tv }
+        },
+        .MakeAsyncFrame { dst, fn_id, captures, tier } => {
+            .MakeAsyncFrame { dst: opt_remap_dst(val_map, new_dst, dst), fn_id, captures: opt_map_vec(captures, val_map, narrow_map), tier }
+        },
+        .Await { dst, src, tv } => .Await { dst: opt_remap_dst(val_map, new_dst, dst), src: opt_map_val(val_map, narrow_map, src, true), tv },
+        .Yield { dst, val, tv } => .Yield { dst: opt_remap_dst(val_map, new_dst, dst), val: opt_map_val(val_map, narrow_map, val, true), tv },
+        .YieldStar { dst, iter, tv } => .YieldStar { dst: opt_remap_dst(val_map, new_dst, dst), iter: opt_map_val(val_map, narrow_map, iter, true), tv },
+        .TypeGuard { dst, src, kind } => .TypeGuard { dst: opt_remap_dst(val_map, new_dst, dst), src: opt_map_val(val_map, narrow_map, src, false), kind },
+        .Narrow { dst, src, guard, tv } => {
+            // Preserve exact `src` and `guard` identity matching the dominating `TypeGuard`.
+            .Narrow {
+                dst: opt_remap_dst(val_map, new_dst, dst),
+                src: opt_map_val(val_map, narrow_map, src, false),
+                guard: opt_map_opt_val(val_map, narrow_map, guard, false),
+                tv,
+            }
+        },
+        .BoxJsVal { dst, src } => .BoxJsVal { dst: opt_remap_dst(val_map, new_dst, dst), src: opt_map_val(val_map, narrow_map, src, true) },
+        .UnboxJsVal { dst, src, guard, tv } => {
+            // Preserve exact `src` and `guard` identity matching the dominating `TypeGuard`.
+            .UnboxJsVal {
+                dst: opt_remap_dst(val_map, new_dst, dst),
+                src: opt_map_val(val_map, narrow_map, src, false),
+                guard: opt_map_opt_val(val_map, narrow_map, guard, false),
+                tv,
+            }
+        },
+        .RcDup { dst, src } => .RcDup { dst: opt_remap_dst(val_map, new_dst, dst), src: opt_map_val(val_map, narrow_map, src, false) },
+        .RcFree { src } => .RcFree { src: opt_map_val(val_map, narrow_map, src, false) },
+        .CatchVal { dst } => .CatchVal { dst: opt_remap_dst(val_map, new_dst, dst) },
+        .IterInit { dst, src, is_async } => .IterInit { dst: opt_remap_dst(val_map, new_dst, dst), src: opt_map_val(val_map, narrow_map, src, true), is_async },
+        .IterNext { dst, iter } => .IterNext { dst: opt_remap_dst(val_map, new_dst, dst), iter: opt_map_val(val_map, narrow_map, iter, true) },
+        .IntrinsicCall { dst, intrinsic_id, args, tv } => {
+            .IntrinsicCall { dst: opt_remap_dst(val_map, new_dst, dst), intrinsic_id, args: opt_map_vec(args, val_map, narrow_map), tv }
+        },
+        .EvalDynamic { dst, code } => .EvalDynamic { dst: opt_remap_dst(val_map, new_dst, dst), code: opt_map_val(val_map, narrow_map, code, true) },
+        .CheckInterrupt => .CheckInterrupt,
+    }
+}
+
+/// Remap an SSA terminator's value operands, edge arguments, target block IDs,
+/// and (when `remap_invoke_dst` is true) `Invoke.dst` via `val_map`.
+pub fn opt_remap_term(
+    term: SsaTerm,
+    val_map: Map<u64, u64>,
+    narrow_map: Map<u64, u64>,
+    bb_map: Map<u64, u64>,
+    remap_invoke_dst: bool,
+) -> SsaTerm {
+    match term {
+        .Unreachable => .Unreachable,
+        .Br { target, args } => .Br { target: opt_map_bb(bb_map, target), args: opt_map_vec(args, val_map, narrow_map) },
+        .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+            .CondBr {
+                cond: opt_map_val(val_map, narrow_map, cond, true),
+                then_bb: opt_map_bb(bb_map, then_bb),
+                then_args: opt_map_vec(then_args, val_map, narrow_map),
+                else_bb: opt_map_bb(bb_map, else_bb),
+                else_args: opt_map_vec(else_args, val_map, narrow_map),
+            }
+        },
+        .Switch { val, cases, default_bb, default_args } => {
+            let new_cases: Vec<SsaSwitchCase> = []
+            for c in cases {
+                new_cases.push(SsaSwitchCase {
+                    val: opt_map_val(val_map, narrow_map, c.val, true),
+                    target: opt_map_bb(bb_map, c.target),
+                    args: opt_map_vec(c.args, val_map, narrow_map),
+                })
+            }
+            .Switch {
+                val: opt_map_val(val_map, narrow_map, val, true),
+                cases: move new_cases,
+                default_bb: opt_map_bb(bb_map, default_bb),
+                default_args: opt_map_vec(default_args, val_map, narrow_map),
+            }
+        },
+        .Invoke { dst, fn_id, args, normal_bb, normal_args, unwind_bb, unwind_args, tv } => {
+            let nd = if remap_invoke_dst { val_map.lookup(dst) ?? dst } else { dst }
+            .Invoke {
+                dst: nd,
+                fn_id,
+                args: opt_map_vec(args, val_map, narrow_map),
+                normal_bb: opt_map_bb(bb_map, normal_bb),
+                normal_args: opt_map_vec(normal_args, val_map, narrow_map),
+                unwind_bb: opt_map_bb(bb_map, unwind_bb),
+                unwind_args: opt_map_vec(unwind_args, val_map, narrow_map),
+                tv,
+            }
+        },
+        .Ret { val } => .Ret { val: opt_map_opt_val(val_map, narrow_map, val, true) },
+        .Throw { val } => .Throw { val: opt_map_val(val_map, narrow_map, val, true) },
+    }
+}
