@@ -1081,3 +1081,128 @@ test "emit_e2e: 300k loop worker serves 200 across warm requests and tight max_m
         worker_unlink(pbytes)
     }
 }
+
+test "emit_e2e: flat mod_cell_vals MODULE_GET avoids req_handles bloat and MODULE_SET is UAF-safe" {
+    provide { QjsRuntime, JamArenaApi, AotRtBridge } {
+        let rt = QjsRuntime.runtime_new(16 * 1024 * 1024)
+        assert !rt.is_null()
+        let qctx = QjsRuntime.context_new(rt)
+        assert !qctx.is_null()
+        let arena = JamArenaApi.create(std.ffi.CSize.from_u64(65536), std.ffi.CSize.from_u64(1024 * 1024))
+        assert !arena.is_null()
+        let req = QjsRuntime.test_req_new(arena, qctx)
+        assert !req.is_null()
+
+        let empty: [u64] = []
+        // Unset cell returns undefined without allocating req_handles.
+        let h0 = QjsRuntime.active_handle_count(qctx)
+        assert AotRtBridge.rt_op(req, 18, 5, JS_UNDEF_VAL, 0, empty) == JS_UNDEF_VAL
+        assert QjsRuntime.active_handle_count(qctx) == h0
+
+        // Primitive round-trip.
+        let v42 = QjsRuntime.bridge_eval_val(req, "42")
+        let _ = AotRtBridge.rt_op(req, 19, 0, v42, 0, empty)
+        assert aot_rt_val_str(req, AotRtBridge.rt_op(req, 18, 0, JS_UNDEF_VAL, 0, empty)) == "42"
+
+        // Refcounted object round-trip + zero handle bloat across 10k MODULE_GET reads.
+        let obj1 = QjsRuntime.bridge_eval_val(req, "({ tag: 'first' })")
+        let obj2 = QjsRuntime.bridge_eval_val(req, "({ tag: 'second' })")
+        let _ = AotRtBridge.rt_op(req, 19, 2, obj1, 0, empty)
+        let h_after_set = QjsRuntime.active_handle_count(qctx)
+        for _ in 0..10000 {
+            let borrowed = AotRtBridge.rt_op(req, 18, 2, JS_UNDEF_VAL, 0, empty)
+            assert borrowed == obj1
+        }
+        assert QjsRuntime.active_handle_count(qctx) == h_after_set
+
+        // Self-assignment is a no-op.
+        let _ = AotRtBridge.rt_op(req, 19, 2, obj1, 0, empty)
+        assert QjsRuntime.active_handle_count(qctx) == h_after_set
+
+        // Overwrite keeps borrowed obj1 alive until request teardown (no UAF under ASan/UBSan).
+        let old_borrowed = AotRtBridge.rt_op(req, 18, 2, JS_UNDEF_VAL, 0, empty)
+        let _ = AotRtBridge.rt_op(req, 19, 2, obj2, 0, empty)
+        assert QjsRuntime.active_handle_count(qctx) == h_after_set + 1
+        assert aot_rt_val_str(req, AotRtBridge.rt_op(req, 6, old_borrowed, QjsRuntime.bridge_eval_val(req, "'tag'"), 0, empty)) == "first"
+        assert aot_rt_val_str(req, AotRtBridge.rt_op(req, 6, AotRtBridge.rt_op(req, 18, 2, JS_UNDEF_VAL, 0, empty), QjsRuntime.bridge_eval_val(req, "'tag'"), 0, empty)) == "second"
+
+        QjsRuntime.test_req_free(req)
+        QjsRuntime.release_request_handles(qctx)
+        assert QjsRuntime.active_handle_count(qctx) == 0
+        JamArenaApi.destroy(arena)
+        QjsRuntime.context_free(qctx)
+        QjsRuntime.runtime_free(rt)
+    }
+}
+
+test "emit_e2e: pgo-capture build to JSON profile to pgo recompile preserves exact parity" {
+    provide { JamRuntimeApi, QjsRuntime, std.sys.Host } {
+        let src = "function score(x: number): number {\n  if (x > 0) { return x * 3 + 1; }\n  return -x;\n}\nexport default {\n  async fetch(req: Request): Promise<Response> {\n    return new Response('s=' + score(10));\n  }\n};\n"
+        let cfg = jam_compiler.OptPipelineConfig { opt_level: 3u8, verify_each_pass: true }
+        let (cap_ir, _) = try {
+            jam_compiler.compile_source_to_llvm_ir_with_pgo("/pgo_e2e.ts", src, cfg, jam_compiler.PgoCompileOptions { capture: true })?
+        } catch {
+            jam_ts.Unsupported { .. } | jam_compiler.LowerError { .. } => { assert false; return },
+        }
+        assert cap_ir.contains("%pg_kp_")
+
+        let prof = jam_compiler.pgo_new_profile_with_flags(jam_compiler.PGO_ABI_V7_FLAG_PGO_CAPTURE)
+        assert jam_compiler.pgo_ingest_captured_site(mut prof, 0u32, jam_compiler.PGO_SITE_KIND_BRANCH, 0u32, 64u64, jam_compiler.pgo_fn_hash("score"), 0u32, 2u32)
+        let prof_json = jam_compiler.pgo_serialize_json(prof)
+        let parsed = try { jam_compiler.pgo_parse_json(prof_json)? } catch {
+            jam_compiler.PgoParseError { .. } => { assert false; return },
+        }
+        assert jam_compiler.pgo_site_count(parsed) == 1u64
+
+        let (pgo_ir, _) = try {
+            jam_compiler.compile_source_to_llvm_ir_with_pgo("/pgo_e2e.ts", src, cfg, jam_compiler.PgoCompileOptions { profile: .Some(parsed) })?
+        } catch {
+            jam_ts.Unsupported { .. } | jam_compiler.LowerError { .. } => { assert false; return },
+        }
+        assert pgo_ir.contains("!\"branch_weights\", i32 64, i32 2")
+
+        let prof_path = get_unique_temp_path("pgo_e2e_prof", "json")
+        let prof_pb: [u8] = prof_path
+        let prof_bytes: [u8] = prof_json
+        assert JamRuntimeApi.write_file(prof_pb, prof_bytes) == 0
+
+        let out_cap = get_unique_temp_path("pgo_e2e_cap", "jam")
+        let out_pgo = get_unique_temp_path("pgo_e2e_opt", "jam")
+        let b_cap = try {
+            compile_worker_source_with_options("/pgo_e2e.ts", src, CompileOptions { out_path: out_cap.clone(), pgo_capture: true })?
+        } catch {
+            BuildError { .. } => { worker_unlink(prof_pb); assert false; return },
+        }
+        let b_pgo = try {
+            compile_worker_source_with_options("/pgo_e2e.ts", src, CompileOptions { out_path: out_pgo.clone(), pgo_profile_path: prof_path.clone() })?
+        } catch {
+            BuildError { .. } => {
+                let cp0: [u8] = out_cap
+                worker_unlink(cp0)
+                worker_unlink(prof_pb)
+                assert false
+                return
+            },
+        }
+        assert b_cap.mode == "aot" && b_pgo.mode == "aot"
+
+        let cp: [u8] = out_cap
+        let op: [u8] = out_pgo
+        let zygote = zygote_start()
+        assert !zygote.is_null()
+        let wc = spawn_verified_worker(zygote, cp)
+        assert !wc.is_null()
+        let rc = dispatch_worker_request(mut wc, 1, "GET", "/", "") ?? WorkerResponse { status: 0, body: "" }
+        worker_close(mut wc)
+        let wp = spawn_verified_worker(zygote, op)
+        assert !wp.is_null()
+        let rp = dispatch_worker_request(mut wp, 2, "GET", "/", "") ?? WorkerResponse { status: 0, body: "" }
+        worker_close(mut wp)
+        zygote_stop(mut zygote)
+        worker_unlink(cp)
+        worker_unlink(op)
+        worker_unlink(prof_pb)
+        assert rc.status == 200 && rc.body == "s=31"
+        assert rp.status == 200 && rp.body == "s=31"
+    }
+}
