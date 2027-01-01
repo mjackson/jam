@@ -9858,13 +9858,13 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
             p1 = p1->shape->proto;
         } while (p1 != NULL);
         if (p->class_id == JS_CLASS_ARRAY && p->fast_array &&
-            proto != JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY])) {
+            (!JS_IsObject(ctx->class_proto[JS_CLASS_ARRAY]) ||
+             proto != JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]))) {
             if (convert_fast_array_to_array(ctx, p))
                 return -1;
         }
         js_dup(proto_val);
-    } else if (p->class_id == JS_CLASS_ARRAY && p->fast_array &&
-               JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) != NULL) {
+    } else if (p->class_id == JS_CLASS_ARRAY && p->fast_array) {
         if (convert_fast_array_to_array(ctx, p))
             return -1;
     }
@@ -9876,7 +9876,9 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
         JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, sh->proto));
     sh->proto = proto;
     if (p->is_prototype ||
-        (JS_IsObject(ctx->global_obj) && p == JS_VALUE_GET_OBJ(ctx->global_obj))) {
+        (JS_IsObject(ctx->global_obj) && p == JS_VALUE_GET_OBJ(ctx->global_obj)) ||
+        (proto && JS_IsObject(ctx->class_proto[JS_CLASS_ARRAY]) &&
+         proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]))) {
         js_aot_bump_proto_epoch(ctx->rt);
     }
     if (proto)
@@ -18891,6 +18893,12 @@ static int js_op_define_class(JSContext *ctx, JSValue *sp,
     proto = JS_NewObjectProto(ctx, parent_proto);
     if (JS_IsException(proto))
         goto fail;
+    if ((class_flags & JS_DEFINE_CLASS_HAS_HERITAGE) &&
+        JS_IsObject(parent_proto) &&
+        JS_IsObject(ctx->class_proto[JS_CLASS_ARRAY]) &&
+        JS_VALUE_GET_OBJ(parent_proto) == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY])) {
+        js_aot_bump_proto_epoch(ctx->rt);
+    }
 
     b = JS_VALUE_GET_PTR(bfunc);
     assert(b->func_kind == JS_FUNC_NORMAL);
@@ -67824,16 +67832,13 @@ void JS_AotProtoEpochSeal(JSContext *ctx) {
             if (JS_IsObject(pv))
                 JS_VALUE_GET_OBJ(pv)->is_prototype = true;
         }
-        JSValue math_obj = JS_GetPropertyStr(ctx, ctx->global_obj, "Math");
-        if (JS_IsObject(math_obj)) {
-            JS_VALUE_GET_OBJ(math_obj)->is_prototype = true;
+        static const char *const sealed_globals[] = { "Math", "Object", "JSON" };
+        for (size_t i = 0; i < countof(sealed_globals); i++) {
+            JSValue gv = JS_GetPropertyStr(ctx, ctx->global_obj, sealed_globals[i]);
+            if (JS_IsObject(gv))
+                JS_VALUE_GET_OBJ(gv)->is_prototype = true;
+            JS_FreeValue(ctx, gv);
         }
-        JS_FreeValue(ctx, math_obj);
-        JSValue obj_ctor = JS_GetPropertyStr(ctx, ctx->global_obj, "Object");
-        if (JS_IsObject(obj_ctor)) {
-            JS_VALUE_GET_OBJ(obj_ctor)->is_prototype = true;
-        }
-        JS_FreeValue(ctx, obj_ctor);
         ctx->rt->aot_proto_epoch = 1u;
     }
 }
