@@ -1,0 +1,1028 @@
+namespace jam_compiler
+
+// ---- Expression checker ----
+
+priv fn sc_check_object_lit(
+    mut ctx: CheckCtx,
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    bindings: jam_ts.Bindings,
+    node: jam_ts.NodeId,
+) -> NarrowBinding {
+    let props: Vec<SemProp> = []
+    let has_spread_or_computed = false
+    let all_proven = true
+    for mem in jam_ts.node_children(tree, node) {
+        let mk = jam_ts.node_kind(tree, mem)
+        let mc = jam_ts.node_child_count(tree, mem)
+        match mk {
+            .PropertyAssignment if mc >= 2u64 => {
+                let key_node = jam_ts.node_child(tree, mem, 0u64)
+                let val_node = jam_ts.node_child(tree, mem, mc - 1u64)
+                let vb = sc_check_expr(mut ctx, text, tree, bindings, val_node)
+                if jam_ts.node_kind(tree, key_node) == .ComputedPropertyName {
+                    let _ = if jam_ts.node_has_children(tree, key_node) {
+                        sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_first_child(tree, key_node))
+                    } else {
+                        sc_dyn_binding()
+                    }
+                    has_spread_or_computed = true
+                } else {
+                    let kname = jam_ts.node_spelling(text, tree, key_node)
+                    if vb.prov != .Proven { all_proven = false }
+                    props.push(SemProp {
+                        name: move kname,
+                        ty: if vb.prov == .Proven { sc_binding_to_sem(vb) } else { SEM_TY_ANY },
+                        optional: false,
+                        readonly: false,
+                    })
+                }
+            },
+            .ShorthandPropertyAssignment if mc >= 1u64 => {
+                let kn = jam_ts.node_child(tree, mem, 0u64)
+                let vb = sc_check_expr(mut ctx, text, tree, bindings, kn)
+                let kname = jam_ts.node_spelling(text, tree, kn)
+                if vb.prov != .Proven { all_proven = false }
+                props.push(SemProp {
+                    name: move kname,
+                    ty: if vb.prov == .Proven { sc_binding_to_sem(vb) } else { SEM_TY_ANY },
+                    optional: false,
+                    readonly: false,
+                })
+            },
+            .SpreadAssignment if mc >= 1u64 => {
+                let _ = sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_child(tree, mem, 0u64))
+                has_spread_or_computed = true
+            },
+            .MethodDeclaration => {
+                let _ = sc_check_fn_like(mut ctx, text, tree, bindings, mem, false)
+            },
+            _ => {},
+        }
+    }
+    if has_spread_or_computed {
+        return sc_record_expr_noted(mut ctx, node, sc_dyn_binding(), "object literal with spread or computed key")
+    }
+    let _ = all_proven
+    let (sid, obj_sem) = sc_plan_local_object_shape(mut ctx, props)
+    // A freshly allocated object literal always has its own proven shape.
+    let res = NarrowBinding {
+        ty: .Shape { shape_id: sid },
+        prov: .Proven,
+        sem_ty: .Some(obj_sem),
+        shape_id: .Some(sid),
+    }
+    sc_record_expr(mut ctx, node, res)
+}
+
+priv fn sc_check_array_lit(
+    mut ctx: CheckCtx,
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    bindings: jam_ts.Bindings,
+    node: jam_ts.NodeId,
+) -> NarrowBinding {
+    let count = jam_ts.node_child_count(tree, node)
+    let elem_ty: Option<SsaArrayElem> = .None
+    let saw_spread = false
+    for i in 0..count {
+        let ch = jam_ts.node_child(tree, node, i)
+        let ck = jam_ts.node_kind(tree, ch)
+        if ck == .OmittedExpression {
+            elem_ty = .Some(.Dynamic)
+        } else if ck == .SpreadElement && jam_ts.node_has_children(tree, ch) {
+            let _ = sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_first_child(tree, ch))
+            saw_spread = true
+        } else {
+            let vb = sc_check_expr(mut ctx, text, tree, bindings, ch)
+            let cur_e = sc_array_elem_to_ssa(vb.ty, vb.prov)
+            elem_ty = match elem_ty {
+                .None => .Some(cur_e),
+                .Some(prev) => {
+                    if prev == cur_e {
+                        .Some(prev)
+                    } else if (prev == .I32 && cur_e == .F64) || (prev == .F64 && cur_e == .I32) {
+                        .Some(.F64)
+                    } else {
+                        .Some(.Dynamic)
+                    }
+                },
+            }
+        }
+    }
+    let final_elem: SsaArrayElem = if saw_spread { .Dynamic } else { elem_ty ?? .Dynamic }
+    sc_record_expr(mut ctx, node, NarrowBinding {
+        ty: .Array { elem: final_elem },
+        prov: .Proven,
+        sem_ty: .None,
+        shape_id: .None,
+    })
+}
+
+fn sc_join_bindings(mut ctx: CheckCtx, a: NarrowBinding, b: NarrowBinding) -> NarrowBinding {
+    let jty = ssa_join_type(mut ctx.db.type_table, a.ty, b.ty)
+    let jprov = ssa_join_prov(a.prov, b.prov)
+    let jsem: Option<SemTypeId> = match (a.sem_ty, b.sem_ty) {
+        (.Some(sa), .Some(sb)) => .Some(sem_intern_union(mut ctx.type_table, [sa, sb])),
+        _ => .None,
+    }
+    let jsid: Option<u64> = match (a.shape_id, b.shape_id) {
+        (.Some(sa), .Some(sb)) if sa == sb => .Some(sa),
+        _ => .None,
+    }
+    NarrowBinding { ty: jty, prov: jprov, sem_ty: jsem, shape_id: jsid }
+}
+
+priv fn sc_lookup_method_sig_inner(
+    mut ctx: CheckCtx,
+    sem_ty: SemTypeId,
+    method_name: str,
+    mut visited: Set<u32>,
+    depth: u32,
+) -> Option<SemFuncSig> {
+    if depth > 16u32 || visited.contains(sem_ty.raw) { return .None }
+    visited.insert(sem_ty.raw)
+    match sem_type_get(ctx.type_table, sem_ty) {
+        .Class { def } => {
+            for m in def.methods {
+                if !m.is_static && m.name == method_name {
+                    return .Some(m.sig.clone())
+                }
+            }
+            for p in def.props {
+                if p.name == method_name {
+                    if sem_type_get(ctx.type_table, p.ty) is .Func { sig } {
+                        return .Some(sig.clone())
+                    }
+                }
+            }
+            if def.base is .Some(bt) {
+                return sc_lookup_method_sig_inner(mut ctx, bt, method_name, mut visited, depth + 1u32)
+            }
+            .None
+        },
+        .Interface { def } => {
+            for m in def.methods {
+                if !m.is_static && m.name == method_name {
+                    return .Some(m.sig.clone())
+                }
+            }
+            for p in def.props {
+                if p.name == method_name {
+                    if sem_type_get(ctx.type_table, p.ty) is .Func { sig } {
+                        return .Some(sig.clone())
+                    }
+                }
+            }
+            for ext in def.extends {
+                if sc_lookup_method_sig_inner(mut ctx, ext, method_name, mut visited, depth + 1u32) is .Some(sig) {
+                    return .Some(move sig)
+                }
+            }
+            .None
+        },
+        .Object { def } => {
+            for p in def.props {
+                if p.name == method_name {
+                    if sem_type_get(ctx.type_table, p.ty) is .Func { sig } {
+                        return .Some(sig.clone())
+                    }
+                }
+            }
+            .None
+        },
+        .Alias { def } if def.type_params.is_empty() => {
+            sc_lookup_method_sig_inner(mut ctx, def.target, method_name, mut visited, depth + 1u32)
+        },
+        .TypeRef { name, args } => {
+            if args.is_empty() {
+                if sem_lookup_named(ctx.type_table, name) is .Some(nid) {
+                    return sc_lookup_method_sig_inner(mut ctx, nid, method_name, mut visited, depth + 1u32)
+                }
+            } else if sem_lookup_named(ctx.type_table, name).is_some() {
+                let inst = sem_instantiate_named(mut ctx.type_table, name, args)
+                return sc_lookup_method_sig_inner(mut ctx, inst, method_name, mut visited, depth + 1u32)
+            }
+            .None
+        },
+        .Intersection { members } => {
+            for mem in members {
+                if sc_lookup_method_sig_inner(mut ctx, mem, method_name, mut visited, depth + 1u32) is .Some(sig) {
+                    return .Some(move sig)
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn sc_lookup_method_sig(mut ctx: CheckCtx, obj_b: NarrowBinding, method_name: str) -> Option<SemFuncSig> {
+    if obj_b.sem_ty is .Some(st) {
+        let visited: Set<u32> = Set.new()
+        if sc_lookup_method_sig_inner(mut ctx, st, method_name, mut visited, 0u32) is .Some(sig) {
+            return .Some(move sig)
+        }
+    }
+    let sid_opt: Option<u64> = match obj_b.shape_id {
+        .Some(sid) => .Some(sid),
+        .None => match obj_b.ty {
+            .Shape { shape_id } => .Some(shape_id),
+            _ => .None,
+        },
+    }
+    if sid_opt is .Some(sid) {
+        if sid < ctx.shape_planner.shapes.len() {
+            let sname = ctx.shape_planner.shapes[sid].name.clone()
+            if sem_lookup_named(ctx.type_table, sname) is .Some(nid) {
+                let visited2: Set<u32> = Set.new()
+                return sc_lookup_method_sig_inner(mut ctx, nid, method_name, mut visited2, 0u32)
+            }
+        }
+    }
+    .None
+}
+
+fn sc_guarded_binding_from_sem(mut ctx: CheckCtx, sem_ty: SemTypeId, recv_prov: TypeProvenance) -> NarrowBinding {
+    if sc_sem_is_any_or_unknown(ctx.type_table, sem_ty) {
+        return sc_dyn_binding()
+    }
+    let (ssa_ty, sid_opt) = sc_sem_to_ssa_and_shape(mut ctx, sem_ty)
+    let prov: TypeProvenance = if recv_prov == .Proven { .Proven } else { .Hinted }
+    NarrowBinding { ty: ssa_ty, prov, sem_ty: .Some(sem_ty), shape_id: sid_opt }
+}
+
+fn sc_resolve_prop_binding(mut ctx: CheckCtx, obj_b: NarrowBinding, prop_name: str) -> Option<NarrowBinding> {
+    if obj_b.shape_id is .Some(sid) {
+        if sc_shape_field_binding(ctx, sid, prop_name, obj_b.prov) is .Some(fb) {
+            return .Some(fb)
+        }
+    }
+    if obj_b.ty is .Shape { shape_id } {
+        if sc_shape_field_binding(ctx, shape_id, prop_name, obj_b.prov) is .Some(fb) {
+            return .Some(fb)
+        }
+    }
+    // Fall back to structural SemTypeTable view (supports generic instantiations & class/interface methods/props).
+    if obj_b.sem_ty is .Some(st) {
+        let resolved_st = match sem_type_get(ctx.type_table, st) {
+            .TypeRef { name, args } if !args.is_empty() && sem_lookup_named(ctx.type_table, name).is_some() => {
+                sem_instantiate_named(mut ctx.type_table, name, args)
+            },
+            _ => st,
+        }
+        if sem_extract_object_view(ctx.type_table, resolved_st) is .Some(obj_view) {
+            for p in obj_view.props {
+                if p.name == prop_name {
+                    // Optional properties always stay `.Hinted` or `.Dynamic` unless narrowed.
+                    let base_prov: TypeProvenance = if p.optional && obj_b.prov == .Proven { .Hinted } else { obj_b.prov }
+                    return .Some(sc_guarded_binding_from_sem(mut ctx, p.ty, base_prov))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn sc_check_call_expr(
+    mut ctx: CheckCtx,
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    bindings: jam_ts.Bindings,
+    node: jam_ts.NodeId,
+) -> NarrowBinding {
+    let cc = jam_ts.node_child_count(tree, node)
+    if cc == 0u64 {
+        return sc_record_expr(mut ctx, node, sc_dyn_binding())
+    }
+    let callee = sc_unwrap_parens(tree, jam_ts.node_child(tree, node, 0u64))
+    let ck = jam_ts.node_kind(tree, callee)
+
+    // Check argument expressions first (evaluating left-to-right).
+    for i in 1..cc {
+        let arg = jam_ts.node_child(tree, node, i)
+        if jam_ts.node_kind(tree, arg) == .SpreadElement && jam_ts.node_has_children(tree, arg) {
+            let _ = sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_first_child(tree, arg))
+        } else {
+            let _ = sc_check_expr(mut ctx, text, tree, bindings, arg)
+        }
+    }
+
+    // Direct global calls: `require(...)`, `btoa(...)`, `atob(...)`, `fetch(...)`, etc.
+    if ck == .Identifier {
+        let cname = jam_ts.node_spelling(text, tree, callee)
+        if cname == "require" {
+            narrow_invalidate_closure_mutated(mut ctx.env)
+            return sc_record_expr_noted(mut ctx, node, sc_dyn_binding(), "CJS require() boundary")
+        }
+        if intrinsic_lookup(ctx.catalog, "", cname) is .Some(desc) {
+            sc_record_intrinsic(mut ctx, node, desc)
+            narrow_invalidate_closure_mutated(mut ctx.env)
+            let rb = sc_intrinsic_ret_binding(desc)
+            return sc_record_expr_noted(mut ctx, node, rb, "intrinsic ${desc.qualified_name}")
+        }
+        if cname == "Number" {
+            narrow_invalidate_closure_mutated(mut ctx.env)
+            return sc_record_expr_noted(mut ctx, node, NarrowBinding { ty: .F64, prov: .Hinted, sem_ty: .Some(SEM_TY_F64) }, "global Number()")
+        }
+        if cname == "String" {
+            narrow_invalidate_closure_mutated(mut ctx.env)
+            return sc_record_expr_noted(mut ctx, node, NarrowBinding { ty: .Str, prov: .Hinted, sem_ty: .Some(SEM_TY_STRING) }, "global String()")
+        }
+        if cname == "Boolean" {
+            narrow_invalidate_closure_mutated(mut ctx.env)
+            return sc_record_expr_noted(mut ctx, node, NarrowBinding { ty: .Bool, prov: .Hinted, sem_ty: .Some(SEM_TY_BOOL) }, "global Boolean()")
+        }
+        if ctx.fn_ret_types.lookup(cname) is .Some(rb) {
+            narrow_invalidate_closure_mutated(mut ctx.env)
+            return sc_record_expr_noted(mut ctx, node, rb, "call to '$cname'")
+        }
+        // Resolve return type from `.Func` signature on local or imported/`.d.ts` binding (always guarded per P6).
+        let callee_b = sc_check_expr(mut ctx, text, tree, bindings, callee)
+        if callee_b.sem_ty is .Some(cst) {
+            if sem_type_get(ctx.type_table, cst) is .Func { sig } {
+                let rb = sc_guarded_binding_from_sem(mut ctx, sig.ret, ssa_join_prov(callee_b.prov, .Hinted))
+                narrow_invalidate_closure_mutated(mut ctx.env)
+                return sc_record_expr_noted(mut ctx, node, rb, "call to typed '$cname'")
+            }
+        }
+        narrow_invalidate_closure_mutated(mut ctx.env)
+        return sc_record_expr_noted(mut ctx, node, sc_dyn_binding(), "call to '$cname'")
+    }
+
+    // Static or method intrinsic calls: `Math.sqrt`, `JSON.parse`, `Array.isArray`, `s.toUpperCase`, etc.
+    if ck == .PropertyAccessExpression && jam_ts.node_child_count(tree, callee) >= 2u64 {
+        let recv_node = sc_unwrap_parens(tree, jam_ts.node_child(tree, callee, 0u64))
+        let prop_node = jam_ts.node_child(tree, callee, jam_ts.node_child_count(tree, callee) - 1u64)
+        let prop_name = jam_ts.node_spelling(text, tree, prop_node)
+        let rk = jam_ts.node_kind(tree, recv_node)
+
+        if rk == .Identifier {
+            let rname = jam_ts.node_spelling(text, tree, recv_node)
+            // Nested static receiver check (`crypto.subtle.digest` handled below).
+            if intrinsic_lookup(ctx.catalog, rname, prop_name) is .Some(desc) && desc.is_static {
+                sc_record_intrinsic(mut ctx, node, desc)
+                narrow_invalidate_closure_mutated(mut ctx.env)
+                let rb = sc_intrinsic_ret_binding(desc)
+                let reason = if desc.qualified_name == "JSON.parse" {
+                    "JSON.parse returns unvalidated data"
+                } else {
+                    "intrinsic ${desc.qualified_name}"
+                }
+                return sc_record_expr_noted(mut ctx, node, rb, reason)
+            }
+        }
+        if rk == .PropertyAccessExpression && jam_ts.node_child_count(tree, recv_node) >= 2u64 {
+            let r0 = sc_unwrap_parens(tree, jam_ts.node_child(tree, recv_node, 0u64))
+            let r1 = jam_ts.node_child(tree, recv_node, jam_ts.node_child_count(tree, recv_node) - 1u64)
+            if jam_ts.node_kind(tree, r0) == .Identifier {
+                let qrecv = "${jam_ts.node_spelling(text, tree, r0)}.${jam_ts.node_spelling(text, tree, r1)}"
+                if intrinsic_lookup(ctx.catalog, qrecv, prop_name) is .Some(desc) && desc.is_static {
+                    sc_record_intrinsic(mut ctx, node, desc)
+                    narrow_invalidate_closure_mutated(mut ctx.env)
+                    let rb = sc_intrinsic_ret_binding(desc)
+                    return sc_record_expr_noted(mut ctx, node, rb, "intrinsic ${desc.qualified_name}")
+                }
+            }
+        }
+
+        // Instance method call on a `.Proven` or `.Hinted` receiver (`Str`, `Array`, `WebObj`, `Number`).
+        // `.Hinted` receivers ALWAYS preserve `.Hinted` provenance on return (never upgraded to `.Proven`).
+        let recv_b = sc_check_expr(mut ctx, text, tree, bindings, recv_node)
+        let inst_recv = if recv_b.prov is .Proven | .Hinted {
+            match recv_b.ty {
+                .Str => "String",
+                .Array { .. } => "Array",
+                .WebObj { kind } => sc_web_kind_name(kind),
+                .I32 | .F64 => "Number",
+                _ => "",
+            }
+        } else {
+            ""
+        }
+        if !inst_recv.is_empty() {
+            if intrinsic_lookup(ctx.catalog, inst_recv, prop_name) is .Some(desc) && !desc.is_static && !desc.is_getter {
+                sc_record_intrinsic(mut ctx, node, desc)
+                narrow_invalidate_closure_mutated(mut ctx.env)
+                let base_rb = sc_intrinsic_ret_binding(desc)
+                let rb = if recv_b.prov == .Proven {
+                    base_rb
+                } else {
+                    NarrowBinding {
+                        ty: base_rb.ty,
+                        prov: ssa_join_prov(recv_b.prov, base_rb.prov),
+                        sem_ty: base_rb.sem_ty,
+                        shape_id: base_rb.shape_id,
+                    }
+                }
+                return sc_record_expr_noted(mut ctx, node, rb, "intrinsic ${desc.qualified_name}")
+            }
+        }
+        // `SemClassDef` / `SemInterfaceDef` / `SemObjectDef` / generic `TypeRef` method lookup (guarded `.Hinted`).
+        if sc_lookup_method_sig(mut ctx, recv_b, prop_name) is .Some(msig) {
+            let rb = sc_guarded_binding_from_sem(mut ctx, msig.ret, .Hinted)
+            narrow_invalidate_closure_mutated(mut ctx.env)
+            return sc_record_expr_noted(mut ctx, node, rb, "method '.$prop_name'")
+        }
+        narrow_invalidate_closure_mutated(mut ctx.env)
+        return sc_record_expr_noted(mut ctx, node, sc_dyn_binding(), "dynamic method call '.$prop_name'")
+    }
+
+    let _ = sc_check_expr(mut ctx, text, tree, bindings, callee)
+    narrow_invalidate_closure_mutated(mut ctx.env)
+    sc_record_expr_noted(mut ctx, node, sc_dyn_binding(), "dynamic call")
+}
+
+priv fn sc_check_new_expr(
+    mut ctx: CheckCtx,
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    bindings: jam_ts.Bindings,
+    node: jam_ts.NodeId,
+) -> NarrowBinding {
+    let cc = jam_ts.node_child_count(tree, node)
+    if cc == 0u64 {
+        return sc_record_expr(mut ctx, node, sc_dyn_binding())
+    }
+    let ctor_node = sc_unwrap_parens(tree, jam_ts.node_child(tree, node, 0u64))
+    for i in 1..cc {
+        let _ = sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_child(tree, node, i))
+    }
+    if jam_ts.node_kind(tree, ctor_node) == .Identifier {
+        let cname = jam_ts.node_spelling(text, tree, ctor_node)
+        let resolved_cname = ctx.var_class_names.lookup(cname) ?? cname
+        // Local class, ClassExpression, or synthesized ES5 constructor -> `.Hinted` with planned shape ID.
+        if ctx.shape_planner.class_to_shape.lookup(resolved_cname) is .Some(sid) {
+            let c_sem = sem_lookup_named(ctx.type_table, resolved_cname)
+            narrow_invalidate_closure_mutated(mut ctx.env)
+            return sc_record_expr_noted(mut ctx, node, NarrowBinding {
+                ty: .Shape { shape_id: sid },
+                prov: .Hinted,
+                sem_ty: c_sem,
+                shape_id: .Some(sid),
+            }, "class instance layout unverified")
+        }
+        // Web API intrinsic constructor (`new URL(...)`, `new Headers(...)`, etc.).
+        if intrinsic_lookup(ctx.catalog, cname, "constructor") is .Some(desc) {
+            sc_record_intrinsic(mut ctx, node, desc)
+            narrow_invalidate_closure_mutated(mut ctx.env)
+            return sc_record_expr(mut ctx, node, sc_intrinsic_ret_binding(desc))
+        }
+    }
+    narrow_invalidate_closure_mutated(mut ctx.env)
+    sc_record_expr_noted(mut ctx, node, sc_dyn_binding(), "unknown constructor")
+}
+
+priv fn sc_check_prop_access(
+    mut ctx: CheckCtx,
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    bindings: jam_ts.Bindings,
+    node: jam_ts.NodeId,
+) -> NarrowBinding {
+    let cc = jam_ts.node_child_count(tree, node)
+    if cc < 2u64 {
+        return sc_record_expr(mut ctx, node, sc_dyn_binding())
+    }
+    let obj_node = sc_unwrap_parens(tree, jam_ts.node_child(tree, node, 0u64))
+    let prop_node = jam_ts.node_child(tree, node, cc - 1u64)
+    let prop_name = jam_ts.node_spelling(text, tree, prop_node)
+    let obj_b = sc_check_expr(mut ctx, text, tree, bindings, obj_node)
+
+    if sc_resolve_prop_binding(mut ctx, obj_b, prop_name) is .Some(fb) {
+        return sc_record_expr_noted(mut ctx, node, fb, "field '.$prop_name' on hinted object")
+    }
+    if obj_b.prov is .Proven | .Hinted {
+        let inst_recv = match obj_b.ty {
+            .Str => "String",
+            .Array { .. } => "Array",
+            .WebObj { kind } => sc_web_kind_name(kind),
+            _ => "",
+        }
+        if !inst_recv.is_empty() {
+            if intrinsic_lookup(ctx.catalog, inst_recv, prop_name) is .Some(desc) && desc.is_getter {
+                sc_record_intrinsic(mut ctx, node, desc)
+                let base_rb = sc_intrinsic_ret_binding(desc)
+                let rb = if obj_b.prov == .Proven {
+                    base_rb
+                } else {
+                    NarrowBinding {
+                        ty: base_rb.ty,
+                        prov: ssa_join_prov(obj_b.prov, base_rb.prov),
+                        sem_ty: base_rb.sem_ty,
+                        shape_id: base_rb.shape_id,
+                    }
+                }
+                return sc_record_expr_noted(mut ctx, node, rb, "hinted intrinsic getter ${desc.qualified_name}")
+            }
+        }
+        if prop_name == "length" && obj_b.ty == .Str {
+            return sc_record_expr_noted(mut ctx, node, NarrowBinding { ty: .I32, prov: obj_b.prov, sem_ty: .Some(SEM_TY_I32) }, "hinted .length")
+        }
+    }
+    if prop_name == "length" && obj_b.ty is .Str | .Array { .. } {
+        return sc_record_expr_noted(mut ctx, node, NarrowBinding { ty: .I32, prov: .Hinted, sem_ty: .Some(SEM_TY_I32) }, "hinted .length")
+    }
+    if (prop_name == "url" || prop_name == "method") && (obj_b.ty is .WebObj { kind: .Request }) {
+        return sc_record_expr_noted(mut ctx, node, NarrowBinding { ty: .Str, prov: .Hinted, sem_ty: .Some(SEM_TY_STRING) }, "hinted Request.$prop_name")
+    }
+    if obj_b.ty is .WebObj { kind: .Url } {
+        if prop_name == "pathname" || prop_name == "search" || prop_name == "href" || prop_name == "host" || prop_name == "hostname" || prop_name == "protocol" || prop_name == "hash" || prop_name == "origin" {
+            return sc_record_expr_noted(mut ctx, node, NarrowBinding { ty: .Str, prov: .Hinted, sem_ty: .Some(SEM_TY_STRING) }, "hinted URL.$prop_name")
+        }
+        if prop_name == "searchParams" {
+            return sc_record_expr_noted(mut ctx, node, NarrowBinding { ty: .WebObj { kind: .UrlSearchParams }, prov: .Hinted }, "hinted URL.searchParams")
+        }
+    }
+    sc_record_expr_noted(mut ctx, node, sc_dyn_binding(), "dynamic property access '.$prop_name'")
+}
+
+priv fn sc_check_binary_expr(
+    mut ctx: CheckCtx,
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    bindings: jam_ts.Bindings,
+    node: jam_ts.NodeId,
+) -> NarrowBinding {
+    if jam_ts.node_child_count(tree, node) < 3u64 {
+        return sc_record_expr(mut ctx, node, sc_dyn_binding())
+    }
+    let lhs_node = jam_ts.node_child(tree, node, 0u64)
+    let op_k = jam_ts.node_kind(tree, jam_ts.node_child(tree, node, 1u64))
+    let rhs_node = jam_ts.node_child(tree, node, 2u64)
+
+    // Assignment invalidation (`x = expr`, `x += expr`, `x.prop = expr`).
+    let is_assign = op_k is .EqualsToken | .PlusEqualsToken | .MinusEqualsToken | .AsteriskEqualsToken |
+        .SlashEqualsToken | .PercentEqualsToken | .AsteriskAsteriskEqualsToken |
+        .AmpersandEqualsToken | .BarEqualsToken | .CaretEqualsToken |
+        .LessThanLessThanEqualsToken | .GreaterThanGreaterThanEqualsToken |
+        .GreaterThanGreaterThanGreaterThanEqualsToken |
+        .AmpersandAmpersandEqualsToken | .BarBarEqualsToken | .QuestionQuestionEqualsToken
+    if is_assign {
+        let rb = sc_check_expr(mut ctx, text, tree, bindings, rhs_node)
+        let target = sc_unwrap_parens(tree, lhs_node)
+        if jam_ts.node_kind(tree, target) == .Identifier {
+            let nm = jam_ts.node_spelling(text, tree, target)
+            narrow_invalidate(mut ctx.env, nm)
+            let new_b = if op_k == .EqualsToken {
+                rb
+            } else {
+                sc_dyn_binding()
+            }
+            narrow_set(mut ctx.env, nm, new_b)
+            sc_record_ref_sym(mut ctx, bindings, tree, target, new_b)
+            return sc_record_expr(mut ctx, node, new_b)
+        }
+        if jam_ts.node_kind(tree, target) == .PropertyAccessExpression && jam_ts.node_has_children(tree, target) {
+            let obj = sc_unwrap_parens(tree, jam_ts.node_first_child(tree, target))
+            if jam_ts.node_kind(tree, obj) == .Identifier {
+                narrow_invalidate(mut ctx.env, jam_ts.node_spelling(text, tree, obj))
+            }
+        }
+        if jam_ts.node_kind(tree, target) is .ObjectLiteralExpression | .ArrayLiteralExpression {
+            let stack: Vec<jam_ts.NodeId> = [target]
+            while !stack.is_empty() {
+                let p = stack.pop() ?? break
+                let pk = jam_ts.node_kind(tree, p)
+                if pk == .Identifier {
+                    narrow_invalidate(mut ctx.env, jam_ts.node_spelling(text, tree, p))
+                } else {
+                    for ch in jam_ts.node_children(tree, p) { stack.push(ch) }
+                }
+            }
+        }
+        return sc_record_expr(mut ctx, node, rb)
+    }
+
+    // Logical short-circuit narrowing: `a && b`, `a || b`, `a ?? b`.
+    if op_k == .AmpersandAmpersandToken {
+        let lb = sc_check_expr(mut ctx, text, tree, bindings, lhs_node)
+        let lfacts = extract_narrow_facts(text, tree, lhs_node)
+        let saved = narrow_clone(ctx.env)
+        narrow_apply_guards(mut ctx.env, mut ctx.db.type_table, mut ctx.type_table, ctx.shape_planner, lfacts.when_true)
+        let rb = sc_check_expr(mut ctx, text, tree, bindings, rhs_node)
+        ctx.env = move saved
+        let joined_ty = ssa_join_type(mut ctx.db.type_table, lb.ty, rb.ty)
+        let joined_prov = ssa_join_prov(lb.prov, rb.prov)
+        return sc_record_expr(mut ctx, node, NarrowBinding { ty: joined_ty, prov: joined_prov })
+    }
+    if op_k == .BarBarToken {
+        let lb = sc_check_expr(mut ctx, text, tree, bindings, lhs_node)
+        let lfacts = extract_narrow_facts(text, tree, lhs_node)
+        let saved = narrow_clone(ctx.env)
+        narrow_apply_guards(mut ctx.env, mut ctx.db.type_table, mut ctx.type_table, ctx.shape_planner, lfacts.when_false)
+        let rb = sc_check_expr(mut ctx, text, tree, bindings, rhs_node)
+        ctx.env = move saved
+        let joined_ty = ssa_join_type(mut ctx.db.type_table, lb.ty, rb.ty)
+        let joined_prov = ssa_join_prov(lb.prov, rb.prov)
+        return sc_record_expr(mut ctx, node, NarrowBinding { ty: joined_ty, prov: joined_prov })
+    }
+    if op_k == .QuestionQuestionToken {
+        let lb = sc_check_expr(mut ctx, text, tree, bindings, lhs_node)
+        let saved = narrow_clone(ctx.env)
+        let unwrapped_lhs = sc_unwrap_parens(tree, lhs_node)
+        if jam_ts.node_kind(tree, unwrapped_lhs) == .Identifier {
+            let nm = jam_ts.node_spelling(text, tree, unwrapped_lhs)
+            narrow_apply_guard(mut ctx.env, mut ctx.db.type_table, mut ctx.type_table, ctx.shape_planner, NarrowGuard.Nullish {
+                name: nm, is_null: true, is_undef: true, negated: false,
+            })
+        }
+        let rb = sc_check_expr(mut ctx, text, tree, bindings, rhs_node)
+        ctx.env = move saved
+        // Non-nullish join: drop null/undefined from lhs when rhs is non-nullish.
+        let non_null_lhs = narrow_remove_ssa_member_check(mut ctx, lb.ty)
+        let joined_ty = ssa_join_type(mut ctx.db.type_table, non_null_lhs, rb.ty)
+        let joined_prov = ssa_join_prov(lb.prov, rb.prov)
+        return sc_record_expr(mut ctx, node, NarrowBinding { ty: joined_ty, prov: joined_prov })
+    }
+
+    let lb = sc_check_expr(mut ctx, text, tree, bindings, lhs_node)
+    let rb = sc_check_expr(mut ctx, text, tree, bindings, rhs_node)
+
+    if op_k == .CommaToken {
+        return sc_record_expr(mut ctx, node, rb)
+    }
+
+    // Comparison operators always yield boolean.
+    if op_k is .EqualsEqualsToken | .EqualsEqualsEqualsToken | .ExclamationEqualsToken |
+        .ExclamationEqualsEqualsToken | .LessThanToken | .LessThanEqualsToken |
+        .GreaterThanToken | .GreaterThanEqualsToken | .InKeyword | .InstanceOfKeyword
+    {
+        return sc_record_expr(mut ctx, node, NarrowBinding {
+            ty: .Bool,
+            prov: .Proven,
+            sem_ty: .Some(SEM_TY_BOOL),
+            shape_id: .None,
+        })
+    }
+
+    // `+`: numeric add or string concat when operands are Proven (or propagate Hinted).
+    if op_k == .PlusToken {
+        let jprov = ssa_join_prov(lb.prov, rb.prov)
+        if sc_is_numeric_ty(lb.ty) && sc_is_numeric_ty(rb.ty) {
+            return sc_record_expr_noted(mut ctx, node, NarrowBinding { ty: .F64, prov: jprov, sem_ty: .Some(SEM_TY_F64) }, "numeric '+' on non-proven operand")
+        }
+        if (lb.ty == .Str || rb.ty == .Str) && lb.prov == .Proven && rb.prov == .Proven {
+            return sc_record_expr(mut ctx, node, NarrowBinding { ty: .Str, prov: .Proven, sem_ty: .Some(SEM_TY_STRING) })
+        }
+        return sc_record_expr_noted(mut ctx, node, sc_dyn_binding(), "dynamic '+' operand")
+    }
+
+    // Bitwise ops yield i32 when both operands are numeric.
+    if op_k is .AmpersandToken | .BarToken | .CaretToken | .LessThanLessThanToken |
+        .GreaterThanGreaterThanToken | .GreaterThanGreaterThanGreaterThanToken
+    {
+        if sc_is_numeric_ty(lb.ty) && sc_is_numeric_ty(rb.ty) {
+            let jprov = ssa_join_prov(lb.prov, rb.prov)
+            return sc_record_expr_noted(mut ctx, node, NarrowBinding { ty: .I32, prov: jprov, sem_ty: .Some(SEM_TY_I32) }, "bitwise op on non-proven operand")
+        }
+        return sc_record_expr_noted(mut ctx, node, sc_dyn_binding(), "dynamic bitwise operand")
+    }
+
+    // Pure arithmetic ops yield f64 when operands are numeric.
+    if op_k is .MinusToken | .AsteriskToken | .SlashToken | .PercentToken | .AsteriskAsteriskToken {
+        if sc_is_numeric_ty(lb.ty) && sc_is_numeric_ty(rb.ty) {
+            let jprov = ssa_join_prov(lb.prov, rb.prov)
+            return sc_record_expr_noted(mut ctx, node, NarrowBinding { ty: .F64, prov: jprov, sem_ty: .Some(SEM_TY_F64) }, "arithmetic op on non-proven operand")
+        }
+        return sc_record_expr_noted(mut ctx, node, sc_dyn_binding(), "dynamic arithmetic operand")
+    }
+
+    sc_record_expr(mut ctx, node, sc_dyn_binding())
+}
+
+fn narrow_remove_ssa_member_check(mut ctx: CheckCtx, ty: SsaType) -> SsaType {
+    match ty {
+        .Union { union_id } if union_id < ctx.db.type_table.unions.len() => {
+            let kept: Vec<SsaType> = []
+            for m in ctx.db.type_table.unions[union_id].members {
+                if m != .Null && m != .Undefined { kept.push(m) }
+            }
+            if kept.is_empty() { .Never } else { ssa_intern_union(mut ctx.db.type_table, kept) }
+        },
+        .Null | .Undefined => .Never,
+        _ => ty,
+    }
+}
+
+fn sc_check_expr(
+    mut ctx: CheckCtx,
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    bindings: jam_ts.Bindings,
+    node: jam_ts.NodeId,
+) -> NarrowBinding {
+    let nk = jam_ts.node_kind(tree, node)
+    match nk {
+        .NumericLiteral => {
+            let sp = jam_ts.node_spelling(text, tree, node)
+            let res = if sc_is_exact_i32_str(sp) {
+                NarrowBinding { ty: .I32, prov: .Proven, sem_ty: .Some(SEM_TY_I32) }
+            } else {
+                NarrowBinding { ty: .F64, prov: .Proven, sem_ty: .Some(SEM_TY_F64) }
+            }
+            sc_record_expr(mut ctx, node, res)
+        },
+        .StringLiteral | .NoSubstitutionTemplateLiteral => {
+            let s = jam_ts.node_spelling(text, tree, node)
+            let lit = sem_intern_lit_str(mut ctx.type_table, s)
+            sc_record_expr(mut ctx, node, NarrowBinding { ty: .Str, prov: .Proven, sem_ty: .Some(lit) })
+        },
+        .TemplateExpression => {
+            for c in jam_ts.node_children(tree, node) {
+                if jam_ts.node_kind(tree, c) == .TemplateSpan && jam_ts.node_has_children(tree, c) {
+                    let _ = sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_first_child(tree, c))
+                }
+            }
+            sc_record_expr(mut ctx, node, NarrowBinding { ty: .Str, prov: .Proven, sem_ty: .Some(SEM_TY_STRING) })
+        },
+        .TrueKeyword => {
+            let lt = sem_intern_lit_bool(mut ctx.type_table, true)
+            sc_record_expr(mut ctx, node, NarrowBinding { ty: .Bool, prov: .Proven, sem_ty: .Some(lt) })
+        },
+        .FalseKeyword => {
+            let lf = sem_intern_lit_bool(mut ctx.type_table, false)
+            sc_record_expr(mut ctx, node, NarrowBinding { ty: .Bool, prov: .Proven, sem_ty: .Some(lf) })
+        },
+        .NullKeyword => sc_record_expr(mut ctx, node, NarrowBinding { ty: .Null, prov: .Proven, sem_ty: .Some(SEM_TY_NULL) }),
+        .UndefinedKeyword => sc_record_expr(mut ctx, node, NarrowBinding { ty: .Undefined, prov: .Proven, sem_ty: .Some(SEM_TY_UNDEFINED) }),
+        .ThisKeyword => {
+            if !ctx.cur_class_name.is_empty() {
+                if ctx.shape_planner.class_to_shape.lookup(ctx.cur_class_name) is .Some(sid) {
+                    return sc_record_expr_noted(mut ctx, node, NarrowBinding {
+                        ty: .Shape { shape_id: sid },
+                        prov: .Hinted,
+                        sem_ty: sem_lookup_named(ctx.type_table, ctx.cur_class_name),
+                        shape_id: .Some(sid),
+                    }, "rebindable class this")
+                }
+            }
+            sc_record_expr_noted(mut ctx, node, sc_dyn_binding(), "dynamic this")
+        },
+        .Identifier => {
+            let nm = jam_ts.node_spelling(text, tree, node)
+            if nm == "undefined" {
+                return sc_record_expr(mut ctx, node, NarrowBinding { ty: .Undefined, prov: .Proven, sem_ty: .Some(SEM_TY_UNDEFINED) })
+            }
+            if narrow_lookup(ctx.env, nm) is .Some(b) {
+                sc_record_ref_sym(mut ctx, bindings, tree, node, b)
+                return sc_record_expr(mut ctx, node, b)
+            }
+            if !narrow_is_invalidated(ctx.env, nm) {
+                if ctx.module_val_types.lookup(nm) is .Some(mb) {
+                    sc_record_ref_sym(mut ctx, bindings, tree, node, mb)
+                    return sc_record_expr(mut ctx, node, mb)
+                }
+            }
+            if ctx.import_sources.lookup(nm) is .Some(bid) {
+                let ib = if ctx.import_is_dynamic.contains(nm) {
+                    // Allow guarded `.d.ts` `.Hinted` expectations on CJS/external imports (never `.Proven`).
+                    if ctx.import_dep_map.lookup(nm) is .Some((dep_id, imp_nm)) {
+                        if ctx.dts_value_bindings.lookup(dep_id) is .Some(dm) {
+                            dm.lookup(imp_nm) ?? sc_dyn_binding()
+                        } else {
+                            sc_dyn_binding()
+                        }
+                    } else {
+                        sc_dyn_binding()
+                    }
+                } else if ctx.exported_binding_types.lookup(bid) is .Some(eb) {
+                    eb
+                } else if ctx.import_dep_map.lookup(nm) is .Some((dep_id, imp_nm)) {
+                    sc_lookup_export_binding_in_ctx(ctx, dep_id, imp_nm) ?? sc_dyn_binding()
+                } else {
+                    sc_dyn_binding()
+                }
+                return sc_record_expr_noted(mut ctx, node, ib, "imported binding '$nm'")
+            }
+            if ctx.import_dep_map.lookup(nm) is .Some((dep_id, imp_nm)) {
+                if sc_lookup_export_binding_in_ctx(ctx, dep_id, imp_nm) is .Some(ib) {
+                    return sc_record_expr_noted(mut ctx, node, ib, "imported binding '$nm'")
+                }
+            }
+            if nm == "Array" || nm == "Object" || nm == "Math" || nm == "JSON" || nm == "Promise"
+                || nm == "RegExp" || nm == "Date" || nm == "Map" || nm == "Set" || nm == "Reflect"
+                || nm == "Uint8Array" || nm == "ArrayBuffer" || nm == "URL" || nm == "URLSearchParams"
+                || nm == "Headers" || nm == "Request" || nm == "Response" || nm == "TextEncoder"
+                || nm == "TextDecoder" || nm == "ReadableStream" || nm == "CompressionStream"
+                || nm == "DecompressionStream" || nm == "crypto" || nm == "Number" || nm == "String" || nm == "Boolean" {
+                return sc_record_expr(mut ctx, node, sc_dyn_binding())
+            }
+            sc_record_expr_noted(mut ctx, node, sc_dyn_binding(), "unresolved identifier '$nm'")
+        },
+        .ParenthesizedExpression => {
+            if jam_ts.node_has_children(tree, node) {
+                let inner = sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_first_child(tree, node))
+                sc_record_expr(mut ctx, node, inner)
+            } else {
+                sc_record_expr(mut ctx, node, sc_dyn_binding())
+            }
+        },
+        .AsExpression => {
+            let inner = if jam_ts.node_has_children(tree, node) {
+                sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_first_child(tree, node))
+            } else {
+                sc_dyn_binding()
+            }
+            let _ = inner
+            if sc_find_type_annotation(tree, node) is .Some(tn) {
+                let target_sem = sc_lower_type_node(mut ctx, text, tree, tn)
+                if sc_sem_is_any(ctx.type_table, target_sem) {
+                    return sc_record_expr_noted(mut ctx, node, sc_dyn_binding(), "type assertion (as any)")
+                }
+                if sc_sem_is_any_or_unknown(ctx.type_table, target_sem) {
+                    return sc_record_expr_noted(mut ctx, node, sc_dyn_binding(), "type assertion (as unknown)")
+                }
+                let (ssa_ty, sid_opt) = sc_sem_to_ssa_and_shape(mut ctx, target_sem)
+                return sc_record_expr_noted(mut ctx, node, NarrowBinding {
+                    ty: ssa_ty, prov: .Hinted, sem_ty: .Some(target_sem), shape_id: sid_opt,
+                }, "type assertion (as T)")
+            }
+            sc_record_expr_noted(mut ctx, node, NarrowBinding { ty: inner.ty, prov: .Hinted, sem_ty: inner.sem_ty, shape_id: inner.shape_id }, "type assertion (as T)")
+        },
+        .TypeAssertionExpression => {
+            let cc = jam_ts.node_child_count(tree, node)
+            if cc > 0u64 {
+                let _ = sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_child(tree, node, cc - 1u64))
+            }
+            if sc_find_type_annotation(tree, node) is .Some(tn) {
+                let target_sem = sc_lower_type_node(mut ctx, text, tree, tn)
+                if sc_sem_is_any_or_unknown(ctx.type_table, target_sem) {
+                    return sc_record_expr_noted(mut ctx, node, sc_dyn_binding(), "type assertion (<any|unknown>)")
+                }
+                let (ssa_ty, sid_opt) = sc_sem_to_ssa_and_shape(mut ctx, target_sem)
+                return sc_record_expr_noted(mut ctx, node, NarrowBinding {
+                    ty: ssa_ty, prov: .Hinted, sem_ty: .Some(target_sem), shape_id: sid_opt,
+                }, "type assertion (<T>)")
+            }
+            sc_record_expr_noted(mut ctx, node, NarrowBinding { ty: .Dynamic, prov: .Hinted }, "type assertion (<T>)")
+        },
+        .NonNullExpression => {
+            let inner = if jam_ts.node_has_children(tree, node) {
+                sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_first_child(tree, node))
+            } else {
+                sc_dyn_binding()
+            }
+            let non_null_ty = narrow_remove_ssa_member_check(mut ctx, inner.ty)
+            // `!` is NEVER `.Proven` (Jam P6).
+            sc_record_expr_noted(mut ctx, node, NarrowBinding {
+                ty: non_null_ty,
+                prov: if inner.prov == .Dynamic { .Hinted } else { .Hinted },
+                sem_ty: inner.sem_ty,
+                shape_id: inner.shape_id,
+            }, "non-null assertion (!)")
+        },
+        .SatisfiesExpression => {
+            if jam_ts.node_has_children(tree, node) {
+                let inner = sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_first_child(tree, node))
+                sc_record_expr(mut ctx, node, inner)
+            } else {
+                sc_record_expr(mut ctx, node, sc_dyn_binding())
+            }
+        },
+        .TypeOfExpression => {
+            if jam_ts.node_has_children(tree, node) {
+                let _ = sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_first_child(tree, node))
+            }
+            sc_record_expr(mut ctx, node, NarrowBinding { ty: .Str, prov: .Proven, sem_ty: .Some(SEM_TY_STRING) })
+        },
+        .VoidExpression => {
+            if jam_ts.node_has_children(tree, node) {
+                let _ = sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_first_child(tree, node))
+            }
+            sc_record_expr(mut ctx, node, NarrowBinding { ty: .Undefined, prov: .Proven, sem_ty: .Some(SEM_TY_UNDEFINED) })
+        },
+        .PrefixUnaryExpression | .PostfixUnaryExpression => {
+            let op = jam_ts.node_op(tree, node)
+            if !jam_ts.node_has_children(tree, node) {
+                return sc_record_expr(mut ctx, node, sc_dyn_binding())
+            }
+            let inner_node = jam_ts.node_first_child(tree, node)
+            let inner_b = sc_check_expr(mut ctx, text, tree, bindings, inner_node)
+            if op == .Not {
+                return sc_record_expr(mut ctx, node, NarrowBinding { ty: .Bool, prov: .Proven, sem_ty: .Some(SEM_TY_BOOL) })
+            }
+            if op == .TypeOf {
+                return sc_record_expr(mut ctx, node, NarrowBinding { ty: .Str, prov: .Proven, sem_ty: .Some(SEM_TY_STRING) })
+            }
+            if op == .Void {
+                return sc_record_expr(mut ctx, node, NarrowBinding { ty: .Undefined, prov: .Proven, sem_ty: .Some(SEM_TY_UNDEFINED) })
+            }
+            if op is .Increment | .Decrement {
+                let u = sc_unwrap_parens(tree, inner_node)
+                if jam_ts.node_kind(tree, u) == .Identifier {
+                    narrow_invalidate(mut ctx.env, jam_ts.node_spelling(text, tree, u))
+                } else if jam_ts.node_kind(tree, u) == .PropertyAccessExpression && jam_ts.node_has_children(tree, u) {
+                    let obj = sc_unwrap_parens(tree, jam_ts.node_first_child(tree, u))
+                    if jam_ts.node_kind(tree, obj) == .Identifier {
+                        narrow_invalidate(mut ctx.env, jam_ts.node_spelling(text, tree, obj))
+                    }
+                }
+                if sc_is_numeric_ty(inner_b.ty) {
+                    return sc_record_expr(mut ctx, node, NarrowBinding { ty: .F64, prov: inner_b.prov, sem_ty: .Some(SEM_TY_F64) })
+                }
+                return sc_record_expr_noted(mut ctx, node, sc_dyn_binding(), "dynamic increment/decrement")
+            }
+            if op is .Minus | .Plus && sc_is_numeric_ty(inner_b.ty) {
+                return sc_record_expr(mut ctx, node, NarrowBinding { ty: .F64, prov: inner_b.prov, sem_ty: .Some(SEM_TY_F64) })
+            }
+            if op == .BitNot && sc_is_numeric_ty(inner_b.ty) {
+                return sc_record_expr(mut ctx, node, NarrowBinding { ty: .I32, prov: inner_b.prov, sem_ty: .Some(SEM_TY_I32) })
+            }
+            sc_record_expr_noted(mut ctx, node, sc_dyn_binding(), "dynamic unary op")
+        },
+        .BinaryExpression => sc_check_binary_expr(mut ctx, text, tree, bindings, node),
+        .ConditionalExpression => {
+            let cc = jam_ts.node_child_count(tree, node)
+            if cc >= 5u64 {
+                let cond_n = jam_ts.node_child(tree, node, 0u64)
+                let _ = sc_check_expr(mut ctx, text, tree, bindings, cond_n)
+                let facts = extract_narrow_facts(text, tree, cond_n)
+                let base = narrow_clone(ctx.env)
+
+                ctx.env = narrow_clone(base)
+                narrow_apply_guards(mut ctx.env, mut ctx.db.type_table, mut ctx.type_table, ctx.shape_planner, facts.when_true)
+                let tb = sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_child(tree, node, 2u64))
+                let env_t = narrow_clone(ctx.env)
+
+                ctx.env = narrow_clone(base)
+                narrow_apply_guards(mut ctx.env, mut ctx.db.type_table, mut ctx.type_table, ctx.shape_planner, facts.when_false)
+                let eb = sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_child(tree, node, 4u64))
+                let env_e = narrow_clone(ctx.env)
+
+                ctx.env = narrow_join(mut ctx.db.type_table, mut ctx.type_table, base, env_t, env_e)
+                let jty = ssa_join_type(mut ctx.db.type_table, tb.ty, eb.ty)
+                let jprov = ssa_join_prov(tb.prov, eb.prov)
+                let jsem: Option<SemTypeId> = match (tb.sem_ty, eb.sem_ty) {
+                    (.Some(a), .Some(b)) => .Some(sem_intern_union(mut ctx.type_table, [a, b])),
+                    _ => .None,
+                }
+                let jsid: Option<u64> = match (tb.shape_id, eb.shape_id) {
+                    (.Some(a), .Some(b)) if a == b => .Some(a),
+                    _ => .None,
+                }
+                sc_record_expr(mut ctx, node, NarrowBinding { ty: jty, prov: jprov, sem_ty: jsem, shape_id: jsid })
+            } else {
+                sc_record_expr(mut ctx, node, sc_dyn_binding())
+            }
+        },
+        .ObjectLiteralExpression => sc_check_object_lit(mut ctx, text, tree, bindings, node),
+        .ArrayLiteralExpression => sc_check_array_lit(mut ctx, text, tree, bindings, node),
+        .PropertyAccessExpression => sc_check_prop_access(mut ctx, text, tree, bindings, node),
+        .ElementAccessExpression => {
+            let cc = jam_ts.node_child_count(tree, node)
+            if cc >= 2u64 {
+                let _ = sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_child(tree, node, 0u64))
+                let _ = sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_child(tree, node, cc - 1u64))
+            }
+            sc_record_expr_noted(mut ctx, node, sc_dyn_binding(), "unverified dynamic indexing")
+        },
+        .CallExpression => sc_check_call_expr(mut ctx, text, tree, bindings, node),
+        .NewExpression => sc_check_new_expr(mut ctx, text, tree, bindings, node),
+        .FunctionExpression | .ArrowFunction => sc_check_fn_like(mut ctx, text, tree, bindings, node, false),
+        .ClassExpression => {
+            let prev_cls = ctx.cur_class_name.clone()
+            let key = sema_key(ctx.mod_id, node.raw)
+            let cname = if ctx.class_expr_to_name.lookup(key) is .Some(existing) {
+                existing
+            } else if sc_decl_name(text, tree, node) is .Some((_, inner_nm)) {
+                inner_nm
+            } else {
+                let anon = "ClassExpr_${ctx.mod_id}_${node.raw}"
+                anon
+            }
+            if !ctx.type_table.classes.contains(cname) {
+                sc_register_class_node(mut ctx, text, tree, node, cname)
+                let _ = plan_class_hierarchy_shapes(mut ctx.shape_planner, ctx.type_table, cname)
+            } else if !ctx.shape_planner.class_to_shape.contains(cname) {
+                let _ = plan_class_hierarchy_shapes(mut ctx.shape_planner, ctx.type_table, cname)
+            }
+            ctx.class_expr_to_name.insert(key, cname.clone())
+            ctx.cur_class_name = cname.clone()
+            for mem in jam_ts.node_children(tree, node) {
+                let mk = jam_ts.node_kind(tree, mem)
+                if mk == .MethodDeclaration || mk == .Constructor {
+                    let _ = sc_check_fn_like(mut ctx, text, tree, bindings, mem, false)
+                }
+            }
+            ctx.cur_class_name = move prev_cls
+            let c_sem = sem_lookup_named(ctx.type_table, cname)
+            let sid_opt = ctx.shape_planner.class_to_shape.lookup(cname)
+            sc_record_expr_noted(mut ctx, node, NarrowBinding {
+                ty: .Dynamic,
+                prov: .Hinted,
+                sem_ty: c_sem,
+                shape_id: sid_opt,
+            }, "class expression '$cname'")
+        },
+        .AwaitExpression | .YieldExpression => {
+            if jam_ts.node_has_children(tree, node) {
+                let _ = sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_last_child(tree, node))
+            }
+            narrow_invalidate_closure_mutated(mut ctx.env)
+            sc_record_expr_noted(mut ctx, node, sc_dyn_binding(), "await/yield result")
+        },
+        _ => sc_record_expr(mut ctx, node, sc_dyn_binding()),
+    }
+}
+

@@ -1,0 +1,887 @@
+namespace jam_compiler
+
+/// Statement lowerer paired with `fn_lower_expr` so nested functions, arrows,
+/// classes, closures, and mutable cell variables work seamlessly inside all blocks.
+priv fn fn_for_clause_slots(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    for_node: jam_ts.NodeId,
+) -> (Option<jam_ts.NodeId>, Option<jam_ts.NodeId>, Option<jam_ts.NodeId>) {
+    let count = jam_ts.node_child_count(tree, for_node)
+    let fstart = jam_ts.node_start(tree, for_node)
+    let fend = jam_ts.node_end(tree, for_node)
+    if fstart >= text.len() { return (.None, .None, .None) }
+    let lim = if fend <= text.len() { fend } else { text.len() }
+    let i = fstart
+    while i < lim && text.byte(i) != 40u8 { i += 1 }
+    if i >= lim { return (.None, .None, .None) }
+    i += 1
+    let depth: u64 = 0
+    let semi1: u64 = lim
+    let semi2: u64 = lim
+    let found: u64 = 0
+    while i < lim && found < 2 {
+        let b = text.byte(i)
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            let q = b
+            i += 1
+            while i < lim {
+                let c = text.byte(i)
+                if c == 92u8 { i += 2; continue }
+                if c == q { i += 1; break }
+                i += 1
+            }
+            continue
+        }
+        if b == 47u8 && i + 1 < lim {
+            let nx = text.byte(i + 1)
+            if nx == 47u8 {
+                i += 2
+                while i < lim && text.byte(i) != 10u8 { i += 1 }
+                continue
+            }
+            if nx == 42u8 {
+                i += 2
+                while i + 1 < lim && !(text.byte(i) == 42u8 && text.byte(i + 1) == 47u8) { i += 1 }
+                i += 2
+                continue
+            }
+        }
+        if b == 40u8 || b == 91u8 || b == 123u8 { depth += 1 }
+        else if (b == 41u8 || b == 93u8 || b == 125u8) {
+            if depth == 0 { break }
+            depth -= 1
+        } else if b == 59u8 && depth == 0 {
+            if found == 0 { semi1 = i } else { semi2 = i }
+            found += 1
+        }
+        i += 1
+    }
+    let init_n: Option<jam_ts.NodeId> = .None
+    let cond_n: Option<jam_ts.NodeId> = .None
+    let incr_n: Option<jam_ts.NodeId> = .None
+    if count >= 2 {
+        for ci in 0..(count - 1) {
+            let ch = jam_ts.node_child(tree, for_node, ci)
+            let cs = jam_ts.node_start(tree, ch)
+            if cs < semi1 {
+                init_n = .Some(ch)
+            } else if cs < semi2 {
+                cond_n = .Some(ch)
+            } else {
+                incr_n = .Some(ch)
+            }
+        }
+    }
+    (init_n, cond_n, incr_n)
+}
+
+pub fn fn_lower_stmt(mut ctx: SsaLowerCtx, mut env: SsaFnEnv, node: jam_ts.NodeId) {
+    if ctx.cur_terminated {
+        return
+    }
+    let kind = jam_ts.node_kind(ctx.tree, node)
+    match kind {
+        .Block => {
+            let saved_cells = env.cell_slots.clone()
+            let saved_consts = env.const_names.clone()
+            ssa_push_scope(mut ctx)
+            let bcount = jam_ts.node_child_count(ctx.tree, node)
+            for bi in 0..bcount {
+                if ctx.cur_terminated { break }
+                fn_lower_stmt(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, bi))
+            }
+            ssa_pop_scope(mut ctx)
+            env.cell_slots = saved_cells
+            env.const_names = saved_consts
+        },
+        .EmptyStatement | .DebuggerStatement | .EndOfFile => {},
+        .VariableStatement => {
+            let ncount = jam_ts.node_child_count(ctx.tree, node)
+            for ci in 0..ncount {
+                let ch = jam_ts.node_child(ctx.tree, node, ci)
+                if jam_ts.node_kind(ctx.tree, ch) == .VariableDeclarationList {
+                    let is_var = jam_ts.node_op(ctx.tree, ch) == .Var
+                    let is_const = jam_ts.node_op(ctx.tree, ch) == .Const
+                    let prev_vd = env.in_var_decl
+                    let prev_cd = env.in_const_decl
+                    env.in_var_decl = is_var
+                    env.in_const_decl = is_const
+                    let lcount = jam_ts.node_child_count(ctx.tree, ch)
+                    for di in 0..lcount {
+                        let decl = jam_ts.node_child(ctx.tree, ch, di)
+                        if jam_ts.node_kind(ctx.tree, decl) != .VariableDeclaration { continue }
+                        let dcount = jam_ts.node_child_count(ctx.tree, decl)
+                        if dcount == 0 { continue }
+                        let pat = jam_ts.node_child(ctx.tree, decl, 0)
+                        let has_init = jam_ts.node_op(ctx.tree, decl) == .Equals && dcount >= 2
+                        if !has_init && is_var && jam_ts.node_kind(ctx.tree, pat) == .Identifier {
+                            let nm = ssa_node_name(ctx, pat)
+                            if env.cell_slots.lookup(nm).is_some() || (!ctx.scope_stack.is_empty() && ctx.scope_stack[0].lookup(nm).is_some()) {
+                                continue
+                            }
+                        }
+                        let init_node_opt: Option<jam_ts.NodeId> = if has_init {
+                            .Some(jam_ts.node_child(ctx.tree, decl, dcount - 1))
+                        } else {
+                            .None
+                        }
+                        let prev_fn_cnt = ctx.mod_out.functions.len()
+                        let init_v = match init_node_opt {
+                            .Some(inode) => fn_lower_expr(mut ctx, mut env, inode),
+                            .None => ssa_emit_undef(mut ctx),
+                        }
+                        if is_const && env.in_module_top && ctx.scope_stack.len() <= 1u64 && !env.has_eval_or_with
+                            && jam_ts.node_kind(ctx.tree, pat) == .Identifier
+                        {
+                            if init_node_opt is .Some(inode)
+                                && jam_ts.node_kind(ctx.tree, inode) is .ArrowFunction | .FunctionExpression
+                                && prev_fn_cnt < ctx.mod_out.functions.len()
+                            {
+                                let fn_name = ssa_node_name(ctx, pat)
+                                let lf = ctx.mod_out.functions[prev_fn_cnt]
+                                let no_args_rest = lf.blocks.is_empty() || (!lf.blocks[0].label.contains(".args") && !lf.blocks[0].label.contains(".rest_"))
+                                if !fn_name.is_empty()
+                                    && !env.unsafe_direct_fns.contains(fn_name)
+                                    && env.mod_import_cells.lookup(fn_name).is_none()
+                                    && !lf.is_generator && lf.capture_count == 0u64
+                                    && !lf.has_new_target && no_args_rest
+                                    && !lf.has_this && !fn_ast_uses_this(ctx.tree, inode)
+                                    && !fn_ast_uses_super(ctx.tree, inode)
+                                {
+                                    env.direct_fns.insert(fn_name, SsaDirectFnInfo {
+                                        fn_id: prev_fn_cnt,
+                                        js_param_count: lf.js_param_count,
+                                        has_this: lf.has_this,
+                                    })
+                                }
+                            }
+                        }
+                        fn_bind_pattern(mut ctx, mut env, pat, init_v, false)
+                    }
+                    env.in_var_decl = prev_vd
+                    env.in_const_decl = prev_cd
+                }
+            }
+        },
+        .ExpressionStatement => {
+            if jam_ts.node_child_count(ctx.tree, node) > 0 {
+                let _ = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 0))
+            }
+        },
+        .IfStatement => {
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            if count < 2 { return }
+            let cond_val = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 0))
+            let cond = ssa_emit_truthy(mut ctx, cond_val)
+            let then_bb = ssa_new_bb(mut ctx, "if.then")
+            let after_bb = ssa_new_bb(mut ctx, "if.end")
+            let has_else = count >= 3
+            let else_bb = if has_else { ssa_new_bb(mut ctx, "if.else") } else { after_bb }
+            ssa_term(mut ctx, .CondBr { cond, then_bb, then_args: [], else_bb, else_args: [] })
+            ssa_switch_bb(mut ctx, then_bb)
+            fn_lower_stmt(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 1))
+            if !ctx.cur_terminated {
+                ssa_term(mut ctx, .Br { target: after_bb, args: [] })
+            }
+            if has_else {
+                ssa_switch_bb(mut ctx, else_bb)
+                fn_lower_stmt(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 2))
+                if !ctx.cur_terminated {
+                    ssa_term(mut ctx, .Br { target: after_bb, args: [] })
+                }
+            }
+            ssa_switch_bb(mut ctx, after_bb)
+        },
+        .WhileStatement => {
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            if count < 2 { return }
+            let header_bb = ssa_new_bb(mut ctx, "while.hdr")
+            let body_bb = ssa_new_bb(mut ctx, "while.body")
+            let exit_bb = ssa_new_bb(mut ctx, "while.exit")
+            ssa_term(mut ctx, .Br { target: header_bb, args: [] })
+            ssa_switch_bb(mut ctx, header_bb)
+            ssa_emit(mut ctx, .CheckInterrupt)
+            let cond_val = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 0))
+            let cond = ssa_emit_truthy(mut ctx, cond_val)
+            ssa_term(mut ctx, .CondBr { cond, then_bb: body_bb, then_args: [], else_bb: exit_bb, else_args: [] })
+            ctx.loop_stack.push(SsaLoopFrame {
+                labels: std.mem.take(mut env.pending_labels),
+                break_bb: exit_bb,
+                continue_bb: header_bb,
+                can_continue: true,
+                try_depth: ctx.try_stack.len(),
+            })
+            ssa_switch_bb(mut ctx, body_bb)
+            fn_lower_stmt(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 1))
+            if !ctx.cur_terminated {
+                ssa_term(mut ctx, .Br { target: header_bb, args: [] })
+            }
+            ssa_pop_loop_frame(mut ctx)
+            ssa_switch_bb(mut ctx, exit_bb)
+        },
+        .ForStatement => {
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            if count == 0 { return }
+            let body_node = jam_ts.node_child(ctx.tree, node, count - 1)
+            let saved_cells = env.cell_slots.clone()
+            let saved_consts = env.const_names.clone()
+            let for_let_names: Vec<str> = []
+            ssa_push_scope(mut ctx)
+            let header_bb = ssa_new_bb(mut ctx, "for.hdr")
+            let body_bb = ssa_new_bb(mut ctx, "for.body")
+            let incr_bb = ssa_new_bb(mut ctx, "for.incr")
+            let exit_bb = ssa_new_bb(mut ctx, "for.exit")
+            let (init_node, cond_node, incr_node) = fn_for_clause_slots(ctx.text, ctx.tree, node)
+            if init_node is .Some(c0) {
+                if jam_ts.node_kind(ctx.tree, c0) == .VariableDeclarationList {
+                    let prev_vd = env.in_var_decl
+                    let prev_cd = env.in_const_decl
+                    let dop = jam_ts.node_op(ctx.tree, c0)
+                    let is_let = dop == .Let
+                    env.in_var_decl = dop == .Var
+                    env.in_const_decl = dop == .Const
+                    let let_st = FnAnalysisState {}
+                    let lcount = jam_ts.node_child_count(ctx.tree, c0)
+                    for di in 0..lcount {
+                        let decl = jam_ts.node_child(ctx.tree, c0, di)
+                        if jam_ts.node_kind(ctx.tree, decl) == .VariableDeclaration && jam_ts.node_child_count(ctx.tree, decl) > 0 {
+                            let pat = jam_ts.node_child(ctx.tree, decl, 0)
+                            let has_init = jam_ts.node_op(ctx.tree, decl) == .Equals && jam_ts.node_child_count(ctx.tree, decl) >= 2
+                            if env.in_var_decl && !has_init && jam_ts.node_kind(ctx.tree, pat) == .Identifier {
+                                continue
+                            }
+                            let iv = if has_init {
+                                fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, decl, jam_ts.node_child_count(ctx.tree, decl) - 1))
+                            } else { ssa_emit_undef(mut ctx) }
+                            fn_bind_pattern(mut ctx, mut env, pat, iv, false)
+                            if is_let {
+                                fn_collect_pattern_decls(ctx.text, ctx.tree, pat, mut let_st, false)
+                            }
+                        }
+                    }
+                    if is_let {
+                        for nm in let_st.local_decl_list {
+                            if env.boxed_names.contains(nm) && env.cell_slots.lookup(nm).is_some() {
+                                for_let_names.push(nm.clone())
+                            }
+                        }
+                    }
+                    env.in_var_decl = prev_vd
+                    env.in_const_decl = prev_cd
+                } else {
+                    let _ = fn_lower_expr(mut ctx, mut env, c0)
+                }
+            }
+            ssa_term(mut ctx, .Br { target: header_bb, args: [] })
+            ssa_switch_bb(mut ctx, header_bb)
+            ssa_emit(mut ctx, .CheckInterrupt)
+            if cond_node is .Some(cn) {
+                let cv = fn_lower_expr(mut ctx, mut env, cn)
+                let cond = ssa_emit_truthy(mut ctx, cv)
+                ssa_term(mut ctx, .CondBr { cond, then_bb: body_bb, then_args: [], else_bb: exit_bb, else_args: [] })
+            } else {
+                ssa_term(mut ctx, .Br { target: body_bb, args: [] })
+            }
+            ctx.loop_stack.push(SsaLoopFrame {
+                labels: std.mem.take(mut env.pending_labels),
+                break_bb: exit_bb,
+                continue_bb: incr_bb,
+                can_continue: true,
+                try_depth: ctx.try_stack.len(),
+            })
+            ssa_switch_bb(mut ctx, body_bb)
+            fn_lower_stmt(mut ctx, mut env, body_node)
+            if !ctx.cur_terminated {
+                ssa_term(mut ctx, .Br { target: incr_bb, args: [] })
+            }
+            ssa_pop_loop_frame(mut ctx)
+            ssa_switch_bb(mut ctx, incr_bb)
+            // ECMA-262 CreatePerIterationEnvironment: allocate fresh cell per boxed `let` binding before update expression.
+            for nm in for_let_names {
+                if env.cell_slots.lookup(nm) is .Some(cslot) {
+                    let old_cell = ssa_emit_load_local(mut ctx, cslot)
+                    let cur_v = ssa_val(mut ctx)
+                    ssa_emit(mut ctx, .CellGet { dst: cur_v, cell: old_cell, tv: ssa_dyn_tv() })
+                    let new_cell = ssa_val(mut ctx)
+                    ssa_emit(mut ctx, .CellNew { dst: new_cell, init: cur_v, tier: .QuickJsHeap })
+                    ssa_emit_store_local(mut ctx, cslot, new_cell)
+                }
+            }
+            if incr_node is .Some(inc) {
+                let _ = fn_lower_expr(mut ctx, mut env, inc)
+            }
+            ssa_term(mut ctx, .Br { target: header_bb, args: [] })
+            ssa_pop_scope(mut ctx)
+            env.cell_slots = saved_cells
+            env.const_names = saved_consts
+            ssa_switch_bb(mut ctx, exit_bb)
+        },
+        .ReturnStatement => {
+            let rv = if jam_ts.node_child_count(ctx.tree, node) > 0 {
+                fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 0))
+            } else {
+                ssa_emit_undef(mut ctx)
+            }
+            let saved_try = ctx.try_stack.clone()
+            while !ctx.try_stack.is_empty() && !ctx.cur_terminated {
+                let top_fr = ctx.try_stack.pop() ?? break
+                if top_fr.finally_node is .Some(fn_n) {
+                    let fin_bb = ssa_new_bb_with_unwind(mut ctx, "ret.fin", ssa_current_unwind_target(ctx))
+                    ssa_term(mut ctx, .Br { target: fin_bb, args: [] })
+                    ssa_switch_bb(mut ctx, fin_bb)
+                    fn_lower_stmt(mut ctx, mut env, fn_n)
+                }
+            }
+            ctx.try_stack = saved_try
+            if !ctx.cur_terminated {
+                ssa_term(mut ctx, .Ret { val: .Some(rv) })
+            }
+        },
+        .ThrowStatement => {
+            let val = if jam_ts.node_child_count(ctx.tree, node) > 0 {
+                fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 0))
+            } else {
+                ssa_emit_undef(mut ctx)
+            }
+            ssa_term(mut ctx, .Throw { val })
+        },
+        .BreakStatement => {
+            let want_lbl = if jam_ts.node_child_count(ctx.tree, node) > 0 && jam_ts.node_kind(ctx.tree, jam_ts.node_child(ctx.tree, node, 0)) == .Identifier {
+                ssa_node_name(ctx, jam_ts.node_child(ctx.tree, node, 0))
+            } else {
+                ""
+            }
+            let found_idx: Option<u64> = .None
+            let bi = ctx.loop_stack.len()
+            while bi > 0 {
+                bi -= 1
+                if want_lbl.is_empty() {
+                    if ctx.loop_stack[bi].continue_bb == 0xFFFFFFFFFFFFFFFFu64 {
+                        // Labeled non-loop/non-switch block is only targeted by `break <label>`.
+                        continue
+                    }
+                    found_idx = .Some(bi)
+                    break
+                }
+                let matched = false
+                for lb in ctx.loop_stack[bi].labels {
+                    if lb == want_lbl { matched = true; break }
+                }
+                if matched {
+                    found_idx = .Some(bi)
+                    break
+                }
+            }
+            if found_idx is .Some(fi) {
+                let target_bb = ctx.loop_stack[fi].break_bb
+                let target_try_depth = ctx.loop_stack[fi].try_depth
+                let saved_try = ctx.try_stack.clone()
+                while ctx.try_stack.len() > target_try_depth && !ctx.cur_terminated {
+                    let top_fr = ctx.try_stack.pop() ?? break
+                    if top_fr.finally_node is .Some(fn_n) {
+                        let fin_bb = ssa_new_bb_with_unwind(mut ctx, "brk.fin", ssa_current_unwind_target(ctx))
+                        ssa_term(mut ctx, .Br { target: fin_bb, args: [] })
+                        ssa_switch_bb(mut ctx, fin_bb)
+                        fn_lower_stmt(mut ctx, mut env, fn_n)
+                    }
+                }
+                ctx.try_stack = saved_try
+                if !ctx.cur_terminated {
+                    ssa_term(mut ctx, .Br { target: target_bb, args: [] })
+                }
+            }
+        },
+        .ContinueStatement => {
+            let want_lbl = if jam_ts.node_child_count(ctx.tree, node) > 0 && jam_ts.node_kind(ctx.tree, jam_ts.node_child(ctx.tree, node, 0)) == .Identifier {
+                ssa_node_name(ctx, jam_ts.node_child(ctx.tree, node, 0))
+            } else {
+                ""
+            }
+            let i = ctx.loop_stack.len()
+            while i > 0 {
+                i -= 1
+                if !ctx.loop_stack[i].can_continue { continue }
+                if !want_lbl.is_empty() {
+                    let matched = false
+                    for lb in ctx.loop_stack[i].labels {
+                        if lb == want_lbl { matched = true; break }
+                    }
+                    if !matched { continue }
+                }
+                let target_bb = ctx.loop_stack[i].continue_bb
+                let target_try_depth = ctx.loop_stack[i].try_depth
+                let saved_try = ctx.try_stack.clone()
+                while ctx.try_stack.len() > target_try_depth && !ctx.cur_terminated {
+                    let top_fr = ctx.try_stack.pop() ?? break
+                    if top_fr.finally_node is .Some(fn_n) {
+                        let fin_bb = ssa_new_bb_with_unwind(mut ctx, "cnt.fin", ssa_current_unwind_target(ctx))
+                        ssa_term(mut ctx, .Br { target: fin_bb, args: [] })
+                        ssa_switch_bb(mut ctx, fin_bb)
+                        fn_lower_stmt(mut ctx, mut env, fn_n)
+                    }
+                }
+                ctx.try_stack = saved_try
+                if !ctx.cur_terminated {
+                    ssa_term(mut ctx, .Br { target: target_bb, args: [] })
+                }
+                break
+            }
+        },
+        .TryStatement => {
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            if count == 0 { return }
+            let try_block = jam_ts.node_child(ctx.tree, node, 0)
+            let catch_node: Option<jam_ts.NodeId> = .None
+            let finally_node: Option<jam_ts.NodeId> = .None
+            for i in 1..count {
+                let ch = jam_ts.node_child(ctx.tree, node, i)
+                if jam_ts.node_kind(ctx.tree, ch) == .CatchClause { catch_node = .Some(ch) }
+                else { finally_node = .Some(ch) }
+            }
+            let outer_unwind = ssa_current_unwind_target(ctx)
+            let catch_bb = ssa_new_bb_with_unwind(mut ctx, "try.catch", outer_unwind)
+            let try_bb = ssa_new_bb_with_unwind(mut ctx, "try.body", .Some(catch_bb))
+            let after_bb = ssa_new_bb_with_unwind(mut ctx, "try.after", outer_unwind)
+            ssa_term(mut ctx, .Br { target: try_bb, args: [] })
+            ctx.try_stack.push(SsaTryFrame { unwind_bb: catch_bb, finally_node, is_catch_handler: false })
+            ssa_switch_bb(mut ctx, try_bb)
+            fn_lower_stmt(mut ctx, mut env, try_block)
+            ssa_pop_try_frame(mut ctx)
+            if !ctx.cur_terminated {
+                if finally_node is .Some(fn_n) {
+                    let tfin_bb = ssa_new_bb_with_unwind(mut ctx, "try.fin", outer_unwind)
+                    ssa_term(mut ctx, .Br { target: tfin_bb, args: [] })
+                    ssa_switch_bb(mut ctx, tfin_bb)
+                    fn_lower_stmt(mut ctx, mut env, fn_n)
+                }
+                if !ctx.cur_terminated { ssa_term(mut ctx, .Br { target: after_bb, args: [] }) }
+            }
+            ssa_switch_bb(mut ctx, catch_bb)
+            let exc = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .CatchVal { dst: exc })
+            if catch_node is .Some(cn) {
+                let catch_fin_bb_opt: Option<u64> = if finally_node.is_some() {
+                    let cfb = ssa_new_bb_with_unwind(mut ctx, "try.catch_fin", outer_unwind)
+                    let cbody_bb = ssa_new_bb_with_unwind(mut ctx, "try.catch_body", .Some(cfb))
+                    ssa_term(mut ctx, .Br { target: cbody_bb, args: [] })
+                    ctx.try_stack.push(SsaTryFrame { unwind_bb: cfb, finally_node, is_catch_handler: true })
+                    ssa_switch_bb(mut ctx, cbody_bb)
+                    .Some(cfb)
+                } else {
+                    .None
+                }
+                let saved_catch_cells = env.cell_slots.clone()
+                let saved_catch_consts = env.const_names.clone()
+                ssa_push_scope(mut ctx)
+                let cc = jam_ts.node_child_count(ctx.tree, cn)
+                if cc >= 2 {
+                    let decl = jam_ts.node_child(ctx.tree, cn, 0)
+                    if jam_ts.node_kind(ctx.tree, decl) == .VariableDeclaration && jam_ts.node_child_count(ctx.tree, decl) > 0 {
+                        fn_bind_pattern(mut ctx, mut env, jam_ts.node_child(ctx.tree, decl, 0), exc, false)
+                    }
+                    fn_lower_stmt(mut ctx, mut env, jam_ts.node_child(ctx.tree, cn, cc - 1))
+                } else if cc == 1 {
+                    fn_lower_stmt(mut ctx, mut env, jam_ts.node_child(ctx.tree, cn, 0))
+                }
+                ssa_pop_scope(mut ctx)
+                env.cell_slots = saved_catch_cells
+                env.const_names = saved_catch_consts
+                if catch_fin_bb_opt is .Some(cfb) {
+                    ssa_pop_try_frame(mut ctx)
+                    if !ctx.cur_terminated {
+                        if finally_node is .Some(fn_n) {
+                            let cfn_bb = ssa_new_bb_with_unwind(mut ctx, "try.catch_ok_fin", outer_unwind)
+                            ssa_term(mut ctx, .Br { target: cfn_bb, args: [] })
+                            ssa_switch_bb(mut ctx, cfn_bb)
+                            fn_lower_stmt(mut ctx, mut env, fn_n)
+                        }
+                        if !ctx.cur_terminated { ssa_term(mut ctx, .Br { target: after_bb, args: [] }) }
+                    }
+                    ssa_switch_bb(mut ctx, cfb)
+                    let exc2 = ssa_val(mut ctx)
+                    ssa_emit(mut ctx, .CatchVal { dst: exc2 })
+                    if finally_node is .Some(fn_n) { fn_lower_stmt(mut ctx, mut env, fn_n) }
+                    if !ctx.cur_terminated { ssa_term(mut ctx, .Throw { val: exc2 }) }
+                } else if !ctx.cur_terminated {
+                    ssa_term(mut ctx, .Br { target: after_bb, args: [] })
+                }
+            } else {
+                if finally_node is .Some(fn_n) { fn_lower_stmt(mut ctx, mut env, fn_n) }
+                if !ctx.cur_terminated { ssa_term(mut ctx, .Throw { val: exc }) }
+            }
+            ssa_switch_bb(mut ctx, after_bb)
+        },
+        .DoStatement => {
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            if count < 2 { return }
+            let body_bb = ssa_new_bb(mut ctx, "do.body")
+            let cond_bb = ssa_new_bb(mut ctx, "do.cond")
+            let exit_bb = ssa_new_bb(mut ctx, "do.exit")
+            ssa_term(mut ctx, .Br { target: body_bb, args: [] })
+            ctx.loop_stack.push(SsaLoopFrame {
+                labels: std.mem.take(mut env.pending_labels),
+                break_bb: exit_bb,
+                continue_bb: cond_bb,
+                can_continue: true,
+                try_depth: ctx.try_stack.len(),
+            })
+            ssa_switch_bb(mut ctx, body_bb)
+            ssa_emit(mut ctx, .CheckInterrupt)
+            fn_lower_stmt(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 0))
+            if !ctx.cur_terminated { ssa_term(mut ctx, .Br { target: cond_bb, args: [] }) }
+            ssa_pop_loop_frame(mut ctx)
+            ssa_switch_bb(mut ctx, cond_bb)
+            let cv = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 1))
+            let cond = ssa_emit_truthy(mut ctx, cv)
+            ssa_term(mut ctx, .CondBr { cond, then_bb: body_bb, then_args: [], else_bb: exit_bb, else_args: [] })
+            ssa_switch_bb(mut ctx, exit_bb)
+        },
+        .SwitchStatement => {
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            if count < 2 { return }
+            let disc_v = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 0))
+            let disc_slot = ssa_declare_tmp_local(mut ctx, "sw_disc")
+            ssa_emit_store_local(mut ctx, disc_slot, disc_v)
+            let case_block = jam_ts.node_child(ctx.tree, node, 1)
+            let nclauses = jam_ts.node_child_count(ctx.tree, case_block)
+            let exit_bb = ssa_new_bb(mut ctx, "sw.exit")
+            if nclauses == 0 {
+                ssa_term(mut ctx, .Br { target: exit_bb, args: [] })
+                ssa_switch_bb(mut ctx, exit_bb)
+                return
+            }
+            let saved_sw_cells = env.cell_slots.clone()
+            let saved_sw_consts = env.const_names.clone()
+            ssa_push_scope(mut ctx)
+            // ECMA-262 CaseBlockEvaluation: create a fresh lexical environment after evaluating discriminant,
+            // before matching case expressions or entering any clause body.
+            let sw_lex_st = FnAnalysisState {}
+            let sw_const_st = FnAnalysisState {}
+            for i in 0..nclauses {
+                let cl = jam_ts.node_child(ctx.tree, case_block, i)
+                let start_i: u64 = if jam_ts.node_kind(ctx.tree, cl) == .CaseClause { 1 } else { 0 }
+                let cc = jam_ts.node_child_count(ctx.tree, cl)
+                for si in start_i..cc {
+                    let st_node = jam_ts.node_child(ctx.tree, cl, si)
+                    let sk = jam_ts.node_kind(ctx.tree, st_node)
+                    if sk == .VariableStatement {
+                        let vc = jam_ts.node_child_count(ctx.tree, st_node)
+                        for vi in 0..vc {
+                            let dl = jam_ts.node_child(ctx.tree, st_node, vi)
+                            if jam_ts.node_kind(ctx.tree, dl) == .VariableDeclarationList && jam_ts.node_op(ctx.tree, dl) != .Var {
+                                let is_c = jam_ts.node_op(ctx.tree, dl) == .Const
+                                let dc = jam_ts.node_child_count(ctx.tree, dl)
+                                for di in 0..dc {
+                                    let d = jam_ts.node_child(ctx.tree, dl, di)
+                                    if jam_ts.node_kind(ctx.tree, d) == .VariableDeclaration && jam_ts.node_child_count(ctx.tree, d) > 0 {
+                                        let pat_n = jam_ts.node_child(ctx.tree, d, 0)
+                                        fn_collect_pattern_decls(ctx.text, ctx.tree, pat_n, mut sw_lex_st, false)
+                                        if is_c {
+                                            fn_collect_pattern_decls(ctx.text, ctx.tree, pat_n, mut sw_const_st, false)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if sk == .ClassDeclaration || sk == .FunctionDeclaration {
+                        let sc2 = jam_ts.node_child_count(ctx.tree, st_node)
+                        for ci2 in 0..sc2 {
+                            let id_n = jam_ts.node_child(ctx.tree, st_node, ci2)
+                            if jam_ts.node_kind(ctx.tree, id_n) == .Identifier {
+                                fn_add_decl(mut sw_lex_st, ssa_node_name(ctx, id_n))
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if !sw_lex_st.local_decl_list.is_empty() {
+                let sw_undef = ssa_emit_undef(mut ctx)
+                for nm in sw_lex_st.local_decl_list {
+                    if nm.is_empty() || nm == "undefined" { continue }
+                    if env.boxed_names.contains(nm) {
+                        let cell_v = ssa_val(mut ctx)
+                        ssa_emit(mut ctx, .CellNew { dst: cell_v, init: sw_undef, tier: .QuickJsHeap })
+                        let slot = ssa_declare_dyn_local(mut ctx, nm, false)
+                        ssa_emit_store_local(mut ctx, slot, cell_v)
+                        env.cell_slots.insert(nm.clone(), slot)
+                    } else {
+                        let slot = ssa_declare_dyn_local(mut ctx, nm, false)
+                        ssa_emit_store_local(mut ctx, slot, sw_undef)
+                    }
+                    if sw_const_st.local_decls.contains(nm) {
+                        let _ = env.const_names.insert(nm.clone())
+                    } else {
+                        let _ = env.const_names.remove(nm)
+                    }
+                }
+            }
+            let body_bbs: Vec<u64> = []
+            let default_idx: Option<u64> = .None
+            for i in 0..nclauses {
+                let cl = jam_ts.node_child(ctx.tree, case_block, i)
+                if jam_ts.node_kind(ctx.tree, cl) == .DefaultClause {
+                    default_idx = .Some(i)
+                    body_bbs.push(ssa_new_bb(mut ctx, "sw.def"))
+                } else {
+                    body_bbs.push(ssa_new_bb(mut ctx, "sw.case"))
+                }
+            }
+            for i in 0..nclauses {
+                let cl = jam_ts.node_child(ctx.tree, case_block, i)
+                if jam_ts.node_kind(ctx.tree, cl) == .CaseClause && jam_ts.node_child_count(ctx.tree, cl) > 0 {
+                    let tv = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, cl, 0))
+                    let dv = ssa_emit_load_local(mut ctx, disc_slot)
+                    let eq = ssa_val(mut ctx)
+                    ssa_emit(mut ctx, .BinOp { dst: eq, op: .StrictEq, lhs: dv, rhs: tv, tv: ssa_bool_tv() })
+                    let next_bb = ssa_new_bb(mut ctx, "sw.test")
+                    ssa_term(mut ctx, .CondBr { cond: eq, then_bb: body_bbs[i], then_args: [], else_bb: next_bb, else_args: [] })
+                    ssa_switch_bb(mut ctx, next_bb)
+                }
+            }
+            let fb = match default_idx { .Some(di) => body_bbs[di], .None => exit_bb }
+            ssa_term(mut ctx, .Br { target: fb, args: [] })
+            ctx.loop_stack.push(SsaLoopFrame {
+                labels: std.mem.take(mut env.pending_labels),
+                break_bb: exit_bb,
+                continue_bb: exit_bb,
+                can_continue: false,
+                try_depth: ctx.try_stack.len(),
+            })
+            for i in 0..nclauses {
+                ssa_switch_bb(mut ctx, body_bbs[i])
+                let cl = jam_ts.node_child(ctx.tree, case_block, i)
+                let start_i: u64 = if jam_ts.node_kind(ctx.tree, cl) == .CaseClause { 1 } else { 0 }
+                let cc = jam_ts.node_child_count(ctx.tree, cl)
+                for si in start_i..cc {
+                    if ctx.cur_terminated { break }
+                    fn_lower_stmt(mut ctx, mut env, jam_ts.node_child(ctx.tree, cl, si))
+                }
+                if !ctx.cur_terminated {
+                    let fall_bb = if i + 1 < nclauses { body_bbs[i + 1] } else { exit_bb }
+                    ssa_term(mut ctx, .Br { target: fall_bb, args: [] })
+                }
+            }
+            ssa_pop_loop_frame(mut ctx)
+            ssa_pop_scope(mut ctx)
+            env.cell_slots = saved_sw_cells
+            env.const_names = saved_sw_consts
+            ssa_switch_bb(mut ctx, exit_bb)
+        },
+        .ForInStatement => {
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            if count < 3 { return }
+            let lhs_node = jam_ts.node_child(ctx.tree, node, 0)
+            let obj_node = jam_ts.node_child(ctx.tree, node, 1)
+            let body_node = jam_ts.node_child(ctx.tree, node, count - 1)
+            let saved_cells = env.cell_slots.clone()
+            let saved_consts = env.const_names.clone()
+            ssa_push_scope(mut ctx)
+            let obj_v = fn_lower_expr(mut ctx, mut env, obj_node)
+            let keys = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .IntrinsicCall { dst: keys, intrinsic_id: 0x1000Cu32, args: [obj_v], tv: ssa_dyn_tv() })
+            let keys_slot = ssa_declare_tmp_local(mut ctx, "fik")
+            ssa_emit_store_local(mut ctx, keys_slot, keys)
+            let idx_slot = ssa_declare_tmp_local(mut ctx, "fii")
+            let zero = ssa_emit_i32(mut ctx, 0)
+            ssa_emit_store_local(mut ctx, idx_slot, zero)
+            let len_nid = ssa_intern_str(mut ctx, "length")
+            let len_site = ssa_alloc_ic_site(mut ctx)
+            let len_v = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .IcGet { dst: len_v, site_id: len_site, obj: keys, name_id: len_nid, tv: ssa_dyn_tv() })
+            let len_slot = ssa_declare_tmp_local(mut ctx, "fil")
+            ssa_emit_store_local(mut ctx, len_slot, len_v)
+            let hdr_bb = ssa_new_bb(mut ctx, "fi.hdr")
+            let body_bb = ssa_new_bb(mut ctx, "fi.body")
+            let incr_bb = ssa_new_bb(mut ctx, "fi.incr")
+            let exit_bb = ssa_new_bb(mut ctx, "fi.exit")
+            ssa_term(mut ctx, .Br { target: hdr_bb, args: [] })
+            ssa_switch_bb(mut ctx, hdr_bb)
+            ssa_emit(mut ctx, .CheckInterrupt)
+            let cur_i = ssa_emit_load_local(mut ctx, idx_slot)
+            let cur_l = ssa_emit_load_local(mut ctx, len_slot)
+            let has_more = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .BinOp { dst: has_more, op: .Lt, lhs: cur_i, rhs: cur_l, tv: ssa_dyn_tv() })
+            let cond = ssa_emit_truthy(mut ctx, has_more)
+            ssa_term(mut ctx, .CondBr { cond, then_bb: body_bb, then_args: [], else_bb: exit_bb, else_args: [] })
+            ctx.loop_stack.push(SsaLoopFrame {
+                labels: std.mem.take(mut env.pending_labels),
+                break_bb: exit_bb,
+                continue_bb: incr_bb,
+                can_continue: true,
+                try_depth: ctx.try_stack.len(),
+            })
+            ssa_switch_bb(mut ctx, body_bb)
+            let k_arr = ssa_emit_load_local(mut ctx, keys_slot)
+            let k_idx = ssa_emit_load_local(mut ctx, idx_slot)
+            let k_site = ssa_alloc_ic_site(mut ctx)
+            let key_v = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .IcGetElem { dst: key_v, site_id: k_site, obj: k_arr, key: k_idx, tv: ssa_dyn_tv() })
+            if jam_ts.node_kind(ctx.tree, lhs_node) == .VariableDeclarationList && jam_ts.node_child_count(ctx.tree, lhs_node) > 0 {
+                let d0 = jam_ts.node_child(ctx.tree, lhs_node, 0)
+                if jam_ts.node_kind(ctx.tree, d0) == .VariableDeclaration && jam_ts.node_child_count(ctx.tree, d0) > 0 {
+                    let prev_vd = env.in_var_decl
+                    let prev_cd = env.in_const_decl
+                    let dop = jam_ts.node_op(ctx.tree, lhs_node)
+                    env.in_var_decl = dop == .Var
+                    env.in_const_decl = dop == .Const
+                    fn_bind_pattern(mut ctx, mut env, jam_ts.node_child(ctx.tree, d0, 0), key_v, false)
+                    env.in_var_decl = prev_vd
+                    env.in_const_decl = prev_cd
+                }
+            } else {
+                fn_emit_assign_target(mut ctx, mut env, lhs_node, key_v)
+            }
+            fn_lower_stmt(mut ctx, mut env, body_node)
+            if !ctx.cur_terminated { ssa_term(mut ctx, .Br { target: incr_bb, args: [] }) }
+            ssa_pop_loop_frame(mut ctx)
+            ssa_switch_bb(mut ctx, incr_bb)
+            let old_i = ssa_emit_load_local(mut ctx, idx_slot)
+            let one = ssa_emit_i32(mut ctx, 1)
+            let ni = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .BinOp { dst: ni, op: .Add, lhs: old_i, rhs: one, tv: ssa_dyn_tv() })
+            ssa_emit_store_local(mut ctx, idx_slot, ni)
+            ssa_term(mut ctx, .Br { target: hdr_bb, args: [] })
+            ssa_pop_scope(mut ctx)
+            env.cell_slots = saved_cells
+            env.const_names = saved_consts
+            ssa_switch_bb(mut ctx, exit_bb)
+        },
+        .ForOfStatement => {
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            if count < 3 { return }
+            let idx: u64 = 0
+            let is_async = false
+            if jam_ts.node_kind(ctx.tree, jam_ts.node_child(ctx.tree, node, 0)) == .AwaitKeyword {
+                is_async = true
+                idx = 1
+            }
+            if idx + 2 >= count { return }
+            let lhs_node = jam_ts.node_child(ctx.tree, node, idx)
+            let it_node = jam_ts.node_child(ctx.tree, node, idx + 1)
+            let body_node = jam_ts.node_child(ctx.tree, node, count - 1)
+            let saved_cells = env.cell_slots.clone()
+            let saved_consts = env.const_names.clone()
+            ssa_push_scope(mut ctx)
+            let iterable = fn_lower_expr(mut ctx, mut env, it_node)
+            let hdr_bb = ssa_new_bb(mut ctx, "fo.hdr")
+            let body_bb = ssa_new_bb(mut ctx, "fo.body")
+            let exit_bb = ssa_new_bb(mut ctx, "fo.exit")
+            let bv_slot = ssa_declare_tmp_local(mut ctx, "fob")
+            let iter = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .IterInit { dst: iter, src: iterable, is_async })
+            let iter_slot = ssa_declare_tmp_local(mut ctx, "foi")
+            ssa_emit_store_local(mut ctx, iter_slot, iter)
+            ssa_term(mut ctx, .Br { target: hdr_bb, args: [] })
+            ssa_switch_bb(mut ctx, hdr_bb)
+            ssa_emit(mut ctx, .CheckInterrupt)
+            let iter_cur = ssa_emit_load_local(mut ctx, iter_slot)
+            let raw_step = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .IterNext { dst: raw_step, iter: iter_cur })
+            let aw = if is_async {
+                let a = ssa_val(mut ctx)
+                ssa_emit(mut ctx, .Await { dst: a, src: raw_step, tv: ssa_dyn_tv() })
+                a
+            } else {
+                raw_step
+            }
+            let done_nid = ssa_intern_str(mut ctx, "done")
+            let done_site = ssa_alloc_ic_site(mut ctx)
+            let done_v = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .IcGet { dst: done_v, site_id: done_site, obj: aw, name_id: done_nid, tv: ssa_dyn_tv() })
+            let is_done = ssa_emit_truthy(mut ctx, done_v)
+            let slow_fetch_bb = ssa_new_bb(mut ctx, "fo.aget")
+            ssa_term(mut ctx, .CondBr { cond: is_done, then_bb: exit_bb, then_args: [], else_bb: slow_fetch_bb, else_args: [] })
+            ssa_switch_bb(mut ctx, slow_fetch_bb)
+            let val_nid = ssa_intern_str(mut ctx, "value")
+            let val_site = ssa_alloc_ic_site(mut ctx)
+            let s_bv = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .IcGet { dst: s_bv, site_id: val_site, obj: aw, name_id: val_nid, tv: ssa_dyn_tv() })
+            ssa_emit_store_local(mut ctx, bv_slot, s_bv)
+            ssa_term(mut ctx, .Br { target: body_bb, args: [] })
+            ctx.loop_stack.push(SsaLoopFrame {
+                labels: std.mem.take(mut env.pending_labels),
+                break_bb: exit_bb,
+                continue_bb: hdr_bb,
+                can_continue: true,
+                try_depth: ctx.try_stack.len(),
+            })
+            ssa_switch_bb(mut ctx, body_bb)
+            let bv = ssa_emit_load_local(mut ctx, bv_slot)
+            if jam_ts.node_kind(ctx.tree, lhs_node) == .VariableDeclarationList && jam_ts.node_child_count(ctx.tree, lhs_node) > 0 {
+                let d0 = jam_ts.node_child(ctx.tree, lhs_node, 0)
+                if jam_ts.node_kind(ctx.tree, d0) == .VariableDeclaration && jam_ts.node_child_count(ctx.tree, d0) > 0 {
+                    let prev_vd = env.in_var_decl
+                    let prev_cd = env.in_const_decl
+                    let dop = jam_ts.node_op(ctx.tree, lhs_node)
+                    env.in_var_decl = dop == .Var
+                    env.in_const_decl = dop == .Const
+                    fn_bind_pattern(mut ctx, mut env, jam_ts.node_child(ctx.tree, d0, 0), bv, false)
+                    env.in_var_decl = prev_vd
+                    env.in_const_decl = prev_cd
+                }
+            } else {
+                fn_emit_assign_target(mut ctx, mut env, lhs_node, bv)
+            }
+            fn_lower_stmt(mut ctx, mut env, body_node)
+            if !ctx.cur_terminated { ssa_term(mut ctx, .Br { target: hdr_bb, args: [] }) }
+            ssa_pop_loop_frame(mut ctx)
+            ssa_pop_scope(mut ctx)
+            env.cell_slots = saved_cells
+            env.const_names = saved_consts
+            ssa_switch_bb(mut ctx, exit_bb)
+        },
+        .LabeledStatement => {
+            if jam_ts.node_child_count(ctx.tree, node) >= 2 {
+                let lbl = ssa_node_name(ctx, jam_ts.node_child(ctx.tree, node, 0))
+                let inner = jam_ts.node_child(ctx.tree, node, 1)
+                let ik = jam_ts.node_kind(ctx.tree, inner)
+                env.pending_labels.push(lbl)
+                if ik is .WhileStatement | .DoStatement | .ForStatement | .ForInStatement | .ForOfStatement | .SwitchStatement | .LabeledStatement {
+                    fn_lower_stmt(mut ctx, mut env, inner)
+                } else {
+                    let exit_bb = ssa_new_bb(mut ctx, "lbl.exit")
+                    ctx.loop_stack.push(SsaLoopFrame {
+                        labels: std.mem.take(mut env.pending_labels),
+                        break_bb: exit_bb,
+                        continue_bb: 0xFFFFFFFFFFFFFFFFu64,
+                        can_continue: false,
+                        try_depth: ctx.try_stack.len(),
+                    })
+                    fn_lower_stmt(mut ctx, mut env, inner)
+                    if !ctx.cur_terminated {
+                        ssa_term(mut ctx, .Br { target: exit_bb, args: [] })
+                    }
+                    ssa_pop_loop_frame(mut ctx)
+                    ssa_switch_bb(mut ctx, exit_bb)
+                }
+            }
+        },
+        .FunctionDeclaration => {
+            let fn_name = ""
+            let n = jam_ts.node_child_count(ctx.tree, node)
+            for i in 0..n {
+                let ch = jam_ts.node_child(ctx.tree, node, i)
+                if jam_ts.node_kind(ctx.tree, ch) == .Identifier {
+                    fn_name = ssa_node_name(ctx, ch)
+                    break
+                }
+            }
+            if fn_name.is_empty() || env.fn_name_to_id.lookup(fn_name).is_none() {
+                let _ = ssa_lower_function_decl(mut ctx, mut env, node)
+            }
+        },
+        .ClassDeclaration => {
+            let _ = ssa_lower_class_decl(mut ctx, mut env, node)
+        },
+        .EnumDeclaration => {
+            let _ = fn_lower_enum_decl(mut ctx, mut env, node)
+        },
+        .ModuleDeclaration => {
+            let _ = fn_lower_ts_namespace_decl(mut ctx, mut env, node)
+        },
+        _ => ssa_lower_stmt(mut ctx, node),
+    }
+}
+

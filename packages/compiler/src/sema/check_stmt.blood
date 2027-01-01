@@ -1,0 +1,811 @@
+namespace jam_compiler
+
+// ---- Statement & function checker ----
+
+priv fn sc_bind_pattern(
+    mut ctx: CheckCtx,
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    bindings: jam_ts.Bindings,
+    pat_node: jam_ts.NodeId,
+    src_b: NarrowBinding,
+    is_const: bool,
+    is_top_level: bool,
+    note_reason: str,
+) {
+    let pk = jam_ts.node_kind(tree, pat_node)
+    if pk == .Identifier {
+        let vname = jam_ts.node_spelling(text, tree, pat_node)
+        if vname.is_empty() { return }
+        if is_const { narrow_declare_const(mut ctx.env, vname) } else { narrow_declare_mutable(mut ctx.env, vname) }
+        narrow_set(mut ctx.env, vname, src_b)
+        sc_record_sym(mut ctx, tree, pat_node, src_b)
+        let _ = sc_record_expr_noted(mut ctx, pat_node, src_b, note_reason)
+        if is_top_level {
+            ctx.module_val_types.insert(vname.clone(), src_b)
+        }
+        return
+    }
+    if pk == .ObjectBindingPattern {
+        for el in jam_ts.node_children(tree, pat_node) {
+            if jam_ts.node_kind(tree, el) != .BindingElement { continue }
+            let ec = jam_ts.node_child_count(tree, el)
+            if ec == 0u64 { continue }
+            let is_rest = sc_has_child(tree, el, .DotDotDotToken)
+            if is_rest {
+                // Object rest `{ ...rest }` produces a fresh dynamic object.
+                let t_node = jam_ts.node_child(tree, el, if ec >= 2u64 { 1u64 } else { 0u64 })
+                sc_bind_pattern(mut ctx, text, tree, bindings, t_node, sc_dyn_binding(), is_const, is_top_level, "object rest destructuring")
+                continue
+            }
+            let has_colon = jam_ts.node_op(tree, el) == .Colon
+            let prop_node = jam_ts.node_child(tree, el, 0u64)
+            let prop_name = jam_ts.node_spelling(text, tree, prop_node)
+            let target_idx: u64 = if has_colon && ec >= 2u64 { 1u64 } else { 0u64 }
+            let target_node = jam_ts.node_child(tree, el, target_idx)
+            let has_default = ec > target_idx + 1u64
+            let field_b = if !prop_name.is_empty() {
+                sc_resolve_prop_binding(mut ctx, src_b, prop_name) ?? sc_dyn_binding()
+            } else {
+                sc_dyn_binding()
+            }
+            let elem_b = if has_default {
+                let def_b = sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_child(tree, el, target_idx + 1u64))
+                let non_null_field = NarrowBinding {
+                    ty: narrow_remove_ssa_member_check(mut ctx, field_b.ty),
+                    prov: field_b.prov,
+                    sem_ty: field_b.sem_ty,
+                    shape_id: field_b.shape_id,
+                }
+                if non_null_field.ty == .Never || non_null_field.ty == .Undefined {
+                    def_b
+                } else {
+                    sc_join_bindings(mut ctx, non_null_field, def_b)
+                }
+            } else {
+                field_b
+            }
+            sc_bind_pattern(mut ctx, text, tree, bindings, target_node, elem_b, is_const, is_top_level, note_reason)
+        }
+        return
+    }
+    if pk == .ArrayBindingPattern {
+        let idx: u64 = 0u64
+        for el in jam_ts.node_children(tree, pat_node) {
+            if jam_ts.node_kind(tree, el) != .BindingElement { continue }
+            let ec = jam_ts.node_child_count(tree, el)
+            if ec == 0u64 {
+                idx += 1u64
+                continue
+            }
+            let is_rest = sc_has_child(tree, el, .DotDotDotToken)
+            if is_rest {
+                let t_idx: u64 = if ec >= 2u64 { 1u64 } else { 0u64 }
+                let rest_b = match src_b.ty {
+                    .Array { elem } => NarrowBinding { ty: .Array { elem }, prov: .Hinted },
+                    _ => sc_dyn_binding(),
+                }
+                sc_bind_pattern(mut ctx, text, tree, bindings, jam_ts.node_child(tree, el, t_idx), rest_b, is_const, is_top_level, "array rest destructuring")
+                continue
+            }
+            let target_node = jam_ts.node_child(tree, el, 0u64)
+            let has_default = ec >= 2u64
+            let elem_b = sc_array_elem_binding_at(mut ctx, src_b, idx)
+            let final_b = if has_default {
+                let def_b = sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_child(tree, el, 1u64))
+                let non_null_elem = NarrowBinding {
+                    ty: narrow_remove_ssa_member_check(mut ctx, elem_b.ty),
+                    prov: elem_b.prov,
+                    sem_ty: elem_b.sem_ty,
+                    shape_id: elem_b.shape_id,
+                }
+                if non_null_elem.ty == .Never || non_null_elem.ty == .Undefined {
+                    def_b
+                } else {
+                    sc_join_bindings(mut ctx, non_null_elem, def_b)
+                }
+            } else {
+                elem_b
+            }
+            sc_bind_pattern(mut ctx, text, tree, bindings, target_node, final_b, is_const, is_top_level, note_reason)
+            idx += 1u64
+        }
+    }
+}
+
+priv fn sc_array_elem_binding_at(mut ctx: CheckCtx, src_b: NarrowBinding, idx: u64) -> NarrowBinding {
+    // Prefer exact tuple element type when available (always guarded `.Hinted` for out-of-bounds safety).
+    if src_b.sem_ty is .Some(st) {
+        if sem_type_get(ctx.type_table, st) is .Tuple { elems } {
+            if idx < elems.len() {
+                let e = elems[idx]
+                let base_prov: TypeProvenance = if e.optional || src_b.prov != .Proven { .Hinted } else { .Hinted }
+                return sc_guarded_binding_from_sem(mut ctx, e.ty, base_prov)
+            }
+        }
+    }
+    match src_b.ty {
+        .Array { elem } => {
+            // Unverified array element access could be `undefined` at runtime -> NEVER `.Proven` (Jam P6).
+            let ety: Option<SsaType> = match elem {
+                .I32 => .Some(.I32),
+                .F64 => .Some(.F64),
+                .Str => .Some(.Str),
+                .Bool => .Some(.Bool),
+                .Struct { shape_id } => .Some(.Shape { shape_id }),
+                .Dynamic => .None,
+            }
+            if ety is .Some(t) {
+                NarrowBinding { ty: t, prov: .Hinted }
+            } else {
+                sc_dyn_binding()
+            }
+        },
+        _ => sc_dyn_binding(),
+    }
+}
+
+fn sc_check_fn_like(
+    mut ctx: CheckCtx,
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    bindings: jam_ts.Bindings,
+    node: jam_ts.NodeId,
+    is_exported: bool,
+) -> NarrowBinding {
+    let saved_env = narrow_clone(ctx.env)
+    let saved_exported = ctx.in_exported_fn
+    let saved_returns = ctx.cur_returns.clone()
+    let saved_explicit_ret = ctx.cur_has_explicit_ret
+    let saved_async = ctx.cur_fn_is_async
+
+    ctx.in_exported_fn = is_exported
+    ctx.cur_returns = .Some([])
+    let explicit_ret_opt = sc_find_type_annotation(tree, node)
+    ctx.cur_has_explicit_ret = explicit_ret_opt.is_some()
+    ctx.cur_fn_is_async = sc_has_child(tree, node, .AsyncKeyword)
+    narrow_push_scope(mut ctx.env)
+
+    // Pre-scan nested closures inside this function body for outer variable mutations.
+    let body_opt: Option<jam_ts.NodeId> = .None
+    for c in jam_ts.node_children(tree, node) {
+        let ck = jam_ts.node_kind(tree, c)
+        if ck == .Block { body_opt = .Some(c) }
+    }
+    if body_opt is .Some(bn) {
+        let muts: Map<str, bool> = Map.new()
+        sc_prescan_closure_muts(text, tree, bn, mut muts)
+        for nm in muts.keys() {
+            narrow_mark_closure_mut(mut ctx.env, nm)
+        }
+    }
+
+    // Bind parameters strictly following P6 provenance:
+    // - Exported/local TS parameter annotations -> `.Hinted` (NEVER `.Proven`)
+    // - `any` / `unknown` / untyped -> `.Dynamic`
+    // - Object/array destructuring patterns bind every leaf via `sc_bind_pattern`.
+    let sig_params: Vec<SemParam> = []
+    for c in jam_ts.node_children(tree, node) {
+        if jam_ts.node_kind(tree, c) == .Parameter && jam_ts.node_has_children(tree, c) {
+            let pat_node = jam_ts.node_first_child(tree, c)
+            let is_rest = sc_has_child(tree, c, .DotDotDotToken)
+            let is_opt = sc_has_child(tree, c, .QuestionToken) || jam_ts.node_op(tree, c) == .Equals
+            if is_rest {
+                // Skip leading `...` token to get binding identifier/pattern.
+                if jam_ts.node_child_count(tree, c) >= 2u64 {
+                    pat_node = jam_ts.node_child(tree, c, 1u64)
+                }
+            }
+            let (pb, reason, psem) = if sc_find_type_annotation(tree, c) is .Some(tn) {
+                let ps = sc_lower_type_node(mut ctx, text, tree, tn)
+                let (b, r) = sc_binding_from_sem_annotation(mut ctx, ps)
+                (b, r, ps)
+            } else {
+                (sc_dyn_binding(), "untyped parameter", SEM_TY_ANY)
+            }
+            let pname = if jam_ts.node_kind(tree, pat_node) == .Identifier {
+                jam_ts.node_spelling(text, tree, pat_node)
+            } else {
+                "_"
+            }
+            sig_params.push(SemParam { name: pname, ty: psem, optional: is_opt })
+            sc_bind_pattern(mut ctx, text, tree, bindings, pat_node, pb, false, false, reason)
+        }
+    }
+
+    // Check function body and infer return type when unannotated.
+    let inferred_ret: NarrowBinding = if body_opt is .Some(bn) {
+        sc_check_stmt(mut ctx, text, tree, bindings, bn)
+        let body_diverged = ctx.env.diverged
+        let rets = ctx.cur_returns ?? []
+        if explicit_ret_opt is .Some(rtn) {
+            let rsem = sc_lower_type_node(mut ctx, text, tree, rtn)
+            let (rb, _) = sc_binding_from_sem_annotation(mut ctx, rsem)
+            rb
+        } else if rets.is_empty() {
+            NarrowBinding { ty: .Undefined, prov: .Proven, sem_ty: .Some(SEM_TY_UNDEFINED) }
+        } else {
+            let acc = rets[0u64]
+            for i in 1..rets.len() {
+                acc = sc_join_bindings(mut ctx, acc, rets[i])
+            }
+            if !body_diverged {
+                acc = sc_join_bindings(mut ctx, acc, NarrowBinding { ty: .Undefined, prov: .Proven, sem_ty: .Some(SEM_TY_UNDEFINED) })
+            }
+            acc
+        }
+    } else if jam_ts.node_has_children(tree, node) {
+        // Expression-bodied arrow function: `const f = (x) => expr`
+        let last = jam_ts.node_last_child(tree, node)
+        let expr_b = if !jam_ts.annotation_node(jam_ts.node_kind(tree, last)) && jam_ts.node_kind(tree, last) != .Parameter {
+            sc_check_expr(mut ctx, text, tree, bindings, last)
+        } else {
+            NarrowBinding { ty: .Undefined, prov: .Proven, sem_ty: .Some(SEM_TY_UNDEFINED) }
+        }
+        if explicit_ret_opt is .Some(rtn) {
+            let rsem = sc_lower_type_node(mut ctx, text, tree, rtn)
+            let (rb, _) = sc_binding_from_sem_annotation(mut ctx, rsem)
+            rb
+        } else {
+            expr_b
+        }
+    } else {
+        NarrowBinding { ty: .Undefined, prov: .Proven, sem_ty: .Some(SEM_TY_UNDEFINED) }
+    }
+
+    let is_async = ctx.cur_fn_is_async
+    let final_ret = if is_async && explicit_ret_opt.is_none() {
+        let inner_sem = sc_binding_to_sem(inferred_ret)
+        let prom_sem = sem_intern_type_ref(mut ctx.type_table, "Promise", [inner_sem])
+        NarrowBinding { ty: .Dynamic, prov: .Hinted, sem_ty: .Some(prom_sem), shape_id: .None }
+    } else {
+        inferred_ret
+    }
+
+    let ret_sem = sc_binding_to_sem(final_ret)
+    let fn_sig = SemFuncSig {
+        type_params: [],
+        params: move sig_params,
+        rest_param: .None,
+        ret: ret_sem,
+        is_async,
+    }
+    let fn_sem = sem_intern_func(mut ctx.type_table, fn_sig)
+
+    ctx.in_exported_fn = saved_exported
+    ctx.cur_returns = saved_returns
+    ctx.cur_has_explicit_ret = saved_explicit_ret
+    ctx.cur_fn_is_async = saved_async
+    ctx.env = move saved_env
+
+    let fn_b = NarrowBinding {
+        ty: .Closure { lambda_set_id: 0u64 },
+        prov: final_ret.prov,
+        sem_ty: .Some(fn_sem),
+        shape_id: .None,
+    }
+    sc_record_expr(mut ctx, node, fn_b)
+}
+
+fn sc_check_var_stmt(
+    mut ctx: CheckCtx,
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    bindings: jam_ts.Bindings,
+    stmt: jam_ts.NodeId,
+    is_top_level: bool,
+) {
+    let is_export_stmt = sc_has_child(tree, stmt, .ExportKeyword)
+    for c in jam_ts.node_children(tree, stmt) {
+        if jam_ts.node_kind(tree, c) == .VariableDeclarationList {
+            let is_const = jam_ts.node_op(tree, c) == .Const
+            for decl in jam_ts.node_children(tree, c) {
+                if jam_ts.node_kind(tree, decl) != .VariableDeclaration { continue }
+                let dc = jam_ts.node_child_count(tree, decl)
+                if dc == 0u64 { continue }
+                let name_node = jam_ts.node_child(tree, decl, 0u64)
+                let annot_opt = sc_find_type_annotation(tree, decl)
+                let init_opt: Option<jam_ts.NodeId> = .None
+                if dc >= 2u64 {
+                    let last = jam_ts.node_child(tree, decl, dc - 1u64)
+                    let lk = jam_ts.node_kind(tree, last)
+                    if !jam_ts.annotation_node(lk) && lk != .ExclamationToken {
+                        init_opt = .Some(last)
+                    }
+                }
+                let init_b: Option<NarrowBinding> = if init_opt is .Some(in_node) {
+                    let ik = jam_ts.node_kind(tree, in_node)
+                    if ik == .ArrowFunction || ik == .FunctionExpression {
+                        let prev_cls = ctx.cur_class_name.clone()
+                        if jam_ts.node_kind(tree, name_node) == .Identifier {
+                            let vn = jam_ts.node_spelling(text, tree, name_node)
+                            if ctx.shape_planner.class_to_shape.contains(vn) {
+                                ctx.cur_class_name = vn
+                            }
+                        }
+                        let fb = sc_check_fn_like(mut ctx, text, tree, bindings, in_node, is_export_stmt)
+                        ctx.cur_class_name = move prev_cls
+                        .Some(fb)
+                    } else {
+                        .Some(sc_check_expr(mut ctx, text, tree, bindings, in_node))
+                    }
+                } else {
+                    .None
+                }
+
+                let nk_name = jam_ts.node_kind(tree, name_node)
+                if nk_name == .Identifier {
+                    let vname = jam_ts.node_spelling(text, tree, name_node)
+                    if is_const {
+                        narrow_declare_const(mut ctx.env, vname)
+                    } else {
+                        narrow_declare_mutable(mut ctx.env, vname)
+                    }
+                    let final_b = if annot_opt is .Some(tn) {
+                        let asem = sc_lower_type_node(mut ctx, text, tree, tn)
+                        if sc_sem_is_any(ctx.type_table, asem) {
+                            sc_record_expr_noted(mut ctx, name_node, sc_dyn_binding(), "explicit any annotation")
+                        } else if sc_sem_is_any_or_unknown(ctx.type_table, asem) {
+                            sc_record_expr_noted(mut ctx, name_node, NarrowBinding { ty: .Dynamic, prov: .Dynamic, sem_ty: .Some(SEM_TY_UNKNOWN) }, "explicit unknown annotation")
+                        } else if init_b is .Some(ib) {
+                            // Overriding `sem_ty` with an unverified type annotation downgrades
+                            // provenance to `.Hinted` so discriminant narrowing cannot trust it as `.Proven`.
+                            let merged_sem: Option<SemTypeId> = .Some(asem)
+                            NarrowBinding {
+                                ty: ib.ty,
+                                prov: .Hinted,
+                                sem_ty: merged_sem,
+                                shape_id: ib.shape_id,
+                            }
+                        } else {
+                            let (ab, reason) = sc_binding_from_sem_annotation(mut ctx, asem)
+                            sc_record_expr_noted(mut ctx, name_node, ab, reason)
+                        }
+                    } else {
+                        init_b ?? NarrowBinding { ty: .Undefined, prov: .Proven, sem_ty: .Some(SEM_TY_UNDEFINED) }
+                    }
+                    narrow_set(mut ctx.env, vname, final_b)
+                    sc_record_sym(mut ctx, tree, name_node, final_b)
+                    if is_top_level {
+                        ctx.module_val_types.insert(vname.clone(), final_b)
+                        // Register inferred return type for `const f = (...) => ...` / `const f = function() { ... }`.
+                        if final_b.sem_ty is .Some(fst) {
+                            if sem_type_get(ctx.type_table, fst) is .Func { sig } {
+                                let rb = if sc_sem_is_any_or_unknown(ctx.type_table, sig.ret) {
+                                    sc_dyn_binding()
+                                } else {
+                                    let (rssa, rsid) = sc_sem_to_ssa_and_shape(mut ctx, sig.ret)
+                                    NarrowBinding { ty: rssa, prov: final_b.prov, sem_ty: .Some(sig.ret), shape_id: rsid }
+                                }
+                                ctx.fn_ret_types.insert(vname.clone(), rb)
+                            }
+                        }
+                    }
+                } else if nk_name is .ObjectBindingPattern | .ArrayBindingPattern {
+                    let src_b = if annot_opt is .Some(tn) {
+                        let asem = sc_lower_type_node(mut ctx, text, tree, tn)
+                        let (ab, _) = sc_binding_from_sem_annotation(mut ctx, asem)
+                        ab
+                    } else {
+                        init_b ?? sc_dyn_binding()
+                    }
+                    sc_bind_pattern(mut ctx, text, tree, bindings, name_node, src_b, is_const, is_top_level, "destructured binding")
+                }
+            }
+        }
+    }
+}
+
+priv fn sc_expr_may_mutate(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    root: jam_ts.NodeId,
+    name: str,
+    mutated_by_closure: Map<str, bool>,
+) -> bool {
+    let closure_mut = mutated_by_closure.lookup(name) ?? false
+    let stack: Vec<jam_ts.NodeId> = [root]
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? break
+        let k = jam_ts.node_kind(tree, cur)
+        if k == .BinaryExpression && jam_ts.node_child_count(tree, cur) >= 3u64 {
+            let op_k = jam_ts.node_kind(tree, jam_ts.node_child(tree, cur, 1u64))
+            if op_k is .EqualsToken | .PlusEqualsToken | .MinusEqualsToken | .AsteriskEqualsToken |
+                .SlashEqualsToken | .PercentEqualsToken | .AsteriskAsteriskEqualsToken |
+                .AmpersandEqualsToken | .BarEqualsToken | .CaretEqualsToken |
+                .LessThanLessThanEqualsToken | .GreaterThanGreaterThanEqualsToken |
+                .GreaterThanGreaterThanGreaterThanEqualsToken |
+                .AmpersandAmpersandEqualsToken | .BarBarEqualsToken | .QuestionQuestionEqualsToken {
+                let lhs = sc_unwrap_parens(tree, jam_ts.node_first_child(tree, cur))
+                let lk = jam_ts.node_kind(tree, lhs)
+                if lk == .Identifier && jam_ts.node_spelling(text, tree, lhs) == name {
+                    return true
+                }
+                if lk == .PropertyAccessExpression && jam_ts.node_has_children(tree, lhs) {
+                    let obj = sc_unwrap_parens(tree, jam_ts.node_first_child(tree, lhs))
+                    if jam_ts.node_kind(tree, obj) == .Identifier && jam_ts.node_spelling(text, tree, obj) == name {
+                        return true
+                    }
+                }
+                if lk is .ObjectLiteralExpression | .ArrayLiteralExpression {
+                    let ds: Vec<jam_ts.NodeId> = [lhs]
+                    while !ds.is_empty() {
+                        let p = ds.pop() ?? break
+                        if jam_ts.node_kind(tree, p) == .Identifier && jam_ts.node_spelling(text, tree, p) == name {
+                            return true
+                        }
+                        for ch in jam_ts.node_children(tree, p) { ds.push(ch) }
+                    }
+                }
+            }
+        } else if k is .PrefixUnaryExpression | .PostfixUnaryExpression {
+            let op = jam_ts.node_op(tree, cur)
+            if op is .Increment | .Decrement && jam_ts.node_has_children(tree, cur) {
+                let inner = sc_unwrap_parens(tree, jam_ts.node_first_child(tree, cur))
+                if jam_ts.node_kind(tree, inner) == .Identifier && jam_ts.node_spelling(text, tree, inner) == name {
+                    return true
+                }
+                if jam_ts.node_kind(tree, inner) == .PropertyAccessExpression && jam_ts.node_has_children(tree, inner) {
+                    let obj = sc_unwrap_parens(tree, jam_ts.node_first_child(tree, inner))
+                    if jam_ts.node_kind(tree, obj) == .Identifier && jam_ts.node_spelling(text, tree, obj) == name {
+                        return true
+                    }
+                }
+            }
+        } else if closure_mut && (k is .CallExpression | .NewExpression) {
+            return true
+        }
+        for ch in jam_ts.node_children(tree, cur) {
+            stack.push(ch)
+        }
+    }
+    false
+}
+
+priv fn sc_check_if_stmt(
+    mut ctx: CheckCtx,
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    bindings: jam_ts.Bindings,
+    node: jam_ts.NodeId,
+) {
+    let cc = jam_ts.node_child_count(tree, node)
+    if cc < 2u64 { return }
+    let cond_node = jam_ts.node_child(tree, node, 0u64)
+    let _ = sc_check_expr(mut ctx, text, tree, bindings, cond_node)
+    let facts = extract_narrow_facts(text, tree, cond_node)
+    let base = narrow_clone(ctx.env)
+    let true_guards: Vec<NarrowGuard> = []
+    for g in facts.when_true {
+        let gname = match g {
+            .TypeOf { name, .. } | .Nullish { name, .. } | .InstanceOf { name, .. } |
+            .IsArray { name, .. } | .Truthy { name, .. } | .Discriminant { name, .. } => name,
+        }
+        if !sc_expr_may_mutate(text, tree, cond_node, gname, base.mutated_by_closure) { true_guards.push(g.clone()) }
+    }
+    let false_guards: Vec<NarrowGuard> = []
+    for g in facts.when_false {
+        let gname = match g {
+            .TypeOf { name, .. } | .Nullish { name, .. } | .InstanceOf { name, .. } |
+            .IsArray { name, .. } | .Truthy { name, .. } | .Discriminant { name, .. } => name,
+        }
+        if !sc_expr_may_mutate(text, tree, cond_node, gname, base.mutated_by_closure) { false_guards.push(g.clone()) }
+    }
+
+    // `then` branch
+    ctx.env = narrow_clone(base)
+    narrow_apply_guards(mut ctx.env, mut ctx.db.type_table, mut ctx.type_table, ctx.shape_planner, true_guards)
+    sc_check_stmt(mut ctx, text, tree, bindings, jam_ts.node_child(tree, node, 1u64))
+    let then_env = narrow_clone(ctx.env)
+
+    // `else` branch (or fallthrough with `when_false` guards!)
+    ctx.env = narrow_clone(base)
+    narrow_apply_guards(mut ctx.env, mut ctx.db.type_table, mut ctx.type_table, ctx.shape_planner, false_guards)
+    if cc >= 3u64 {
+        sc_check_stmt(mut ctx, text, tree, bindings, jam_ts.node_child(tree, node, 2u64))
+    }
+    let else_env = narrow_clone(ctx.env)
+
+    ctx.env = narrow_join(mut ctx.db.type_table, mut ctx.type_table, base, then_env, else_env)
+}
+
+priv fn sc_check_switch_stmt(
+    mut ctx: CheckCtx,
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    bindings: jam_ts.Bindings,
+    node: jam_ts.NodeId,
+) {
+    let cc = jam_ts.node_child_count(tree, node)
+    if cc < 2u64 { return }
+    let disc_expr = jam_ts.node_child(tree, node, 0u64)
+    let _ = sc_check_expr(mut ctx, text, tree, bindings, disc_expr)
+    let disc_pair = extract_switch_discriminant(text, tree, disc_expr)
+    let case_block = jam_ts.node_child(tree, node, 1u64)
+    let base = narrow_clone(ctx.env)
+    let prior_negated: Vec<NarrowGuard> = []
+    let joined_opt: Option<NarrowEnv> = .None
+    let saw_default = false
+
+    let nclauses = jam_ts.node_child_count(tree, case_block)
+    for i in 0..nclauses {
+        let cl = jam_ts.node_child(tree, case_block, i)
+        let ck = jam_ts.node_kind(tree, cl)
+        ctx.env = narrow_clone(base)
+        let start_idx: u64 = 0u64
+        if ck == .CaseClause && jam_ts.node_has_children(tree, cl) {
+            let case_expr = jam_ts.node_child(tree, cl, 0u64)
+            let _ = sc_check_expr(mut ctx, text, tree, bindings, case_expr)
+            if disc_pair is .Some((oname, fname)) {
+                if switch_case_guard(text, tree, oname, fname, case_expr) is .Some(cg) {
+                    narrow_apply_guard(mut ctx.env, mut ctx.db.type_table, mut ctx.type_table, ctx.shape_planner, cg)
+                    prior_negated.push(narrow_negate_guard(cg))
+                }
+            }
+            start_idx = 1u64
+        } else if ck == .DefaultClause {
+            saw_default = true
+            narrow_apply_guards(mut ctx.env, mut ctx.db.type_table, mut ctx.type_table, ctx.shape_planner, prior_negated)
+        }
+        let cl_cc = jam_ts.node_child_count(tree, cl)
+        for s_idx in start_idx..cl_cc {
+            if ctx.env.diverged { break }
+            sc_check_stmt(mut ctx, text, tree, bindings, jam_ts.node_child(tree, cl, s_idx))
+        }
+        let cl_env = narrow_clone(ctx.env)
+        // Only merge clauses that didn't return/throw into the post-switch join;
+        // `break` exits into the post-switch block and MUST be joined!
+        if !cl_env.diverged || ck == .CaseClause || ck == .DefaultClause {
+            let unbrk = narrow_clone(cl_env)
+            unbrk.diverged = false
+            joined_opt = match joined_opt {
+                .None => .Some(unbrk),
+                .Some(prev) => .Some(narrow_join(mut ctx.db.type_table, mut ctx.type_table, base, prev, unbrk)),
+            }
+        }
+    }
+
+    ctx.env = match joined_opt {
+        .Some(j) => {
+            if saw_default {
+                move j
+            } else {
+                narrow_join(mut ctx.db.type_table, mut ctx.type_table, base, base, j)
+            }
+        },
+        .None => {
+            if saw_default {
+                let d = narrow_clone(base)
+                d.diverged = true
+                move d
+            } else {
+                move base
+            }
+        },
+    }
+}
+
+fn sc_check_stmt(
+    mut ctx: CheckCtx,
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    bindings: jam_ts.Bindings,
+    node: jam_ts.NodeId,
+) {
+    let nk = jam_ts.node_kind(tree, node)
+    match nk {
+        .Block => {
+            narrow_push_scope(mut ctx.env)
+            for c in jam_ts.node_children(tree, node) {
+                if ctx.env.diverged { break }
+                sc_check_stmt(mut ctx, text, tree, bindings, c)
+            }
+            narrow_pop_scope(mut ctx.env)
+        },
+        .VariableStatement => sc_check_var_stmt(mut ctx, text, tree, bindings, node, false),
+        .ExpressionStatement => {
+            if jam_ts.node_has_children(tree, node) {
+                if sc_extract_proto_method_assign(text, tree, node) is .Some((cname, _, rhs)) {
+                    if ctx.shape_planner.class_to_shape.contains(cname) && (jam_ts.node_kind(tree, rhs) is .FunctionExpression | .ArrowFunction) {
+                        let prev_cls = ctx.cur_class_name.clone()
+                        ctx.cur_class_name = cname
+                        let _ = sc_check_fn_like(mut ctx, text, tree, bindings, rhs, false)
+                        ctx.cur_class_name = move prev_cls
+                        return
+                    }
+                }
+                let _ = sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_first_child(tree, node))
+            }
+        },
+        .ReturnStatement => {
+            let ret_b = if jam_ts.node_has_children(tree, node) {
+                sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_first_child(tree, node))
+            } else {
+                NarrowBinding { ty: .Undefined, prov: .Proven, sem_ty: .Some(SEM_TY_UNDEFINED) }
+            }
+            if ctx.cur_returns is .Some(rs) {
+                let copy = rs.clone()
+                copy.push(ret_b)
+                ctx.cur_returns = .Some(move copy)
+            }
+            ctx.env.diverged = true
+        },
+        .ThrowStatement => {
+            if jam_ts.node_has_children(tree, node) {
+                let _ = sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_first_child(tree, node))
+            }
+            ctx.env.diverged = true
+        },
+        .BreakStatement | .ContinueStatement => {
+            ctx.env.diverged = true
+        },
+        .IfStatement => sc_check_if_stmt(mut ctx, text, tree, bindings, node),
+        .SwitchStatement => sc_check_switch_stmt(mut ctx, text, tree, bindings, node),
+        .WhileStatement | .DoStatement => {
+            let base = narrow_clone(ctx.env)
+            let mutated: Map<str, bool> = Map.new()
+            sc_collect_assigned_names(text, tree, node, mut mutated)
+            if mutated.contains("__jam_eval_mut__") { narrow_invalidate_mutable(mut ctx.env) } else { narrow_invalidate_for_region(mut ctx.env, mutated) }
+            for c in jam_ts.node_children(tree, node) {
+                let ck = jam_ts.node_kind(tree, c)
+                if ck == .Block {
+                    let saved_div = ctx.env.diverged
+                    sc_check_stmt(mut ctx, text, tree, bindings, c)
+                    ctx.env.diverged = saved_div
+                } else {
+                    let _ = sc_check_expr(mut ctx, text, tree, bindings, c)
+                }
+            }
+            let _ = base
+            if mutated.contains("__jam_eval_mut__") { narrow_invalidate_mutable(mut ctx.env) } else { narrow_invalidate_for_region(mut ctx.env, mutated) }
+        },
+        .ForStatement | .ForOfStatement | .ForInStatement => {
+            let mutated: Map<str, bool> = Map.new()
+            sc_collect_assigned_names(text, tree, node, mut mutated)
+            if mutated.contains("__jam_eval_mut__") { narrow_invalidate_mutable(mut ctx.env) } else { narrow_invalidate_for_region(mut ctx.env, mutated) }
+            narrow_push_scope(mut ctx.env)
+            let for_of_elem: Option<NarrowBinding> = .None
+            let nc = jam_ts.node_child_count(tree, node)
+            if nk == .ForOfStatement && nc >= 3u64 {
+                let itb = sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_child(tree, node, 1u64))
+                if itb.ty is .Array { elem } {
+                    let ety: Option<SsaType> = match elem {
+                        .Str => .Some(.Str),
+                        .I32 => .Some(.I32),
+                        .F64 => .Some(.F64),
+                        .Bool => .Some(.Bool),
+                        _ => .None,
+                    }
+                    if ety is .Some(t) {
+                        for_of_elem = .Some(NarrowBinding { ty: t, prov: itb.prov })
+                    }
+                }
+            }
+            for ci in 0u64..nc {
+                let c = jam_ts.node_child(tree, node, ci)
+                let ck = jam_ts.node_kind(tree, c)
+                if ck == .VariableDeclarationList {
+                    let is_const = jam_ts.node_op(tree, c) == .Const
+                    for decl in jam_ts.node_children(tree, c) {
+                        if jam_ts.node_kind(tree, decl) == .VariableDeclaration && jam_ts.node_has_children(tree, decl) {
+                            let vn = jam_ts.node_child(tree, decl, 0u64)
+                            if jam_ts.node_kind(tree, vn) == .Identifier {
+                                let nm = jam_ts.node_spelling(text, tree, vn)
+                                if is_const { narrow_declare_const(mut ctx.env, nm) } else { narrow_declare_mutable(mut ctx.env, nm) }
+                                let b = if nk == .ForOfStatement && for_of_elem is .Some(eb) {
+                                    eb
+                                } else if jam_ts.node_child_count(tree, decl) >= 2u64 {
+                                    let last = jam_ts.node_child(tree, decl, jam_ts.node_child_count(tree, decl) - 1u64)
+                                    if !jam_ts.annotation_node(jam_ts.node_kind(tree, last)) {
+                                        sc_check_expr(mut ctx, text, tree, bindings, last)
+                                    } else {
+                                        sc_dyn_binding()
+                                    }
+                                } else {
+                                    sc_dyn_binding()
+                                }
+                                narrow_set(mut ctx.env, nm, b)
+                            } else if jam_ts.node_kind(tree, vn) is .ObjectBindingPattern | .ArrayBindingPattern {
+                                let src_b = if nk == .ForOfStatement && for_of_elem is .Some(eb) { eb } else { sc_dyn_binding() }
+                                sc_bind_pattern(mut ctx, text, tree, bindings, vn, src_b, is_const, false, "for-of destructuring")
+                            }
+                        }
+                    }
+                } else if nk == .ForOfStatement && ci == 1u64 && nc >= 3u64 {
+                    continue
+                } else if nk == .ForOfStatement && ci + 1u64 == nc {
+                    let saved_div = ctx.env.diverged
+                    sc_check_stmt(mut ctx, text, tree, bindings, c)
+                    ctx.env.diverged = saved_div
+                } else if ck == .Block {
+                    let saved_div = ctx.env.diverged
+                    sc_check_stmt(mut ctx, text, tree, bindings, c)
+                    ctx.env.diverged = saved_div
+                } else {
+                    let _ = sc_check_expr(mut ctx, text, tree, bindings, c)
+                }
+            }
+            narrow_pop_scope(mut ctx.env)
+            if mutated.contains("__jam_eval_mut__") { narrow_invalidate_mutable(mut ctx.env) } else { narrow_invalidate_for_region(mut ctx.env, mutated) }
+        },
+        .TryStatement => {
+            let base = narrow_clone(ctx.env)
+            let mutated: Map<str, bool> = Map.new()
+            sc_collect_assigned_names(text, tree, node, mut mutated)
+            for c in jam_ts.node_children(tree, node) {
+                let ck = jam_ts.node_kind(tree, c)
+                if ck == .CatchClause {
+                    ctx.env = narrow_clone(base)
+                    if mutated.contains("__jam_eval_mut__") { narrow_invalidate_mutable(mut ctx.env) } else { narrow_invalidate_for_region(mut ctx.env, mutated) }
+                    narrow_push_scope(mut ctx.env)
+                    for cc in jam_ts.node_children(tree, c) {
+                        if jam_ts.node_kind(tree, cc) == .Block {
+                            sc_check_stmt(mut ctx, text, tree, bindings, cc)
+                        }
+                    }
+                    narrow_pop_scope(mut ctx.env)
+                } else {
+                    sc_check_stmt(mut ctx, text, tree, bindings, c)
+                }
+            }
+            ctx.env = move base
+            if mutated.contains("__jam_eval_mut__") { narrow_invalidate_mutable(mut ctx.env) } else { narrow_invalidate_for_region(mut ctx.env, mutated) }
+        },
+        .FunctionDeclaration => {
+            let is_exp = sc_has_child(tree, node, .ExportKeyword)
+            let prev_cls = ctx.cur_class_name.clone()
+            let fn_name_opt: Option<str> = .None
+            let is_named_exp = if sc_decl_name(text, tree, node) is .Some((_, fnm)) {
+                fn_name_opt = .Some(fnm.clone())
+                if ctx.shape_planner.class_to_shape.contains(fnm) {
+                    ctx.cur_class_name = fnm.clone()
+                }
+                ctx.exported_names.contains(fnm)
+            } else {
+                false
+            }
+            let fb = sc_check_fn_like(mut ctx, text, tree, bindings, node, is_exp || is_named_exp)
+            ctx.cur_class_name = move prev_cls
+            if fn_name_opt is .Some(fnm) {
+                ctx.module_val_types.insert(fnm.clone(), fb)
+                if fb.sem_ty is .Some(fst) {
+                    if sem_type_get(ctx.type_table, fst) is .Func { sig } {
+                        let rb = if sc_sem_is_any_or_unknown(ctx.type_table, sig.ret) {
+                            sc_dyn_binding()
+                        } else {
+                            let (rssa, rsid) = sc_sem_to_ssa_and_shape(mut ctx, sig.ret)
+                            NarrowBinding { ty: rssa, prov: fb.prov, sem_ty: .Some(sig.ret), shape_id: rsid }
+                        }
+                        ctx.fn_ret_types.insert(fnm, rb)
+                    }
+                }
+            }
+        },
+        .ClassDeclaration => {
+            let prev_cls = ctx.cur_class_name.clone()
+            if sc_decl_name(text, tree, node) is .Some((_, cnm)) {
+                ctx.cur_class_name = cnm
+            }
+            let is_exp = sc_has_child(tree, node, .ExportKeyword)
+            for mem in jam_ts.node_children(tree, node) {
+                let mk = jam_ts.node_kind(tree, mem)
+                if mk == .MethodDeclaration || mk == .Constructor {
+                    let _ = sc_check_fn_like(mut ctx, text, tree, bindings, mem, is_exp)
+                }
+            }
+            ctx.cur_class_name = move prev_cls
+        },
+        .ExportAssignment => {
+            if jam_ts.node_has_children(tree, node) {
+                let rhs = jam_ts.node_last_child(tree, node)
+                if jam_ts.node_kind(tree, rhs) is .FunctionExpression | .ArrowFunction {
+                    let _ = sc_check_fn_like(mut ctx, text, tree, bindings, rhs, true)
+                } else {
+                    let _ = sc_check_expr(mut ctx, text, tree, bindings, rhs)
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
