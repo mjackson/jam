@@ -118,7 +118,6 @@
 
   const MAX_ISO_DAYS = _BigInt(100000000);
   const MIN_ISO_DAYS = _BigInt(-100000001);
-  const MIN_ZDT_ISO_DAYS = _BigInt(-100000000);
   const MIN_YM_IDX = -271821 * 12 + 3; // -271821-04
   const MAX_YM_IDX = 275760 * 12 + 8;  // +275760-09
 
@@ -340,11 +339,17 @@
   }
 
   function checkIsoDate(y: number, m: number, d: number): void {
+    if (y < -271821 || y > 275760 || m < 1 || m > 12 || d < 1 || d > 31) {
+      throw new _RangeError("Date out of range");
+    }
     const ed = isoToEpochDays(y, m, d);
     if (ed < MIN_ISO_DAYS || ed > MAX_ISO_DAYS) throw new _RangeError("Date out of range");
   }
 
   function checkPdtBounds(y: number, m: number, d: number, h: number, min: number, s: number, ms: number, us: number, ns: number): void {
+    if (y < -271821 || y > 275760 || m < 1 || m > 12 || d < 1 || d > 31) {
+      throw new _RangeError("PlainDateTime out of range");
+    }
     const cns = civilNsFromParts(y, m, d, h, min, s, ms, us, ns);
     if (cns <= MIN_EPOCH_NS - _biDayNs || cns >= MAX_EPOCH_NS + _biDayNs) {
       throw new _RangeError("PlainDateTime out of range");
@@ -387,19 +392,34 @@
     return { m: num, leap: n === 4 };
   }
 
+  function hebrewIsLeap(y: number): boolean {
+    const r = (7 * y + 1) % 19;
+    return (r < 0 ? r + 19 : r) < 7;
+  }
+
   function resolveCalDate(cal: string, y: number | undefined, m: number | undefined, mc: string | undefined, d: number, ov: number): any {
     if (y === undefined) throw new _TypeError("Missing year");
     if (m === undefined && mc === undefined) throw new _TypeError("Missing month or monthCode");
     let mo = m;
     if (mc !== undefined) {
       const parsed = parseMonthCode(mc);
-      if (parsed.leap && cal === "iso8601") throw new _RangeError("Invalid leap monthCode for iso8601");
-      if (cal === "hebrew" && parsed.leap) {
-        if (parsed.m !== 5) throw new _RangeError("Invalid monthCode: " + mc);
+      if (parsed.leap) {
+        if (cal !== "hebrew" || parsed.m !== 5) throw new _RangeError("Invalid monthCode: " + mc);
+        if (!hebrewIsLeap(y) && ov === 1) throw new _RangeError("Invalid monthCode for common Hebrew year: " + mc);
         const cm = 6;
         if (mo !== undefined && mo !== cm) throw new _RangeError("month and monthCode disagree");
         mo = cm;
+      } else if (cal === "hebrew") {
+        if (parsed.m > 12) throw new _RangeError("Invalid monthCode: " + mc);
+        const cm = hebrewIsLeap(y) && parsed.m >= 6 ? parsed.m + 1 : parsed.m;
+        if (mo !== undefined && mo !== cm) throw new _RangeError("month and monthCode disagree");
+        mo = cm;
+      } else if (cal === "coptic" || cal === "ethiopic" || cal === "ethioaa") {
+        if (parsed.m > 13) throw new _RangeError("Invalid monthCode: " + mc);
+        if (mo !== undefined && mo !== parsed.m) throw new _RangeError("month and monthCode disagree");
+        mo = parsed.m;
       } else {
+        if (parsed.m > 12) throw new _RangeError("Invalid monthCode: " + mc);
         if (mo !== undefined && mo !== parsed.m) throw new _RangeError("month and monthCode disagree");
         mo = parsed.m;
       }
@@ -916,7 +936,7 @@
         w = pickRoundedBound(dir, lo, inc, num, _BigInt(inc * 7), mode) ? hi : lo;
         return makeDuration(0, 0, w * sg, 0, 0, 0, 0, 0, 0, 0);
       }
-      if (dy !== 0) {
+      if (dy !== 0 || inc !== 1) {
         const base = calDateAdd(a.cal, a.y, a.m, a.d, y, mo, 0, 0, 0);
         const totD = _Number(edB - isoToEpochDays(base.y, base.m, base.d));
         const totW = _mathTrunc(totD / 7);
@@ -940,7 +960,7 @@
         mo = pickRoundedBound(dir, lo, inc, num, span, mode) ? hi : lo;
         return makeDuration(0, mo * sg, 0, 0, 0, 0, 0, 0, 0, 0);
       }
-      if (dy !== 0) {
+      if (dy !== 0 || inc !== 1) {
         const lo = _mathTrunc(mo / inc) * inc;
         const hi = lo + dir * inc;
         const dLo = calDateAdd(a.cal, a.y, a.m, a.d, y, lo, 0, 0, 0);
@@ -1233,6 +1253,7 @@
       const ov = getOverflow(getOptionsObject(options));
       const dt = resolveCalDate(df.cal, df.year, df.month, df.mc, df.day, ov);
       const t = regulateTime(tf.h || 0, tf.min || 0, tf.s || 0, tf.ms || 0, tf.us || 0, tf.ns || 0, ov);
+      checkPdtBounds(dt.y, dt.m, dt.d, t.h, t.min, t.s, t.ms, t.us, t.ns);
       return { y: dt.y, m: dt.m, d: dt.d, h: t.h, min: t.min, s: t.s, ms: t.ms, us: t.us, ns: t.ns, cal: df.cal };
     }
     if (typeof item !== "string") throw new _TypeError("Expected a string or datetime-like object");
@@ -1377,10 +1398,10 @@
       const us = _Number(r / _biUsNs); r %= _biUsNs;
       return makeDuration(y * sg, mo * sg, w * sg, dy * sg, h, min, s, ms, us, _Number(r));
     }
-    if (sIdx === 2 && lIdx === 1 && dy === 0 && remNs === _bi0) {
+    if (sIdx === 2 && lIdx === 1 && dy === 0 && remNs === _bi0 && inc === 1) {
       return makeDuration(0, mo * sg, 0, 0, 0, 0, 0, 0, 0, 0);
     }
-    if (sIdx === 1 && lIdx === 0 && dy === 0 && remNs === _bi0) {
+    if (sIdx === 1 && lIdx === 0 && dy === 0 && remNs === _bi0 && inc === 1) {
       return makeDuration(y * sg, mo * sg, 0, 0, 0, 0, 0, 0, 0, 0);
     }
     const curVal = sIdx === 0 ? y : sIdx === 1 ? mo : w;
@@ -1429,8 +1450,8 @@
     else validateRoundingIncrement(inc, UNIT_MAX_INC[sIdx], false);
     const r = roundI128(todNsFromParts(s.h, s.min, s.s, s.ms, s.us, s.ns), _BigInt(inc) * UNIT_NS[sIdx], mode);
     const tb = balanceTimeNs(r);
-    const dt = tb.days === 0 ? { y: s.y, m: s.m, d: s.d } : epochDaysToIso(isoToEpochDays(s.y, s.m, s.d) + _BigInt(tb.days));
-    return makePDT(dt.y !== undefined ? dt.y : dt.year, dt.m !== undefined ? dt.m : dt.month, dt.d !== undefined ? dt.d : dt.day, tb.h, tb.min, tb.s, tb.ms, tb.us, tb.ns, s.cal);
+    const dt = tb.days === 0 ? { year: s.y, month: s.m, day: s.d } : epochDaysToIso(isoToEpochDays(s.y, s.m, s.d) + _BigInt(tb.days));
+    return makePDT(dt.year, dt.month, dt.day, tb.h, tb.min, tb.s, tb.ms, tb.us, tb.ns, s.cal);
   }, 1);
 
   defineMethod(PlainDateTimeProto, "equals", function (this: any, other: any): boolean {
@@ -1659,7 +1680,7 @@
         throw new _TypeError("year is required for non-ISO calendar month");
       }
       const ov = getOverflow(getOptionsObject(options));
-      const refY = f.year !== undefined ? f.year : 1972;
+      const refY = f.year !== undefined ? f.year : (f.cal === "hebrew" ? 5730 : 1972);
       const dt = resolveCalDate(f.cal, refY, f.month, f.mc, f.day, ov);
       return { y: f.cal === "iso8601" ? 1972 : dt.y, m: dt.m, d: dt.d, cal: f.cal };
     }
@@ -1759,9 +1780,26 @@
   function zdtLocalParts(s: any): any {
     const off = offsetAtEpochSec(s.tz, floorDivBig(s.ns, _biSNs));
     const p = splitEpochNs(s.ns + _BigInt(off));
-    p.cal = s.cal;
-    p.off = off;
-    return p;
+    return { y: p.y, m: p.m, d: p.d, h: p.h, min: p.min, s: p.s, ms: p.ms, us: p.us, ns: p.ns, cal: s.cal, off };
+  }
+
+  function startOfDayNsUnchecked(tzId: string, ed: bigint): bigint {
+    const cns = ed * _biDayNs;
+    if (isOffsetTz(tzId)) return cns - _BigInt(parseOffsetString(tzId));
+    const csec = floorDivBig(cns, _biSNs);
+    try {
+      return tzDisambigCall(tzId, csec, 3 /* reject */) * _biSNs;
+    } catch (_e) {
+      const tr = tzTransition(tzId, TZ_OP_NEXT_TRANSITION, csec - _BigInt(86400));
+      if (tr !== null) {
+        const offAfter = _BigInt(offsetAtEpochSec(tzId, tr));
+        const localAtTr = tr + offAfter / _biSNs;
+        if (localAtTr >= csec && localAtTr < csec + _BigInt(86400)) {
+          return tr * _biSNs;
+        }
+      }
+      return tzDisambigCall(tzId, csec, 1 /* earlier */) * _biSNs;
+    }
   }
 
   function toZDT(item: any, options?: any): any {
@@ -1799,7 +1837,6 @@
     rejectU2212(item);
     const p = parseIsoStr(KIND_ZDT, item);
     if ((p.hasOff || p.hasZ) && !p.hasTime) throw new _RangeError("UTC offset or Z without time is not valid");
-    if (isoToEpochDays(p.year, p.month, p.day) < MIN_ZDT_ISO_DAYS) throw new _RangeError("ZonedDateTime out of range");
     const tzId = canonicalizeTimeZoneId(p.tzName);
     const cal = p.calendar.length > 0 ? canonCalId(p.calendar) : "iso8601";
     const opts = getOptionsObject(options);
@@ -1858,9 +1895,9 @@
   defineGetter(ZonedDateTimeProto, "hoursInDay", function (this: any): number {
     const s = reqSlot(_zdtSlots, this);
     const p = zdtLocalParts(s);
-    const t0 = startOfDayNs(s.tz, p.y, p.m, p.d);
-    const nxt = epochDaysToIso(isoToEpochDays(p.y, p.m, p.d) + _bi1);
-    const t1 = startOfDayNs(s.tz, nxt.year, nxt.month, nxt.day);
+    const ed = isoToEpochDays(p.y, p.m, p.d);
+    const t0 = startOfDayNsUnchecked(s.tz, ed);
+    const t1 = startOfDayNsUnchecked(s.tz, ed + _bi1);
     return exactDivToNumber(t1 - t0, _biHrNs);
   });
 
@@ -1999,10 +2036,10 @@
     if (sIdx < 3) {
       const y = dd.years, mo = dd.months, w = dd.weeks;
       const curVal = sIdx === 0 ? y : sIdx === 1 ? mo : w;
-      if (sIdx === 2 && lIdx === 1 && dd.days === 0 && b.ns === midNs) {
+      if (sIdx === 2 && lIdx === 1 && dd.days === 0 && b.ns === midNs && inc === 1) {
         return makeDuration(0, mo * sg, 0, 0, 0, 0, 0, 0, 0, 0);
       }
-      if (sIdx === 1 && lIdx === 0 && dd.days === 0 && b.ns === midNs) {
+      if (sIdx === 1 && lIdx === 0 && dd.days === 0 && b.ns === midNs && inc === 1) {
         return makeDuration(y * sg, mo * sg, 0, 0, 0, 0, 0, 0, 0, 0);
       }
       const lo = _mathTrunc(curVal / inc) * inc;
@@ -2058,9 +2095,9 @@
     if (sIdx === 3) {
       validateRoundingIncrement(inc, 1, true);
       const p = zdtLocalParts(s);
-      const t0 = startOfDayNs(s.tz, p.y, p.m, p.d);
-      const nxt = epochDaysToIso(isoToEpochDays(p.y, p.m, p.d) + _bi1);
-      const t1 = startOfDayNs(s.tz, nxt.year, nxt.month, nxt.day);
+      const ed = isoToEpochDays(p.y, p.m, p.d);
+      const t0 = startOfDayNsUnchecked(s.tz, ed);
+      const t1 = startOfDayNsUnchecked(s.tz, ed + _bi1);
       const dayLen = t1 - t0;
       const elapsed = s.ns - t0;
       // Rounding direction for ZonedDateTime is relative to epoch (Big Bang = floor = -inf).
@@ -2110,7 +2147,7 @@
     const tzOpt = getOption(opts, "timeZoneName", "string", TZ_NAME_MODES, "auto");
     if (smallest === "hour") throw new _RangeError("Invalid smallestUnit: hour");
     const prec = toSecondsStringPrecision(smallest, fsd);
-    const rounded = roundI128(s.ns, _BigInt(prec.increment) * UNIT_NS[UNIT_INDEX[prec.unit]], mode);
+    const rounded = TI.roundI128AsIfPositive(s.ns, _BigInt(prec.increment) * UNIT_NS[UNIT_INDEX[prec.unit]], mode);
     const off = offsetAtEpochSec(s.tz, floorDivBig(rounded, _biSNs));
     const p = splitEpochNs(rounded + _BigInt(off));
     return formatIsoExt(KIND_ZDT, p.y, p.m, p.d, p.h, p.min, p.s, p.ms, p.us, p.ns, offOpt === "auto", off, s.tz, s.cal, calOpt, tzOpt, prec.precision);
@@ -2205,19 +2242,19 @@
   function toRel(item: any): any {
     if (item !== null && typeof item === "object") {
       const z = _wmGet(_zdtSlots, item);
-      if (z !== undefined) return { zdt: z };
+      if (z !== undefined) return { zdt: z, pdt: null };
       const p = _wmGet(_pdtSlots, item);
-      if (p !== undefined) return { pdt: p };
+      if (p !== undefined) return { zdt: null, pdt: p };
       const d = _wmGet(_pdSlots, item);
-      if (d !== undefined) return { pdt: { y: d.y, m: d.m, d: d.d, h: 0, min: 0, s: 0, ms: 0, us: 0, ns: 0, cal: d.cal } };
-      if (item.timeZone !== undefined) return { zdt: toZDT(item) };
-      return { pdt: toPDT(item) };
+      if (d !== undefined) return { zdt: null, pdt: { y: d.y, m: d.m, d: d.d, h: 0, min: 0, s: 0, ms: 0, us: 0, ns: 0, cal: d.cal } };
+      if (item.timeZone !== undefined) return { zdt: toZDT(item), pdt: null };
+      return { zdt: null, pdt: toPDT(item) };
     }
     if (typeof item === "string") {
       rejectU2212(item);
       const pt = parseIsoStr(0, item);
       if (!pt.hasDate) throw new _RangeError("Invalid relativeTo string: " + item);
-      if (pt.tzName.length > 0) return { zdt: toZDT(item) };
+      if (pt.tzName.length > 0) return { zdt: toZDT(item), pdt: null };
       if (pt.hasZ) throw new _RangeError("Z without time zone annotation is invalid for relativeTo");
       if (pt.hasOff && !pt.hasTime) throw new _RangeError("Offset without time is invalid for relativeTo");
       const h = pt.hasTime ? pt.hour : 0;
@@ -2228,7 +2265,7 @@
       const ns = pt.hasTime ? pt.ns : 0;
       checkPdtBounds(pt.year, pt.month, pt.day, h, min, s, ms, us, ns);
       const cal = pt.calendar.length > 0 ? canonCalId(pt.calendar) : "iso8601";
-      return { pdt: { y: pt.year, m: pt.month, d: pt.day, h, min, s, ms, us, ns, cal } };
+      return { zdt: null, pdt: { y: pt.year, m: pt.month, d: pt.day, h, min, s, ms, us, ns, cal } };
     }
     throw new _TypeError("Invalid relativeTo value");
   }
