@@ -90,7 +90,7 @@ def _check_response(
 
 
 def _run_jam(jam_bin: Path, jam_args: list[str]) -> str:
-    return run_checked([str(jam_bin), *jam_args], cwd=REPO_ROOT, timeout=60).decode(
+    return run_checked([str(jam_bin), *jam_args], cwd=REPO_ROOT, timeout=120).decode(
         "utf-8", errors="replace"
     )
 

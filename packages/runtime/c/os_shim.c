@@ -492,7 +492,12 @@ void jam_os_shm_unmap(void *ptr) {
 void jam_os_shm_signal_state(void *ptr, uint32_t new_state) {
     if (!ptr) return;
     JamShmSlot *s = (JamShmSlot *)ptr;
-    __atomic_store_n(&s->state, new_state, __ATOMIC_RELEASE);
+    if (new_state == JAM_SHM_STATE_HOST_WAKE) {
+        uint32_t expected = JAM_SHM_STATE_IDLE;
+        (void)__atomic_compare_exchange_n(&s->state, &expected, JAM_SHM_STATE_HOST_WAKE, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    } else {
+        __atomic_store_n(&s->state, new_state, __ATOMIC_RELEASE);
+    }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 #if defined(__linux__)
     if (__atomic_load_n(&s->worker_sleeping, __ATOMIC_ACQUIRE) != 0u) {
@@ -628,7 +633,11 @@ int32_t jam_os_shm_worker_wait(void *ptr, int32_t ipc_fd) {
         uint32_t st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
         if (st == JAM_SHM_STATE_REQ_READY) return 1;
         if (st == JAM_SHM_STATE_HOST_WAKE) {
-            __atomic_store_n(&s->state, JAM_SHM_STATE_IDLE, __ATOMIC_RELEASE);
+            if (__atomic_compare_exchange_n(&s->state, &st, JAM_SHM_STATE_IDLE, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                return 2;
+            }
+            if (st == JAM_SHM_STATE_CLOSED) return -1;
+            if (st == JAM_SHM_STATE_REQ_READY) return 1;
             return 2;
         }
         if (st == JAM_SHM_STATE_CLOSED) return -1;
@@ -645,7 +654,11 @@ int32_t jam_os_shm_worker_wait(void *ptr, int32_t ipc_fd) {
         uint32_t st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
         if (st == JAM_SHM_STATE_REQ_READY) return 1;
         if (st == JAM_SHM_STATE_HOST_WAKE) {
-            __atomic_store_n(&s->state, JAM_SHM_STATE_IDLE, __ATOMIC_RELEASE);
+            if (__atomic_compare_exchange_n(&s->state, &st, JAM_SHM_STATE_IDLE, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                return 2;
+            }
+            if (st == JAM_SHM_STATE_CLOSED) return -1;
+            if (st == JAM_SHM_STATE_REQ_READY) return 1;
             return 2;
         }
         if (st == JAM_SHM_STATE_CLOSED) return -1;

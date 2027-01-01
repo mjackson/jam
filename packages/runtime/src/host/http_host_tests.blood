@@ -813,9 +813,9 @@ test "multi-tenant host pool routes by Host and path_prefix, enforces limits, re
         let r6_beta = hs_test_roundtrip(mut hs, mut tokens, mut events, "GET /still-ok HTTP/1.1\r\nHost: app.beta.test\r\nConnection: close\r\n\r\n")
         assert r6_beta.ends_with("tenant-b:/still-ok")
 
-        // The poisoned worker sends the 408 before exiting. Wait for the
-        // host to observe EOF so the crash scenario starts on a fresh PID.
-        hs_wait_for_alpha_exit(mut hs, mut tokens, mut events)
+        // The poisoned worker sends 408 with RES_FLAG_POISONED, so the host
+        // MUST retire its pool slot synchronously without waiting for async EOF.
+        assert hs.pool.tenant_live[0] == 0
 
         // 7. Crash recovery: kill a fresh alpha worker externally, next request still succeeds on fresh worker.
         let r7a = hs_test_roundtrip(mut hs, mut tokens, mut events, "GET /api/pre-crash HTTP/1.1\r\nHost: alpha.test\r\nConnection: close\r\n\r\n")
@@ -5358,6 +5358,167 @@ test "http_host dispatches OP_CACHE_REQ with tenant isolation, disabled cache, a
 
         for i in 0..3u64 { JamRuntimeApi.fd_close(wfds[i]) }
         hs_shutdown(mut hs)
+    }
+}
+
+test "poisoned AF_UNIX and streaming workers retire synchronously without transient 502 on next or pipelined request" {
+    provide { JamRuntimeApi, TlsShim, QjsRuntime } {
+        let p_fault = get_unique_temp_path("test_poison_sync_fault", "jam")
+        let src_fault = "export default {\n  async fetch(req: Request): Promise<Response> {\n    if (req.url === '/ok') return new Response('ok', { status: 200 });\n    if (req.url === '/spin') { while (true) {} }\n    if (req.url === '/oom') {\n      const chunks: Uint8Array[] = [];\n      while (true) { chunks.push(new Uint8Array(65536)); }\n    }\n    if (req.url === '/ssrf') {\n      try {\n        await fetch('http://127.0.0.1:9/secret');\n        return new Response('leaked', { status: 200 });\n      } catch (e) {\n        return new Response('blocked:' + String(e), { status: 403 });\n      }\n    }\n    return new Response('nf', { status: 404 });\n  }\n};\n"
+        let vfs = jam_compiler.vfs_new()
+        jam_compiler.vfs_add(mut vfs, "/index.js", src_fault)
+        let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
+            jam_compiler.BundleError { .. } => { assert false; return },
+        }
+        let sz: [u64; 1] = [0]
+        assert compile_verified_worker_ll(ll, p_fault, mut sz) == 0
+        let art = read_and_verify_artifact_bytes(p_fault) ?? { assert false; return }
+
+        let (cfg_opt, _) = parse_jam_config(
+            "{\"max_workers\":2,\"max_memory\":\"8mb\",\"max_cpu\":\"80ms\",\"max_wall_time\":\"2s\",\"workers\":{\"fault\":{\"main\":\"f.jam\",\"default\":true}}}", ".",
+        )
+        let cfg = cfg_opt ?? { assert false; return }
+        let (ropt, _) = router_compile(cfg.workers)
+        let router = ropt ?? { assert false; return }
+        let zygote = zygote_start()
+        assert !zygote.is_null()
+        let srv_fd = JamRuntimeApi.tcp_listen(0u16)
+        assert srv_fd >= 0
+        let arts: Vec<Vec<u8>> = [art]
+        let hs = hs_new_common(srv_fd, true, zygote, cfg, router, arts, 0u32) ?? { assert false; return }
+        let tokens: Vec<u64> = Vec.with_capacity(64)
+        let events: Vec<u32> = Vec.with_capacity(64)
+        for _ in 0..64 { tokens.push(0); events.push(0) }
+
+        // 1. CPU spin timeout (408) -> synchronous retirement -> immediate /ok (200) and /ssrf (403).
+        let r_ok0 = hs_test_roundtrip(mut hs, mut tokens, mut events, "GET /ok HTTP/1.1\r\nHost: fault.local\r\nConnection: close\r\n\r\n")
+        assert r_ok0.starts_with("HTTP/1.1 200 OK\r\n") && r_ok0.ends_with("ok")
+        assert hs.pool.tenant_live[0] == 1
+
+        let r_spin = hs_test_roundtrip(mut hs, mut tokens, mut events, "GET /spin HTTP/1.1\r\nHost: fault.local\r\nConnection: close\r\n\r\n")
+        assert r_spin.starts_with("HTTP/1.1 408 ")
+        assert hs.pool.tenant_live[0] == 0
+
+        let r_ok1 = hs_test_roundtrip(mut hs, mut tokens, mut events, "GET /ok HTTP/1.1\r\nHost: fault.local\r\nConnection: close\r\n\r\n")
+        assert r_ok1.starts_with("HTTP/1.1 200 OK\r\n") && r_ok1.ends_with("ok")
+
+        // 2. Memory OOM (507) -> synchronous retirement -> immediate /ok (200) and /ssrf (403).
+        let r_oom = hs_test_roundtrip(mut hs, mut tokens, mut events, "GET /oom HTTP/1.1\r\nHost: fault.local\r\nConnection: close\r\n\r\n")
+        assert r_oom.starts_with("HTTP/1.1 507 ")
+        assert hs.pool.tenant_live[0] == 0
+
+        let r_ssrf = hs_test_roundtrip(mut hs, mut tokens, mut events, "GET /ssrf HTTP/1.1\r\nHost: fault.local\r\nConnection: close\r\n\r\n")
+        assert r_ssrf.starts_with("HTTP/1.1 403 ") && r_ssrf.contains("blocked:")
+        assert hs.pool.tenant_live[0] == 1
+        let ssrf_pid = hs.workers[hs.pool.tenant_slot_xor[0].to_u64()].handle.pid
+
+        // 3. Pipelined keep-alive: GET /spin followed immediately by GET /ok in one TCP write.
+        // The poisoned worker serving /spin must retire synchronously before rx_spill dispatches /ok,
+        // so /ok runs on a FRESH worker PID and returns 200 (never 502).
+        let p_pipe: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut p_pipe) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(p_pipe[1]) == 0
+        assert hs_alloc_client(mut hs, p_pipe[0], JamRuntimeApi.now_ns())
+        let pipe_req: [u8] = "GET /spin HTTP/1.1\r\nHost: fault.local\r\n\r\nGET /ok HTTP/1.1\r\nHost: fault.local\r\nConnection: close\r\n\r\n"
+        assert JamRuntimeApi.fd_write_some(p_pipe[1], pipe_req) == pipe_req.len().to_i32()
+        let pipe_out: Vec<u8> = Vec.new()
+        let deadline = JamRuntimeApi.now_ns() + 5000000000u64
+        while JamRuntimeApi.now_ns() < deadline {
+            assert hs_step(mut hs, mut tokens, mut events, 20)
+            if drain_fd_nonblock(p_pipe[1], mut pipe_out) { break }
+        }
+        JamRuntimeApi.fd_close(p_pipe[1])
+        let pipe_str = std.text.from_utf8(pipe_out) ?? ""
+        assert pipe_str.starts_with("HTTP/1.1 408 ")
+        assert pipe_str.contains("HTTP/1.1 200 OK\r\n") && pipe_str.ends_with("ok")
+        assert !pipe_str.contains("502")
+        assert hs.pool.tenant_live[0] == 1
+        let fresh_pid = hs.workers[hs.pool.tenant_slot_xor[0].to_u64()].handle.pid
+        assert fresh_pid > 1 && fresh_pid != ssrf_pid
+        hs_stop_worker_slot(mut hs, hs.pool.tenant_slot_xor[0].to_u64(), true, JamRuntimeApi.now_ns())
+        assert hs.pool.tenant_live[0] == 0
+
+        // 4. Streaming poisoned abort (OP_STREAM_RESET with RES_FLAG_POISONED) retires slot immediately.
+        let cp: [i32; 2] = [-1, -1]
+        let wp: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut cp) == 0
+        assert JamRuntimeApi.socketpair(mut wp) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(cp[1]) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(wp[1]) == 0
+        let slot_idx: u64 = hs.pool.free_slots[hs.pool.free_slots.len() - 1].to_u64()
+        let wgen = hs.workers[slot_idx].gen
+        let worker = worker_slot_empty()
+        worker.phase = .Ready
+        worker.gen = wgen
+        worker.tenant_idx = 0u32
+        worker.handle = WorkerHandle { ipc_fd: wp[0], pid: -1, initial_window_bytes: IPC_DEFAULT_WINDOW_BYTES }
+        hs.workers[slot_idx] = move worker
+        let now_s4 = JamRuntimeApi.now_ns()
+        pool_sm_commit_spawn(mut hs.pool, slot_idx.to_u32(), 0u32, now_s4, false)
+        pool_sm_release(mut hs.pool, slot_idx.to_u32(), now_s4)
+        hs_sync_worker_ev(mut hs, slot_idx)
+        assert hs_alloc_client(mut hs, cp[0], JamRuntimeApi.now_ns())
+        let sreq: [u8] = "GET /stream HTTP/1.1\r\nHost: fault.local\r\nConnection: close\r\n\r\n"
+        assert JamRuntimeApi.fd_write_some(cp[1], sreq) == sreq.len().to_i32()
+        assert hs_step(mut hs, mut tokens, mut events, 50)
+        let sid = hs.workers[slot_idx].active_stream
+        assert sid != 0u32
+        let rhead: Vec<u8> = Vec.new()
+        ipc_push_u16(mut rhead, 200u16)
+        ipc_push_u16(mut rhead, 10u16)
+        rhead.push_bytes("text/plain")
+        let empty: [u8; 0] = []
+        hs_test_send_ipc(wp[1], sid, OP_RES_HEAD, RES_FLAG_STREAMING, rhead)
+        hs_test_send_ipc(wp[1], sid, OP_RES_BODY, 0u16, "part")
+        hs_test_send_ipc(wp[1], sid, OP_STREAM_RESET, RES_FLAG_POISONED, empty)
+        assert hs_step(mut hs, mut tokens, mut events, 50)
+        assert hs.workers[slot_idx].phase == .Vacant
+        assert hs.pool.tenant_live[0] == 0
+        let s_wire = std.text.from_utf8(hs_test_read_all_nb(cp[1])) ?? ""
+        assert s_wire.contains("4\r\npart\r\n") && !s_wire.contains("502")
+
+        JamRuntimeApi.fd_close(cp[1])
+        JamRuntimeApi.fd_close(wp[1])
+
+        // 5. Detached-client poisoned OP_RES_BODY retires the worker synchronously even after client disconnect.
+        let cp5: [i32; 2] = [-1, -1]
+        let wp5: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut cp5) == 0
+        assert JamRuntimeApi.socketpair(mut wp5) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(cp5[1]) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(wp5[1]) == 0
+        let slot5: u64 = hs.pool.free_slots[hs.pool.free_slots.len() - 1].to_u64()
+        let wgen5 = hs.workers[slot5].gen
+        let worker5 = worker_slot_empty()
+        worker5.phase = .Ready
+        worker5.gen = wgen5
+        worker5.tenant_idx = 0u32
+        worker5.handle = WorkerHandle { ipc_fd: wp5[0], pid: -1, initial_window_bytes: IPC_DEFAULT_WINDOW_BYTES }
+        hs.workers[slot5] = move worker5
+        let now_s5 = JamRuntimeApi.now_ns()
+        pool_sm_commit_spawn(mut hs.pool, slot5.to_u32(), 0u32, now_s5, false)
+        pool_sm_release(mut hs.pool, slot5.to_u32(), now_s5)
+        hs_sync_worker_ev(mut hs, slot5)
+        assert hs_alloc_client(mut hs, cp5[0], now_s5)
+        let req5: [u8] = "GET /spin HTTP/1.1\r\nHost: fault.local\r\nConnection: close\r\n\r\n"
+        assert JamRuntimeApi.fd_write_some(cp5[1], req5) == req5.len().to_i32()
+        assert hs_step(mut hs, mut tokens, mut events, 50)
+        let sid5 = hs.workers[slot5].active_stream
+        assert sid5 != 0u32
+        let cidx5 = hs.workers[slot5].active_client.to_u64()
+        // Client disconnects before worker's poisoned response arrives -> host releases worker back to pool.
+        hs_close_client(mut hs, cidx5, JamRuntimeApi.now_ns())
+        JamRuntimeApi.fd_close(cp5[1])
+        assert hs.pool.tenant_live[0] == 1
+        hs_test_send_ipc(wp5[1], sid5, OP_RES_HEAD, 0u16, rhead)
+        hs_test_send_ipc(wp5[1], sid5, OP_RES_BODY, RES_FLAG_END_STREAM | RES_FLAG_POISONED, "timeout")
+        assert hs_step(mut hs, mut tokens, mut events, 50)
+        assert hs.workers[slot5].phase == .Vacant
+        assert hs.pool.tenant_live[0] == 0
+        JamRuntimeApi.fd_close(wp5[1])
+
+        hs_shutdown(mut hs)
+        zygote_stop(mut zygote)
     }
 }
 

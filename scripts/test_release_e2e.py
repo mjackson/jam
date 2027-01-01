@@ -313,22 +313,18 @@ def _test_runtime_isolation(jam_bin: Path, tmp_dir: Path) -> None:
             encoding="utf-8",
         )
 
-        def wait_for_fault_recovery(srv: ManagedProcess, label: str) -> None:
-            # On macOS (socketpair IPC), a poisoned worker exits asynchronously after
-            # sending 408/507; retry transient 502 while the host observes EOF and spawns fresh.
-            deadline = time.monotonic() + 2.0
-            while True:
+        def assert_fault_recovered(label: str) -> None:
+            # Poisoned workers must be retired synchronously before the fault response completes,
+            # so immediate follow-up requests (including across multi-shard SO_REUSEPORT pools)
+            # must succeed on a fresh worker with zero transient 502 retries.
+            for attempt in range(4):
                 st_r, _hr, body_r = http_request(
                     port, "/ok", headers={"Host": "fault.local"}, timeout=5.0
                 )
-                if st_r == 200 and body_r == "ok":
-                    return
-                if st_r != 502 or time.monotonic() >= deadline:
-                    raise AssertionError(
-                        f"fault worker recovery after {label}: {st_r} {body_r!r}; "
-                        f"stderr={srv.stderr_text()!r}"
-                    )
-                time.sleep(0.02)
+                assert st_r == 200 and body_r == "ok", (
+                    f"fault worker recovery after {label} (probe {attempt}): "
+                    f"{st_r} {body_r!r}; stderr={srv.stderr_text()!r}"
+                )
 
         with ManagedProcess(
             [str(jam_bin), "serve"],
@@ -343,18 +339,22 @@ def _test_runtime_isolation(jam_bin: Path, tmp_dir: Path) -> None:
             assert st == 408, f"expected 408 on /spin, got {st} ({body!r}); stderr={srv.stderr_text()!r}"
             st, _h, body = http_request(port, "/", headers={"Host": "healthy.local"}, timeout=5.0)
             assert st == 200 and body == "sibling-ok", f"sibling after spin: {st} {body!r}"
-            wait_for_fault_recovery(srv, "spin")
+            assert_fault_recovered("spin")
 
             # 2. Memory OOM -> 507; sibling MUST stay immediately healthy, and fault recovers.
             st, _h, body = http_request(port, "/oom", headers={"Host": "fault.local"}, timeout=10.0)
             assert st == 507, f"expected 507 on /oom, got {st} ({body!r}); stderr={srv.stderr_text()!r}"
             st, _h, body = http_request(port, "/", headers={"Host": "healthy.local"}, timeout=5.0)
             assert st == 200 and body == "sibling-ok", f"sibling after oom: {st} {body!r}"
-            wait_for_fault_recovery(srv, "oom")
+            assert_fault_recovered("oom")
 
-            # 3. Default-deny outbound SSRF -> blocked, zero requests hit sentinel.
-            st, _h, body = http_request(port, "/ssrf", headers={"Host": "fault.local"}, timeout=10.0)
-            assert st == 403 and body.startswith("blocked:"), f"expected blocked SSRF 403, got {st} {body!r}"
+            # 3. Default-deny outbound SSRF -> blocked across multiple connections, zero hits on sentinel.
+            for attempt in range(4):
+                st, _h, body = http_request(port, "/ssrf", headers={"Host": "fault.local"}, timeout=10.0)
+                assert st == 403 and body.startswith("blocked:"), (
+                    f"expected blocked SSRF 403 (probe {attempt}), got {st} {body!r}; "
+                    f"stderr={srv.stderr_text()!r}"
+                )
             assert not secret_hits, f"SSRF sentinel was contacted: {secret_hits}"
 
         print("  [PASS] release runtime isolation E2E (timeout 408, OOM 507, sibling recovery, SSRF block)")
