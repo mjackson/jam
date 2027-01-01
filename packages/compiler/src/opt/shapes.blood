@@ -1058,6 +1058,146 @@ priv fn opt_shapes_fold_typeof_cmps(
     (move out_f, true)
 }
 
+/// For local non-escaping arrays created by `ArrayNew` whose only writes are
+/// `ArrayPush` of proven `Shape { shape_id }` values in the defining block (no
+/// `IcSetElem`/`ArraySet`/`ArraySpread`/escape), refine `IcGetElem` results with
+/// proven in-bounds indices (`ConstI32(k)` or `BitAnd(_, ConstI32(mask))` with
+/// `0 <= k/mask < push_count`) to `.Shape { shape_id }` (`.Hinted`) in `val_tv`
+/// so downstream `IcGet`/`IcSet` lower to guarded `FieldGet`/`FieldSet`.
+priv fn opt_shapes_propagate_homog_array_gets(
+    f: SsaFunc,
+    num_shapes: u64,
+    mut val_tv: Map<u64, SsaTypedVal>,
+) {
+    if f.blocks.is_empty() || num_shapes == 0u64 { return }
+    let arr_def: Map<u64, (u64, u64)> = Map.new()
+    let const_i32: Map<u64, i32> = Map.new()
+    let bitand_max: Map<u64, i32> = Map.new()
+    for bi in 0u64..f.blocks.len() {
+        let b = f.blocks[bi]
+        for ii in 0u64..b.insts.len() {
+            match b.insts[ii] {
+                .ArrayNew { dst, .. } => {
+                    arr_def.insert(dst, (bi, ii))
+                },
+                .ConstI32 { dst, val } => {
+                    const_i32.insert(dst, val)
+                },
+                _ => {},
+            }
+        }
+    }
+    if arr_def.is_empty() { return }
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .BinOp { dst, op: .BitAnd, lhs, rhs, .. } {
+                let m_opt: Option<i32> = if const_i32.lookup(rhs) is .Some(rv) {
+                    if rv >= 0 { .Some(rv) } else { .None }
+                } else if const_i32.lookup(lhs) is .Some(lv) {
+                    if lv >= 0 { .Some(lv) } else { .None }
+                } else {
+                    .None
+                }
+                if m_opt is .Some(mv) {
+                    bitand_max.insert(dst, mv)
+                }
+            }
+        }
+    }
+
+    let arr_shape: Map<u64, u64> = Map.new()
+    let arr_count: Map<u64, u64> = Map.new()
+    let arr_last_push: Map<u64, u64> = Map.new()
+    let disq: Set<u64> = Set.new()
+    let tmp_uses: Vec<u64> = []
+    for bi in 0u64..f.blocks.len() {
+        let b = f.blocks[bi]
+        for ii in 0u64..b.insts.len() {
+            let inst = b.insts[ii]
+            match inst {
+                .ArrayPush { arr, val, .. } => {
+                    if arr_def.lookup(arr) is .Some((dbi, dii)) {
+                        if bi != dbi || ii <= dii || val == arr || disq.contains(arr) {
+                            disq.insert(arr)
+                        } else if val_tv.lookup(val) is .Some(vtv) {
+                            if vtv.prov == .Proven && vtv.ty is .Shape { shape_id } && shape_id < num_shapes {
+                                match arr_shape.lookup(arr) {
+                                    .Some(prev_sid) => {
+                                        if prev_sid != shape_id {
+                                            disq.insert(arr)
+                                        }
+                                    },
+                                    .None => {
+                                        arr_shape.insert(arr, shape_id)
+                                    },
+                                }
+                                let c = (arr_count.lookup(arr) ?? 0u64) + 1u64
+                                arr_count.insert(arr, c)
+                                arr_last_push.insert(arr, ii)
+                            } else {
+                                disq.insert(arr)
+                            }
+                        } else {
+                            disq.insert(arr)
+                        }
+                    }
+                    if arr_def.contains(val) { disq.insert(val) }
+                },
+                .ArrayLen { arr, .. } => {
+                    let _ = arr
+                },
+                .IcGetElem { obj, key, .. } => {
+                    if arr_def.contains(key) { disq.insert(key) }
+                    let _ = obj
+                },
+                _ => {
+                    tmp_uses = []
+                    ssa_inst_uses(inst, mut tmp_uses)
+                    for u in tmp_uses {
+                        if arr_def.contains(u) { disq.insert(u) }
+                    }
+                },
+            }
+        }
+        tmp_uses = []
+        ssa_term_uses(b.term, mut tmp_uses)
+        for u in tmp_uses {
+            if arr_def.contains(u) { disq.insert(u) }
+        }
+    }
+
+    let cfg = opt_cfg_build(f)
+    for bi in 0u64..f.blocks.len() {
+        let b = f.blocks[bi]
+        for ii in 0u64..b.insts.len() {
+            if b.insts[ii] is .IcGetElem { dst, obj, key, tv, .. } {
+                if tv.ty != .Dynamic || disq.contains(obj) { continue }
+                let (dbi, _) = arr_def.lookup(obj) ?? continue
+                let sid = arr_shape.lookup(obj) ?? continue
+                let cnt = arr_count.lookup(obj) ?? 0u64
+                if cnt == 0u64 { continue }
+                let last_p = arr_last_push.lookup(obj) ?? 0u64
+                let dom_ok = if bi == dbi {
+                    ii > last_p
+                } else {
+                    cfg.reachable[bi] && opt_cfg_dom_has(cfg, bi, dbi)
+                }
+                if !dom_ok { continue }
+                let idx_ok = if const_i32.lookup(key) is .Some(kv) {
+                    kv >= 0 && kv.to_u64() < cnt
+                } else if bitand_max.lookup(key) is .Some(mv) {
+                    mv >= 0 && mv.to_u64() < cnt
+                } else {
+                    false
+                }
+                if idx_ok {
+                    val_tv.insert(dst, SsaTypedVal { ty: .Shape { shape_id: sid }, prov: .Hinted, rc: tv.rc })
+                }
+            }
+        }
+    }
+}
+
 priv fn opt_shapes_transform_func(
     tbl: OptShapesTable,
     type_table: SsaTypeTable,
@@ -1092,6 +1232,7 @@ priv fn opt_shapes_transform_func(
     let next_val = if f.next_val > max_val { f.next_val } else { max_val }
     let (f_folded, _did_typeof_fold) = opt_shapes_fold_typeof_cmps(f, strings, mut val_tv, mut next_val)
     let f = f_folded
+    opt_shapes_propagate_homog_array_gets(f, tbl.num_shapes, mut val_tv)
     let param_ranges = opt_shapes_collect_param_shape_ranges(f, val_tv, tbl.num_shapes)
     let new_blocks: Vec<SsaBlock> = []
 

@@ -1112,7 +1112,7 @@ priv fn opt_unbox_narrow_bounded_ivs(
     }
     // Propagate ConstI32 and len_bounds through single-incoming Br block params
     // (e.g. loop-version entry guards and chained LICM/LV preheaders).
-    for _prop_round in 0..4 {
+    for _prop_round in 0..8 {
         let prop_changed = false
         for bi in 0..f.blocks.len() {
             if cfg.norm_preds[bi].len() != 1u64 || !cfg.exc_preds[bi].is_empty() { continue }
@@ -1141,11 +1141,31 @@ priv fn opt_unbox_narrow_bounded_ivs(
     for lp in loops {
         if !lp.is_reducible || !lp.has_outside_entry { continue }
         let h_idx = lp.header_idx
+        let h_id = f.blocks[h_idx].id
         let h = f.blocks[h_idx]
         if h.params.is_empty() { continue }
-        // Require header terminator to be a direct bound check `CondBr(cmp, body, exit)`
+        // Accept either the header itself or a versioned `lv_fast_hdr` containing
+        // only `CheckInterrupt` and branching unconditionally to `lv_fast_body_hdr`.
+        let cond_bi = h_idx
+        if !(h.term is .CondBr { .. }) {
+            if h.term is .Br { target, args } && args.is_empty() {
+                let only_ci = for inst in h.insts {
+                    if !(inst is .CheckInterrupt) { break false }
+                } else { true }
+                if !only_ci { continue }
+                let ti = cfg.bb_idx.lookup(target) ?? continue
+                if !lp.body_set.contains(ti) || !f.blocks[ti].params.is_empty() { continue }
+                if cfg.norm_preds[ti].len() != 1u64 || cfg.norm_preds[ti][0] != h_idx || !cfg.exc_preds[ti].is_empty() {
+                    continue
+                }
+                cond_bi = ti
+            } else {
+                continue
+            }
+        }
+        // Require condition block terminator to be a direct bound check `CondBr(cmp, body, exit)`
         // (unwrapping optional `guard.is_truthy` inserted by lowering).
-        let cmp_val = match h.term {
+        let cmp_val = match f.blocks[cond_bi].term {
             .CondBr { cond, then_bb, else_bb, .. } => {
                 let ti = cfg.bb_idx.lookup(then_bb) ?? continue
                 let ei = cfg.bb_idx.lookup(else_bb) ?? continue
@@ -1155,10 +1175,10 @@ priv fn opt_unbox_narrow_bounded_ivs(
             _ => continue,
         }
         let (cmp_bi, cmp_ii) = def_loc.lookup(cmp_val) ?? continue
-        if cmp_bi != h_idx { continue }
+        if cmp_bi != cond_bi { continue }
         if f.blocks[cmp_bi].insts[cmp_ii] is .TypeGuard { kind: .IsTruthy, src, .. } {
             let (nbi, nii) = def_loc.lookup(src) ?? continue
-            if nbi != h_idx { continue }
+            if nbi != cond_bi { continue }
             cmp_bi = nbi
             cmp_ii = nii
         }
@@ -1168,15 +1188,26 @@ priv fn opt_unbox_narrow_bounded_ivs(
         }
         if !(cmp_op is .Lt | .Le) { continue }
         let is_len_bound = false
+        let is_guarded_f64_limit = false
         let limit_v = match const_i32.lookup(cmp_rhs) {
             .Some(lv) => {
                 if lv < 0 { continue }
                 lv
             },
             .None => {
-                if cmp_op != .Lt || !len_bounds.contains(cmp_rhs) { continue }
-                is_len_bound = true
-                2147483647
+                if cmp_op == .Lt && len_bounds.contains(cmp_rhs) {
+                    is_len_bound = true
+                    2147483647
+                } else if val_tv.lookup(cmp_rhs) is .Some(rtv) {
+                    if rtv.prov == .Proven && rtv.rc == .Unboxed && rtv.ty == .F64 {
+                        is_guarded_f64_limit = true
+                        2147483645
+                    } else {
+                        continue
+                    }
+                } else {
+                    continue
+                }
             },
         }
 
@@ -1197,6 +1228,8 @@ priv fn opt_unbox_narrow_bounded_ivs(
         // back-edges must all share a single `inc = BinOp(Add, iv, ConstI32(step))` with step >= 1.
         let outside_ok = true
         let saw_outside = false
+        let outside_pred_bi: u64 = 0u64
+        let outside_pred_count: u64 = 0u64
         let saw_back = false
         let back_inc: Option<u64> = .None
         let back_ok = true
@@ -1212,6 +1245,10 @@ priv fn opt_unbox_narrow_bounded_ivs(
                 break
             }
             let is_back = lp.body_set.contains(pred_bi)
+            if !is_back {
+                outside_pred_bi = pred_bi
+                outside_pred_count += 1u64
+            }
             let edge_args: Vec<u64> = []
             match f.blocks[pred_bi].term {
                 .Br { target, args } => {
@@ -1265,14 +1302,59 @@ priv fn opt_unbox_narrow_bounded_ivs(
         if inc_op != .Add || inc_lhs != iv_p.val { continue }
         let step_v = const_i32.lookup(inc_rhs) ?? continue
         if step_v < 1 || step_v > 1024 { continue }
-        // Exact overflow check in i64:
-        // - For length-bounded `< len` loops (len <= INT32_MAX), require step == 1 and
-        //   increment outside the header so `iv + 1` only runs when `iv < len <= INT32_MAX`.
-        // - For constant limits, when `inc` runs in header before `CondBr`, the exit
-        //   iteration enters with `iv <= limit + step` and computes `iv + step <= limit + 2 * step`.
-        if is_len_bound {
-            if step_v != 1 || inc_bi == h_idx { continue }
+
+        // For guarded versioned f64 limits, verify the pure `lv_fast_pre` + fallback pattern
+        // so we can guard `0.0 <= limit <= 2147483647 - step` and restart on failure.
+        let gv_pre_bi: u64 = 0u64
+        let gv_fb_id: u64 = 0u64
+        let gv_fb_args: Vec<u64> = []
+        let gv_pre_args: Vec<u64> = []
+        if is_guarded_f64_limit {
+            if inc_bi == h_idx || inc_bi == cond_bi { continue }
+            if outside_pred_count != 1u64 { continue }
+            let pre_bi = outside_pred_bi
+            let (rhs_def_bi, _) = def_loc.lookup(cmp_rhs) ?? continue
+            if rhs_def_bi != pre_bi { continue }
+            if cfg.norm_preds[pre_bi].len() != 1u64 || !cfg.exc_preds[pre_bi].is_empty() { continue }
+            let pre_pure = for inst in f.blocks[pre_bi].insts {
+                match inst {
+                    .ConstUndef { .. } | .ConstNull { .. } | .ConstBool { .. }
+                    | .ConstI32 { .. } | .ConstF64 { .. } | .ConstStr { .. }
+                    | .UnboxJsVal { .. } | .Narrow { .. } | .TypeGuard { .. } => {},
+                    _ => break false,
+                }
+            } else { true }
+            if !pre_pure { continue }
+            let pre_br_args = match f.blocks[pre_bi].term {
+                .Br { target, args } if target == h_id => args.clone(),
+                _ => continue,
+            }
+            let prehdr_bi = cfg.norm_preds[pre_bi][0]
+            let pre_id = f.blocks[pre_bi].id
+            let (fb_id, fb_args) = match f.blocks[prehdr_bi].term {
+                .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                    if then_bb == pre_id && then_args.is_empty() {
+                        (else_bb, else_args.clone())
+                    } else if else_bb == pre_id && else_args.is_empty() {
+                        (then_bb, then_args.clone())
+                    } else {
+                        continue
+                    }
+                },
+                _ => continue,
+            }
+            if fb_id == pre_id || fb_id == h_id { continue }
+            gv_pre_bi = pre_bi
+            gv_fb_id = fb_id
+            gv_fb_args = move fb_args
+            gv_pre_args = move pre_br_args
+        } else if is_len_bound {
+            // Length-bounded `< len` loops (len <= INT32_MAX): require step == 1 and
+            // increment outside the header so `iv + 1` only runs when `iv < len <= INT32_MAX`.
+            if step_v != 1 || inc_bi == h_idx || inc_bi == cond_bi { continue }
         } else {
+            // Constant limits: when `inc` runs in header before `CondBr`, the exit
+            // iteration enters with `iv <= limit + step` and computes `iv + step <= limit + 2 * step`.
             let max_next: i64 = if inc_bi == h_idx {
                 limit_v.to_i64() + 2i64 * step_v.to_i64()
             } else {
@@ -1281,20 +1363,64 @@ priv fn opt_unbox_narrow_bounded_ivs(
             if max_next > 2147483647i64 { continue }
         }
 
+        let iv_val = iv_p.val
         // Check `iv` and `inc` sinks tolerate narrowing from F64 to I32.
         let tmp_lat: Map<u64, u8> = Map.new()
-        tmp_lat.insert(iv_p.val, OPT_UNBOX_LAT_I32)
+        tmp_lat.insert(iv_val, OPT_UNBOX_LAT_I32)
         tmp_lat.insert(inc_v, OPT_UNBOX_LAT_I32)
         let bb_idx = opt_unbox_bb_idx_map(f)
-        if !opt_unbox_web_val_sinks_ok(m, f, bb_idx, iv_p.val, i32_tv, tmp_lat, val_tv) { continue }
+        if !opt_unbox_web_val_sinks_ok(m, f, bb_idx, iv_val, i32_tv, tmp_lat, val_tv) { continue }
         if !opt_unbox_web_val_sinks_ok(m, f, bb_idx, inc_v, i32_tv, tmp_lat, val_tv) { continue }
 
+        if is_guarded_f64_limit {
+            let max_lim_f64 = (2147483647i64 - step_v.to_i64()).to_f64()
+            let pre_unwind = f.blocks[gv_pre_bi].unwind_target
+            let pre_hi_id = ssa_add_block(mut f, "iv_rng_hi")
+            let pre_go_id = ssa_add_block(mut f, "iv_rng_go")
+            f.blocks[pre_hi_id].unwind_target = pre_unwind
+            f.blocks[pre_go_id].unwind_target = pre_unwind
+
+            let c0 = ssa_alloc_val(mut f)
+            let lo_ok = ssa_alloc_val(mut f)
+            let c1 = ssa_alloc_val(mut f)
+            let hi_ok = ssa_alloc_val(mut f)
+            let bool_tv = opt_unbox_unboxed_tv(.Bool)
+            let f64_tv = opt_unbox_unboxed_tv(.F64)
+            f.blocks[gv_pre_bi].insts.push(.ConstF64 { dst: c0, val: 0.0 })
+            f.blocks[gv_pre_bi].insts.push(.BinOp { dst: lo_ok, op: .Ge, lhs: cmp_rhs, rhs: c0, tv: bool_tv })
+            f.blocks[gv_pre_bi].term = .CondBr {
+                cond: lo_ok,
+                then_bb: pre_hi_id,
+                then_args: [],
+                else_bb: gv_fb_id,
+                else_args: gv_fb_args.clone(),
+            }
+            f.blocks[pre_hi_id].insts.push(.ConstF64 { dst: c1, val: max_lim_f64 })
+            f.blocks[pre_hi_id].insts.push(.BinOp { dst: hi_ok, op: .Le, lhs: cmp_rhs, rhs: c1, tv: bool_tv })
+            f.blocks[pre_hi_id].term = .CondBr {
+                cond: hi_ok,
+                then_bb: pre_go_id,
+                then_args: [],
+                else_bb: gv_fb_id,
+                else_args: gv_fb_args,
+            }
+            f.blocks[pre_go_id].term = .Br { target: h_id, args: gv_pre_args }
+            val_tv.insert(c0, f64_tv)
+            val_tv.insert(lo_ok, bool_tv)
+            val_tv.insert(c1, f64_tv)
+            val_tv.insert(hi_ok, bool_tv)
+        }
+
         // Commit narrowing of `iv` and `inc` to Proven Unboxed I32.
-        f.blocks[h_idx].params[pi] = SsaBlockParam { val: iv_p.val, ty: .I32, prov: .Proven, rc: .Unboxed }
-        val_tv.insert(iv_p.val, i32_tv)
+        f.blocks[h_idx].params[pi] = SsaBlockParam { val: iv_val, ty: .I32, prov: .Proven, rc: .Unboxed }
+        val_tv.insert(iv_val, i32_tv)
         f.blocks[inc_bi].insts[inc_ii] = .BinOp { dst: inc_v, op: .Add, lhs: inc_lhs, rhs: inc_rhs, tv: i32_tv }
         val_tv.insert(inc_v, i32_tv)
         narrowed_any = true
+        if is_guarded_f64_limit {
+            // Rebuild CFG/incoming maps on the next fixpoint round after splitting pre_bi.
+            return true
+        }
     }
     narrowed_any
 }

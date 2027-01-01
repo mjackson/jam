@@ -2128,6 +2128,66 @@ priv fn ssa_exact_shape_inline_ok(
     true
 }
 
+/// True when `obj` is a freshly created `NewAotObject` (`.QuickJsHeap`) in the
+/// same basic block as its unique `FieldSet(obj, shape_id, field_idx, val)`,
+/// with no intervening call, branch, or earlier write to `(obj, field_idx)`.
+/// Since `JS_AotObjectNew` initializes every slot to `JS_UNDEFINED` (non-RC),
+/// the old slot is guaranteed non-RC and can be overwritten with a direct store.
+priv fn ssa_fresh_aot_obj_first_field_set(
+    f: SsaFunc,
+    obj: u64,
+    shape_id: u64,
+    field_idx: u32,
+    val: u64,
+) -> bool {
+    let def_bi: u64 = 0u64
+    let def_ii: u64 = 0u64
+    let found_def = false
+    let use_ii: u64 = 0u64
+    let use_count: u64 = 0u64
+    for bi in 0u64..f.blocks.len() {
+        let b = f.blocks[bi]
+        for ii in 0u64..b.insts.len() {
+            match b.insts[ii] {
+                .NewAotObject { dst, shape_id: sid, tier } if dst == obj && sid == shape_id && tier == .QuickJsHeap => {
+                    def_bi = bi
+                    def_ii = ii
+                    found_def = true
+                },
+                .FieldSet { obj: fo, shape_id: fsid, field_idx: ffi, val: fv }
+                    if fo == obj && fsid == shape_id && ffi == field_idx && fv == val => {
+                    if !found_def || bi != def_bi { return false }
+                    use_ii = ii
+                    use_count += 1u64
+                },
+                _ => {},
+            }
+        }
+    }
+    if !found_def || use_count != 1u64 || use_ii <= def_ii { return false }
+    let db = f.blocks[def_bi]
+    for ki in (def_ii + 1u64)..use_ii {
+        match db.insts[ki] {
+            .ConstUndef { .. } | .ConstNull { .. } | .ConstBool { .. }
+            | .ConstI32 { .. } | .ConstF64 { .. } | .ConstStr { .. }
+            | .LoadLocal { .. } | .StoreLocal { .. }
+            | .BoxJsVal { .. } | .UnboxJsVal { .. } | .Narrow { .. }
+            | .CheckInterrupt | .RcDup { .. } => {},
+            .BinOp { tv, .. } | .UnaryOp { tv, .. } => {
+                if tv.prov != .Proven || tv.rc != .Unboxed { return false }
+            },
+            .FieldGet { obj: fo, shape_id: fsid, .. } => {
+                if fo != obj || fsid != shape_id { return false }
+            },
+            .FieldSet { obj: fo, shape_id: fsid, field_idx: ffi, .. } => {
+                if fo != obj || fsid != shape_id || ffi == field_idx { return false }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
 priv fn ssa_emit_inline_prop_ptr(mut out: str, mut st: SsaEmitFnState, obj_i64: str, field_idx: u32) -> str {
     let p = ssa_emit_nanbox_unmask_obj(mut out, mut st, obj_i64)
     let pr = ssa_emit_load_ptr_at(mut out, mut st, p, "32")
@@ -2382,29 +2442,37 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
                 if ssa_exact_shape_inline_ok(f, obj, shape_id, .None, field_idx, val) {
                     let new_is_imm = vty == "i1" || vty == "i32" || vty == "double" || vty == "i8"
                     let vp = ssa_emit_inline_prop_ptr(mut out, mut st, ssa_ir_val_name(obj), field_idx)
-                    let old_v = ssa_ld_i64(mut out, mut st, "fsi_ov", vp)
-                    let seq = st.tmp_seq; st.tmp_seq += 1
-                    let slow_lbl = ssa_ir_lbl_seq("fsi_sl_", seq)
-                    let st_lbl = ssa_ir_lbl_seq("fsi_st_", seq)
-                    let done_lbl = ssa_ir_lbl_seq("fsi_dn_", seq)
-                    // Keep inline FieldSet compact: overwrite immediate slots directly;
-                    // route RC old_v decrements out-of-line to @__jam_field_set.
-                    let old_is_rc = ssa_emit_nanbox_is_rc(mut out, mut st, old_v)
-                    ssa_ir_cond_br(mut out, old_is_rc, slow_lbl, st_lbl)
-                    ssa_ir_label(mut out, st_lbl); st.cur_lbl = st_lbl.clone()
-                    if !new_is_imm {
-                        ssa_emit_inline_rc_inc(mut out, mut st, val_i64)
+                    if ssa_fresh_aot_obj_first_field_set(f, obj, shape_id, field_idx, val) {
+                        // Fresh JS_AotObjectNew slots start as JS_UNDEFINED (non-RC).
+                        if !new_is_imm {
+                            ssa_emit_inline_rc_inc(mut out, mut st, val_i64)
+                        }
+                        ssa_st_i64(mut out, val_i64, vp)
+                    } else {
+                        let old_v = ssa_ld_i64(mut out, mut st, "fsi_ov", vp)
+                        let seq = st.tmp_seq; st.tmp_seq += 1
+                        let slow_lbl = ssa_ir_lbl_seq("fsi_sl_", seq)
+                        let st_lbl = ssa_ir_lbl_seq("fsi_st_", seq)
+                        let done_lbl = ssa_ir_lbl_seq("fsi_dn_", seq)
+                        // Keep inline FieldSet compact: overwrite immediate slots directly;
+                        // route RC old_v decrements out-of-line to @__jam_field_set.
+                        let old_is_rc = ssa_emit_nanbox_is_rc(mut out, mut st, old_v)
+                        ssa_ir_cond_br(mut out, old_is_rc, slow_lbl, st_lbl)
+                        ssa_ir_label(mut out, st_lbl); st.cur_lbl = st_lbl.clone()
+                        if !new_is_imm {
+                            ssa_emit_inline_rc_inc(mut out, mut st, val_i64)
+                        }
+                        ssa_st_i64(mut out, val_i64, vp)
+                        ssa_ir_br(mut out, done_lbl)
+                        ssa_ir_label(mut out, slow_lbl); st.cur_lbl = slow_lbl.clone()
+                        let (np, nl) = ssa_emit_str_const_parts(mut out, mut st, st.shapes[shape_id].fields[field_idx.to_u64()].name_id)
+                        let sid = ssa_emit_alloc_ic_site(mut st)
+                        let s32 = shape_id.to_u32()
+                        ssa_emit_field_set_call(mut out, s32, s32, field_idx, sid, ssa_ir_val_name(obj), np, nl, val_i64)
+                        ssa_emit_exc_check(mut out, mut st)
+                        ssa_ir_br(mut out, done_lbl)
+                        ssa_ir_label(mut out, done_lbl); st.cur_lbl = move done_lbl
                     }
-                    ssa_st_i64(mut out, val_i64, vp)
-                    ssa_ir_br(mut out, done_lbl)
-                    ssa_ir_label(mut out, slow_lbl); st.cur_lbl = slow_lbl.clone()
-                    let (np, nl) = ssa_emit_str_const_parts(mut out, mut st, st.shapes[shape_id].fields[field_idx.to_u64()].name_id)
-                    let sid = ssa_emit_alloc_ic_site(mut st)
-                    let s32 = shape_id.to_u32()
-                    ssa_emit_field_set_call(mut out, s32, s32, field_idx, sid, ssa_ir_val_name(obj), np, nl, val_i64)
-                    ssa_emit_exc_check(mut out, mut st)
-                    ssa_ir_br(mut out, done_lbl)
-                    ssa_ir_label(mut out, done_lbl); st.cur_lbl = move done_lbl
                 } else {
                     let (lo_s, hi_s) = ssa_find_narrow_shape_range(f, obj, shape_id)
                     let (np, nl) = ssa_emit_str_const_parts(mut out, mut st, st.shapes[shape_id].fields[field_idx.to_u64()].name_id)
