@@ -1075,10 +1075,41 @@ priv fn c_mark_term_escapes(term: SsaTerm, mut escaped: Set<u64>) {
 
 priv fn c_rx_init_fn_ids(m: SsaModule) -> Vec<u64> {
     let ids: Vec<u64> = []
-    for iid in m.module_init_fn_ids { ids.push(iid) }
+    let seen: Set<u64> = Set.new()
+    let work: Vec<u64> = []
+    for iid in m.module_init_fn_ids {
+        if !seen.contains(iid) {
+            seen.insert(iid)
+            ids.push(iid)
+            work.push(iid)
+        }
+    }
     if m.module_init_fn_id is .Some(iid) {
-        let seen = for ex in ids { if ex == iid { break true } } else { false }
-        if !seen { ids.push(iid) }
+        if !seen.contains(iid) {
+            seen.insert(iid)
+            ids.push(iid)
+            work.push(iid)
+        }
+    }
+    // Follow zero-param `call.direct @__jam_mod_*` edges from `__jam_mod_init`
+    // (ES module / bundled multi-module wrappers emit per-module init bodies as helpers).
+    while !work.is_empty() {
+        let cur = work.pop() ?? { break }
+        let fi = c_rx_find_fn_idx(m, cur) ?? { continue }
+        for b in m.functions[fi].blocks {
+            for inst in b.insts {
+                if inst is .CallDirect { fn_id, args, .. } && args.is_empty() && !seen.contains(fn_id) {
+                    if c_rx_find_fn_idx(m, fn_id) is .Some(tfi) {
+                        let tf = m.functions[tfi]
+                        if tf.param_count == 0u64 && tf.name.starts_with("__jam_mod_") {
+                            seen.insert(fn_id)
+                            ids.push(fn_id)
+                            work.push(fn_id)
+                        }
+                    }
+                }
+            }
+        }
     }
     move ids
 }
@@ -1173,6 +1204,19 @@ priv fn c_rx_is_str_val(val_tv: Map<u64, SsaTypedVal>, v: u64) -> bool {
     }
 }
 
+priv fn c_rx_is_test_arg_ok(val_tv: Map<u64, SsaTypedVal>, v: u64, did: u32, plan: OptCodecsPlan) -> bool {
+    if c_rx_is_str_val(val_tv, v) { return true }
+    if did.to_u64() < plan.regexes.len() {
+        let d = plan.regexes[did.to_u64()]
+        if !d.is_global && !d.desc_bytes.is_empty() {
+            if val_tv.lookup(v) is .Some(tv) && tv.ty == .Dynamic {
+                return true
+            }
+        }
+    }
+    false
+}
+
 priv fn c_rx_is_proven_str_val(val_tv: Map<u64, SsaTypedVal>, v: u64) -> bool {
     match val_tv.lookup(v) {
         .Some(tv) => tv.ty == .Str && tv.prov == .Proven,
@@ -1215,8 +1259,35 @@ priv fn c_rx_fn_is_recursive(m: SsaModule, root_id: u64) -> bool {
     false
 }
 
+priv fn c_rx_is_safe_init_callee(m: SsaModule, fn_id: u64) -> bool {
+    let fi = c_rx_find_fn_idx(m, fn_id) ?? { return false }
+    let f = m.functions[fi]
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .CallDirect { .. } | .CallIndirect { .. } | .IcCallMethod { .. }
+                | .EvalDynamic { .. } | .ModuleSet { .. } | .CellSet { .. } => {
+                    return false
+                },
+                .IntrinsicCall { intrinsic_id, .. } => {
+                    if intrinsic_id == CODEC_INTR_GLOBAL_SET { return false }
+                },
+                .IcSet { name_id, .. } => {
+                    if name_id < m.strings.len() && m.strings[name_id] == "RegExp" {
+                        return false
+                    }
+                },
+                _ => {},
+            }
+        }
+        if b.term is .Invoke { .. } { return false }
+    }
+    true
+}
+
 priv fn c_rx_collect_cell_regex_caps(
     m: SsaModule,
+    reassigned_globals: Set<str>,
     mut plan: OptCodecsPlan,
 ) -> (Map<u64, Map<u64, u32>>, Set<u32>) {
     // Returns `(fn_id -> (cap_param_idx -> desc_id), single_fn_global_dids)`.
@@ -1225,18 +1296,33 @@ priv fn c_rx_collect_cell_regex_caps(
     let slot_did: Map<u64, u32> = Map.new()
     let did_use_fns: Map<u32, Set<u64>> = Map.new()
     let poisoned_dids: Set<u32> = Set.new()
+    let symbol_safe = !reassigned_globals.contains("Symbol")
 
     for init_id in c_rx_init_fn_ids(m) {
         let init_fi = c_rx_find_fn_idx(m, init_id) ?? { continue }
         let f = m.functions[init_fi]
         let (str_consts, globals, _) = c_collect_consts_and_globals(m, f)
-        // Refuse propagation if init can invoke arbitrary code before all regex CellSets finish.
+        // Refuse propagation if init can invoke arbitrary code (outside safe pure built-ins/factories).
         let init_has_calls = false
         for b in f.blocks {
             for inst in b.insts {
                 match inst {
-                    .CallDirect { .. } | .CallIndirect { .. } | .IcCallMethod { .. } | .EvalDynamic { .. } => {
+                    .CallDirect { fn_id, .. } => {
+                        if !c_rx_is_safe_init_callee(m, fn_id) { init_has_calls = true }
+                    },
+                    .IcCallMethod { recv, name_id, args, .. } => {
+                        let is_sym_for = symbol_safe && args.len() == 1
+                            && (globals.lookup(recv) ?? "") == "Symbol"
+                            && name_id < m.strings.len() && m.strings[name_id] == "for"
+                        if !is_sym_for { init_has_calls = true }
+                    },
+                    .CallIndirect { .. } | .EvalDynamic { .. } => {
                         init_has_calls = true
+                    },
+                    .IcSet { name_id, .. } => {
+                        if name_id < m.strings.len() && m.strings[name_id] == "RegExp" {
+                            init_has_calls = true
+                        }
                     },
                     _ => {},
                 }
@@ -1819,12 +1905,13 @@ priv fn opt_codecs_regex_func(
     for bi in 0..f.blocks.len() {
         for inst in f.blocks[bi].insts {
             if inst is .CallIndirect { callee, this_val, args, .. } {
-                if args.len() == 1 && dead_gets.contains(callee) && c_rx_is_str_val(val_tv, args[0]) {
+                if args.len() == 1 && dead_gets.contains(callee) {
                     if method_get_info.lookup(callee) is .Some((orig_recv, did, mn)) {
                         if orig_recv == this_val && !escaped.contains(orig_recv) && did.to_u64() < plan.regexes.len() {
                             let is_g = plan.regexes[did.to_u64()].is_global
-                            if (!is_g && (mn == "test" || mn == "exec"))
-                                || (is_g && mn == "exec" && global_exec_ok.contains(did))
+                            if (!is_g && mn == "test" && c_rx_is_test_arg_ok(val_tv, args[0], did, plan))
+                                || (!is_g && mn == "exec" && c_rx_is_str_val(val_tv, args[0]))
+                                || (is_g && mn == "exec" && global_exec_ok.contains(did) && c_rx_is_str_val(val_tv, args[0]))
                             {
                                 rewritten_callees.insert(callee)
                             }
@@ -1866,14 +1953,14 @@ priv fn opt_codecs_regex_func(
                             if re_origin.lookup(args[0]) is .Some(did) && !escaped.contains(args[0]) {
                                 rw_kind = 2u8; rw_did = did; rw_dst = dst; rw_text = recv; rw_tv = tv
                             }
-                        } else if !escaped.contains(recv) && c_rx_is_str_val(val_tv, args[0]) {
+                        } else if !escaped.contains(recv) {
                             if re_origin.lookup(recv) is .Some(did) && did.to_u64() < plan.regexes.len() {
                                 let is_g = plan.regexes[did.to_u64()].is_global
-                                if !is_g && mn == "test" {
+                                if !is_g && mn == "test" && c_rx_is_test_arg_ok(val_tv, args[0], did, plan) {
                                     rw_kind = 1u8; rw_did = did; rw_dst = dst; rw_text = args[0]; rw_tv = tv
-                                } else if !is_g && mn == "exec" {
+                                } else if !is_g && mn == "exec" && c_rx_is_str_val(val_tv, args[0]) {
                                     rw_kind = 2u8; rw_did = did; rw_dst = dst; rw_text = args[0]; rw_tv = tv
-                                } else if is_g && mn == "exec" && global_exec_ok.contains(did) {
+                                } else if is_g && mn == "exec" && global_exec_ok.contains(did) && c_rx_is_str_val(val_tv, args[0]) {
                                     rw_kind = 3u8; rw_did = did; rw_dst = dst; rw_text = args[0]; rw_tv = tv
                                 }
                             }
@@ -1881,15 +1968,15 @@ priv fn opt_codecs_regex_func(
                     }
                 },
                 .CallIndirect { dst, callee, this_val, args, tv } => {
-                    if args.len() == 1 && dead_gets.contains(callee) && c_rx_is_str_val(val_tv, args[0]) {
+                    if args.len() == 1 && dead_gets.contains(callee) {
                         if method_get_info.lookup(callee) is .Some((orig_recv, did, mn)) {
                             if orig_recv == this_val && !escaped.contains(orig_recv) && did.to_u64() < plan.regexes.len() {
                                 let is_g = plan.regexes[did.to_u64()].is_global
-                                if !is_g && mn == "test" {
+                                if !is_g && mn == "test" && c_rx_is_test_arg_ok(val_tv, args[0], did, plan) {
                                     rw_kind = 1u8; rw_did = did; rw_dst = dst; rw_text = args[0]; rw_tv = tv
-                                } else if !is_g && mn == "exec" {
+                                } else if !is_g && mn == "exec" && c_rx_is_str_val(val_tv, args[0]) {
                                     rw_kind = 2u8; rw_did = did; rw_dst = dst; rw_text = args[0]; rw_tv = tv
-                                } else if is_g && mn == "exec" && global_exec_ok.contains(did) {
+                                } else if is_g && mn == "exec" && global_exec_ok.contains(did) && c_rx_is_str_val(val_tv, args[0]) {
                                     rw_kind = 3u8; rw_did = did; rw_dst = dst; rw_text = args[0]; rw_tv = tv
                                 }
                             }
@@ -3327,7 +3414,7 @@ pub fn opt_codecs_module_with_plan(m: SsaModule, cat: IntrinsicCatalog) -> (SsaM
     }
     let mod_re: Map<u64, u32> = if regex_safe { c_collect_module_regexes(out, mut plan) } else { Map.new() }
     let (cell_caps, single_fn_g): (Map<u64, Map<u64, u32>>, Set<u32>) = if regex_safe {
-        c_rx_collect_cell_regex_caps(out, mut plan)
+        c_rx_collect_cell_regex_caps(out, reassigned_globals, mut plan)
     } else {
         (Map.new(), Set.new())
     }
