@@ -10,6 +10,23 @@ endif
 PKGS = jam_web jam_ts jam_compiler jam_runtime jam jam_wpt jam_gen_builtins jam_bench jam_bundle_test jam_ts_conformance jam_aot_conformance
 SAN_PKGS = jam_web jam_compiler jam_runtime jam jam_wpt jam_gen_builtins jam_bench jam_bundle_test jam_ts_conformance jam_aot_conformance
 
+# Map workspace package names (mirroring workspace.blood) to package directories
+# so `make test-pkg` / `make test-pkg-san` run only depth-0 Direct tests in the
+# requested package(s) instead of `blood test <pkg>`'s transitive `scope=reaching`
+# downstream fan-out (which otherwise drags in jam_runtime and all 23 WPT shards).
+PKG_DIR_jam_web             = packages/web
+PKG_DIR_jam_ts              = packages/ts
+PKG_DIR_jam_compiler        = packages/compiler
+PKG_DIR_jam_runtime         = packages/runtime
+PKG_DIR_jam                 = packages/cli
+PKG_DIR_jam_wpt             = tools/wpt
+PKG_DIR_jam_gen_builtins    = tools/gen_builtins
+PKG_DIR_jam_bench           = tools/bench
+PKG_DIR_jam_bundle_test     = tools/bundle_test
+PKG_DIR_jam_ts_conformance  = tools/ts_conformance
+PKG_DIR_jam_aot_conformance = tools/aot_conformance
+PKG_TEST_TARGETS            = $(foreach p,$(PKG),$(or $(PKG_DIR_$(p)),$(p)))
+
 .PHONY: test test-unit test-san test-asan test-ubsan test-pkg test-pkg-san verify verify-full test-apps test-release-e2e bundle-test-build build bench-build bench check check-c check-ratchets check-test262-ratchet check-size gen-builtins-build gen-builtins check-builtins wpt-fixtures wpt-build wpt wpt-report test262-fixtures ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream aot-conformance-build aot-conformance aot-conformance-report aot-scorecard aot-fuzz aot-test262 lint clean changes-validate changes-preview package
 
 .cache/wpt/resources/testharness.js:
@@ -110,12 +127,12 @@ test-pkg:
 	@test -n "$(PKG)" || { echo "Usage: make test-pkg PKG='jam_compiler ...' [TEST_ARGS='-k ...']" >&2; exit 1; }
 	$(BLOOD) check $(PKG)
 	$(BLOOD) lint $(PKG)
-	$(BLOOD) test $(PKG) $(TEST_ARGS)
+	$(BLOOD) test $(PKG_TEST_TARGETS) $(TEST_ARGS)
 
 test-pkg-san:
 	@test -n "$(PKG)" || { echo "Usage: make test-pkg-san PKG='jam_runtime ...' [TEST_ARGS='-k ...']" >&2; exit 1; }
-	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(PKG) --asan $(TEST_ARGS)
-	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(PKG) --ubsan $(TEST_ARGS)
+	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(PKG_TEST_TARGETS) --asan $(TEST_ARGS)
+	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(PKG_TEST_TARGETS) --ubsan $(TEST_ARGS)
 
 verify:
 	python3 scripts/check_ratchets.py --monotonic-only --base "$(BASE_REF)"

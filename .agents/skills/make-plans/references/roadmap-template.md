@@ -43,39 +43,43 @@ Use this template when creating `<repo-root>/plans/NNN-<topic-slug>.md`. Replace
 Follow `.agents/skills/parallel-swarm/SKILL.md` and `.agents/skills/land-changes/SKILL.md`:
 
 ```sh
-# 1. Create and bootstrap an isolated sibling worktree per task
+# 1. Maintain a small warm sibling worktree pool (3–4 slots) instead of cold create/delete per wave
 git fetch origin --prune
 git worktree add --no-track -b <topic>-<id>-<slug> ../jam-<topic>-<id>-<slug> origin/main
 cd ../jam-<topic>-<id>-<slug>
 python3 scripts/worktree_setup.py
+# Recycle a finished slot for the next task without losing `.cache/` or `node_modules/`:
+# git fetch origin --prune && git checkout -B <topic>-<next-id>-<slug> origin/main && git clean -fd -e .cache -e node_modules
 
-# 2. Inner-loop checks inside the task worktree (fast, scoped)
-make test-pkg PKG="<changed-pkg>"
-# (Plus area-specific checks only when those areas change, e.g. make check-c / make check-builtins / make aot-conformance / filtered make wpt)
+# 2. Inner-loop checks inside each parallel worker worktree (fast Stage 1 ONLY — seconds)
+blood check <changed-pkg>
+blood test <path/to/changed_tests.blood>   # or: make test-pkg PKG="<changed-pkg>" TEST_ARGS="-k <area>"
+# (Plus fast area checks only: make check-c / make check-builtins / make aot-scorecard / filtered conformance or WPT;
+#  leave full make test-pkg, full make aot-conformance, and make test-pkg-san to Wave Integration below.)
 
-# 3. Wave integration (batch 2–4 cohesive same-wave commits onto a wave branch inside
-#    the heaviest worker's existing warm worktree so `.cache/` binaries stay warm):
-#    - Rebase non-interactively: GIT_EDITOR=true git rebase --continue
+# 3. Wave integration (run Stage 2 ONCE per wave inside a warm worker worktree):
+#    - Cherry-pick 2–4 cohesive same-wave commits; rebase non-interactively: GIT_EDITOR=true git rebase --continue
 #    - Bump ratchets ONCE on the wave integration branch (keep the stricter value)
 #    - Run two-stage fail-fast verification:
 #      Stage 1: blood check <pkgs> + targeted TEST_ARGS="-k ..." (and make check-c / check-builtins)
-#      Stage 2: full affected make test-pkg, conformance suites, monotonic ratchet check,
-#               and (only when C/FFI or heavy codegen changed) make test-pkg-san / make package && make check-size
+#      Stage 2 (once per wave): full affected make test-pkg (direct-scoped to named pkgs),
+#               conformance/fuzz suites, monotonic ratchet check, and (when C/FFI or heavy
+#               codegen changed) make test-pkg-san / make package && make check-size
 #    - Run 2-auditor adversarial review (audit finished workers early while stragglers run;
 #      route defect fixes back to the owning worker via send_message rather than hand-patching
 #      inside the coordinator thread)
 #    - Push directly to main (never force-push):
 git push origin HEAD:main
 
-# 4. Fast-forward the primary checkout & clean up finished worktrees/branches
+# 4. Fast-forward the primary checkout (recycle worktrees across waves; remove pool on completion)
 git -C <repo-root> fetch origin --prune
 git -C <repo-root> pull --ff-only origin main
-git -C <repo-root> worktree remove ../jam-<topic>-<id>-<slug>
-git -C <repo-root> branch -D <topic>-<id>-<slug>
+# When retiring a worktree at roadmap end:
+# git -C <repo-root> worktree remove ../jam-<topic>-<id>-<slug> && git -C <repo-root> branch -D <topic>-<id>-<slug>
 ```
 
 - **Coordinator stays read-light:** Route audit fixes and test failures back to the owning worker via `send_message`, and spawn a dedicated 1-shot worker for red `origin/main` CI fixes rather than reading large source files or logs in the coordinator thread.
-- **Cross-stage pipelining:** Start disjoint/greenfield next-stage tasks while the current wave is auditing/verifying.
+- **Dependency-driven pipelining:** Keep 3–4 worker slots busy by launching file-disjoint tasks from upcoming stages as soon as their required interfaces are on `origin/main` (don't wait for an earlier stage to drain; land audited clean subsets early if a slow straggler would block downstream critical-path work).
 - **Context hygiene (`< 200K` tokens):** Run `/compact` at wave/stage boundaries after updating this board.
 - **Terse worker replies (`<= 15` lines):** Return only `status`, `commit SHA`, `diff stat`, `checks & bin/jam size`, and `blockers`.
 - Because `plans/NNN-<topic-slug>.md` stays untracked until Stage `<N>`, `git -C <repo-root> pull --ff-only origin main` leaves it intact as long as nobody commits a file with the same name. Never run `git checkout --` or `git reset` in a shared primary checkout with concurrent sessions, and never touch unrelated untracked roadmaps or dirty files.
@@ -107,7 +111,7 @@ git -C <repo-root> branch -D <topic>-<id>-<slug>
 ## Stage 1 — <Stage Name>
 *<One-line summary of stage goal and whether an ABI/wire bump occurs.>*
 
-**Parallel Group 1A** *(disjoint files — safe to run concurrently in sibling worktrees)*:
+**Parallel Group 1A** *(disjoint files — safe to run concurrently in warm sibling worktrees)*:
 
 - [ ] **1.1 <Imperative Task Title>**
   - **Depends on:** None
@@ -115,14 +119,16 @@ git -C <repo-root> branch -D <topic>-<id>-<slug>
   - **Deliverables:**
     - <Concrete symbol, invariant, data structure, or behavior change.>
     - <Edge cases, `pkg/verify` spec, or regression tests.>
-  - **Verify:** `<fast scoped command(s), e.g., blood test <pkg> && make aot-conformance>`
+  - **Verify (worker inner loop):** `<fast Stage 1 command(s) only, e.g., blood check <pkg> && blood test <path/to/file_tests.blood> && make aot-scorecard>`
 
 - [ ] **1.2 <Imperative Task Title>**
   - **Depends on:** None
   - **Touch scope:** `<path/to/other.blood>`
   - **Deliverables:**
     - <Concrete deliverable.>
-  - **Verify:** `<fast scoped command(s)>`
+  - **Verify (worker inner loop):** `<fast Stage 1 command(s) only>`
+
+- **Wave 1A Verify (run once on warm wave-integration branch):** `<full Stage 2 command(s), e.g., make test-pkg PKG="<pkgs>" && make aot-conformance>`
 
 ---
 
