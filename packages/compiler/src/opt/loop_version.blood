@@ -16,7 +16,7 @@ namespace jam_compiler
 // Invariant P2: `CheckInterrupt` preemption polls are preserved in BOTH the
 // fast loop and the fallback loop — never deleted or hoisted out of a loop.
 
-pub const OPT_LV_MAX_CLONE_INSTS: u64 = 192u64
+pub const OPT_LV_MAX_CLONE_INSTS: u64 = 384u64
 pub const OPT_LV_MAX_LOOPS_PER_FN: u64 = 8u64
 pub const OPT_LV_MAX_GUARDS_PER_LOOP: u64 = 4u64
 
@@ -569,6 +569,115 @@ priv fn opt_lv_is_numeric_unaryop(op: SsaUnaryOp) -> bool {
     }
 }
 
+priv fn opt_lv_is_numeric_const_def(f: SsaFunc, v: u64) -> bool {
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .ConstI32 { dst, .. } if dst == v => return true,
+                .ConstF64 { dst, .. } if dst == v => return true,
+                _ => {},
+            }
+        }
+    }
+    false
+}
+
+priv fn opt_lv_val_is_numeric_iv(f: SsaFunc, cfg: OptCfg, lp: OptLvLoopInfo, val_info: OptLvValInfo, v: u64) -> bool {
+    // 1. Directly proven unboxed numeric (i32.P.U / f64.P.U) or BoxJsVal of one.
+    let unwrap_v = v
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .BoxJsVal { dst, src } && dst == v {
+                unwrap_v = src
+                break
+            }
+        }
+        if unwrap_v != v { break }
+    }
+    if val_info.tv.lookup(unwrap_v) is .Some(tv) {
+        if tv.prov == .Proven && tv.rc == .Unboxed && (tv.ty == .I32 || tv.ty == .F64) {
+            return true
+        }
+    }
+    // 2. Dynamic header param initialized to a numeric constant on all outside entry edges
+    //    and stepped by Add/Sub with a numeric constant on all back-edges.
+    let h = f.blocks[lp.header_idx]
+    let pi_opt = opt_lv_header_param_index(h, v)
+    let pi = match pi_opt {
+        .Some(idx) => idx,
+        .None => return false,
+    }
+    let saw_entry = false
+    let saw_back = false
+    let ok = true
+    for pred in cfg.norm_preds[lp.header_idx] {
+        let arg_opt: Option<u64> = match f.blocks[pred].term {
+            .Br { target, args } if target == h.id && pi < args.len() => .Some(args[pi]),
+            .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                if then_bb == h.id && pi < then_args.len() { .Some(then_args[pi]) }
+                else if else_bb == h.id && pi < else_args.len() { .Some(else_args[pi]) }
+                else { .None }
+            },
+            _ => .None,
+        }
+        let arg = match arg_opt {
+            .Some(a) => a,
+            .None => { ok = false; break },
+        }
+        if !lp.body_set.contains(pred) {
+            saw_entry = true
+            if !opt_lv_is_numeric_const_def(f, arg) { ok = false; break }
+        } else {
+            saw_back = true
+            let step_ok = false
+            for bi in lp.body_idxs {
+                for inst in f.blocks[bi].insts {
+                    if inst is .BinOp { dst, op, lhs, rhs, .. } && dst == arg && (op == .Add || op == .Sub) {
+                        if lhs == v && opt_lv_is_numeric_const_def(f, rhs) { step_ok = true; break }
+                        if op == .Add && rhs == v && opt_lv_is_numeric_const_def(f, lhs) { step_ok = true; break }
+                    }
+                }
+                if step_ok { break }
+            }
+            if !step_ok { ok = false; break }
+        }
+    }
+    ok && saw_entry && saw_back
+}
+
+priv fn opt_lv_header_bound_guard(
+    f: SsaFunc,
+    cfg: OptCfg,
+    lp: OptLvLoopInfo,
+    val_info: OptLvValInfo,
+    tbl: SsaTypeTable,
+    lhs: u64,
+    rhs: u64,
+) -> Option<u64> {
+    let pairs: [(u64, u64); 2] = [(lhs, rhs), (rhs, lhs)]
+    for p in pairs {
+        let iv = p.0
+        let bound = p.1
+        if !opt_lv_val_is_numeric_iv(f, cfg, lp, val_info, iv) { continue }
+        let btv = match val_info.tv.lookup(bound) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if btv.prov != .Hinted && btv.prov != .Dynamic { continue }
+        if btv.ty != .F64 && btv.ty != .I32 && btv.ty != .Dynamic { continue }
+        if !ssa_is_subtype(tbl, .F64, btv.ty) { continue }
+        let def_bi = match val_info.def_bb_idx.lookup(bound) {
+            .Some(bi) => bi,
+            .None => continue,
+        }
+        if lp.body_set.contains(def_bi) || !cfg.reachable[def_bi] || !opt_cfg_dom_has(cfg, lp.header_idx, def_bi) {
+            continue
+        }
+        return .Some(bound)
+    }
+    .None
+}
+
 priv fn opt_lv_find_condbr_for_guard(b: SsaBlock, guard_dst: u64) -> Option<u64> {
     if b.term is .CondBr { cond, then_bb, .. } {
         if cond == guard_dst {
@@ -706,6 +815,30 @@ priv fn opt_lv_collect_guards(
                 },
                 .BinOp { op, lhs, rhs, tv, .. } => {
                     if !opt_lv_is_guardable_binop(op) { continue }
+                    // Header numeric-IV vs loop-invariant Hinted/Dynamic bound -> hoist IsF64 + Unbox(.F64).
+                    // (TypeGuard.IsI32 accepts doubles in emit_ops.blood, so always use IsF64 for soundness.)
+                    if bi == lp.header_idx && (op == .Lt || op == .Le || op == .Gt || op == .Ge) {
+                        if opt_lv_header_bound_guard(f, cfg, lp, val_info, tbl, lhs, rhs) is .Some(bound) {
+                            let kind: SsaGuardKind = .IsF64
+                            if !opt_lv_has_guard_spec(specs, bound, kind) {
+                                if !opt_lv_prefix_is_side_effect_free(f, cfg, lp, bi, ii, val_info, sum_db, cat) {
+                                    saw_side_effect_guard = true
+                                } else if specs.len() < OPT_LV_MAX_GUARDS_PER_LOOP {
+                                    specs.push(OptLvGuardSpec {
+                                        src: bound,
+                                        kind,
+                                        target_ty: .F64,
+                                        is_invariant: true,
+                                        header_param_idx: 0u64,
+                                        orig_guard_dst: .None,
+                                        orig_cond_bb: .None,
+                                        orig_cond_then_bb: 0u64,
+                                    })
+                                    continue
+                                }
+                            }
+                        }
+                    }
                     let cand_srcs: Vec<u64> = [lhs, rhs]
                     for src in cand_srcs {
                         if specs.len() >= OPT_LV_MAX_GUARDS_PER_LOOP { break }
@@ -1393,6 +1526,44 @@ priv fn opt_lv_version_loop(
             }
             if inst is .TypeGuard { dst, .. } {
                 if folded_guards.contains(dst) {
+                    continue
+                }
+            }
+            // In the fast loop header, eliminate BoxJsVal(proven_iv) when compared against
+            // a hoisted invariant f64 bound and mark the comparison `bool.P.U`.
+            if is_hdr && (inst is .BinOp { op, lhs, rhs, .. }) && (op == .Lt || op == .Le || op == .Gt || op == .Ge) {
+                let nl = lhs
+                let nr = rhs
+                let l_boxed = false
+                let r_boxed = false
+                for sinst in ob.insts {
+                    if sinst is .BoxJsVal { dst, src } {
+                        if val_info.tv.lookup(src) is .Some(stv) {
+                            if stv.prov == .Proven && stv.rc == .Unboxed && (stv.ty == .I32 || stv.ty == .F64) {
+                                if dst == lhs { nl = src; l_boxed = true }
+                                if dst == rhs { nr = src; r_boxed = true }
+                            }
+                        }
+                    }
+                }
+                let l_inv_f64 = if narrow_map.lookup(lhs) is .Some(_) {
+                    for ne in inv_narrow_entries { if ne.0 == lhs && ne.4 == .F64 { break true } } else { false }
+                } else { false }
+                let r_inv_f64 = if narrow_map.lookup(rhs) is .Some(_) {
+                    for ne in inv_narrow_entries { if ne.0 == rhs && ne.4 == .F64 { break true } } else { false }
+                } else { false }
+                let l_num = l_boxed || l_inv_f64 || (match val_info.tv.lookup(nl) { .Some(v) => v.prov == .Proven && v.rc == .Unboxed && (v.ty == .I32 || v.ty == .F64), .None => false })
+                let r_num = r_boxed || r_inv_f64 || (match val_info.tv.lookup(nr) { .Some(v) => v.prov == .Proven && v.rc == .Unboxed && (v.ty == .I32 || v.ty == .F64), .None => false })
+                if l_num && r_num && (l_inv_f64 || r_inv_f64) {
+                    let ml = if l_inv_f64 { narrow_map.lookup(lhs) ?? lhs } else { val_map.lookup(nl) ?? nl }
+                    let mr = if r_inv_f64 { narrow_map.lookup(rhs) ?? rhs } else { val_map.lookup(nr) ?? nr }
+                    f.blocks[new_bi].insts.push(.BinOp {
+                        dst: plan[ii],
+                        op,
+                        lhs: ml,
+                        rhs: mr,
+                        tv: SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed },
+                    })
                     continue
                 }
             }

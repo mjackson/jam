@@ -100,6 +100,19 @@ priv fn ssa_precompute_block_val_tys(
                     .ArrayPush { arr, .. } => {
                         if val_tys.lookup(arr) is .Some("i64") { dyn_ty.clone() } else { "double" }
                     },
+                    .ArrayGet { arr, .. } => {
+                        if val_tys.lookup(arr) is .Some("ptr") {
+                            match val_tvs.lookup(arr) {
+                                .Some(atv) => match atv.ty {
+                                    .Array { elem: .Struct { .. } } if atv.prov == .Proven => "ptr",
+                                    _ => ssa_llvm_ty(tv.ty, tv.prov, tv.rc, rep),
+                                },
+                                .None => ssa_llvm_ty(tv.ty, tv.prov, tv.rc, rep),
+                            }
+                        } else {
+                            ssa_llvm_ty(tv.ty, tv.prov, tv.rc, rep)
+                        }
+                    },
                     _ => ssa_llvm_ty(tv.ty, tv.prov, tv.rc, rep),
                 }
                 val_tys.insert(dst, move lty)
@@ -111,6 +124,74 @@ priv fn ssa_precompute_block_val_tys(
             val_tys.insert(dst, move lty)
             val_tvs.insert(dst, tv)
         }
+    }
+    // Bounded fixpoint: promote non-entry block params whose ALL incoming edges are `"ptr"`
+    // (e.g. arena `.Struct` values flowing out of `ArrayGet` into merge/loop-header phis).
+    for _r in 0..4 {
+        let changed = false
+        for bi in 1..f.blocks.len() {
+            let b = f.blocks[bi]
+            for pi in 0..b.params.len() {
+                let p = b.params[pi]
+                if val_tys.lookup(p.val) is .Some("ptr") { continue }
+                let eligible = match p.ty {
+                    .Shape { .. } | .Array { .. } | .Dynamic => true,
+                    _ => false,
+                }
+                if !eligible { continue }
+                let seen_edge = false
+                let all_ptr = true
+                for sb in f.blocks {
+                    match sb.term {
+                        .Br { target, args } => {
+                            if target == b.id && pi < args.len() {
+                                seen_edge = true
+                                if val_tys.lookup(args[pi]) != .Some("ptr") { all_ptr = false; break }
+                            }
+                        },
+                        .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                            if then_bb == b.id && pi < then_args.len() {
+                                seen_edge = true
+                                if val_tys.lookup(then_args[pi]) != .Some("ptr") { all_ptr = false; break }
+                            }
+                            if else_bb == b.id && pi < else_args.len() {
+                                seen_edge = true
+                                if val_tys.lookup(else_args[pi]) != .Some("ptr") { all_ptr = false; break }
+                            }
+                        },
+                        .Switch { cases, default_bb, default_args, .. } => {
+                            if default_bb == b.id && pi < default_args.len() {
+                                seen_edge = true
+                                if val_tys.lookup(default_args[pi]) != .Some("ptr") { all_ptr = false; break }
+                            }
+                            for sc in cases {
+                                if sc.target == b.id && pi < sc.args.len() {
+                                    seen_edge = true
+                                    if val_tys.lookup(sc.args[pi]) != .Some("ptr") { all_ptr = false; break }
+                                }
+                            }
+                        },
+                        .Invoke { normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                            if normal_bb == b.id && pi < normal_args.len() {
+                                seen_edge = true
+                                if val_tys.lookup(normal_args[pi]) != .Some("ptr") { all_ptr = false; break }
+                            }
+                            if unwind_bb == b.id && pi < unwind_args.len() {
+                                seen_edge = true
+                                if val_tys.lookup(unwind_args[pi]) != .Some("ptr") { all_ptr = false; break }
+                            }
+                        },
+                        _ => {},
+                    }
+                    if !all_ptr { break }
+                }
+                if seen_edge && all_ptr {
+                    val_tys.insert(p.val, "ptr")
+                    changed = true
+                }
+            }
+        }
+        if !changed { break }
     }
 }
 
@@ -282,7 +363,7 @@ priv fn ssa_emit_edge_args(
         let an = ssa_ir_val_name(a)
         let aty = ssa_val_ty(st, a)
         if i < params.len() {
-            let pty = ssa_llvm_ty(params[i].ty, params[i].prov, params[i].rc, st.rep)
+            let pty = ssa_val_ty(st, params[i].val)
             if ssa_sb_fam_of_val(st, a) is .Some(_) && ssa_sb_fam_of_val(st, params[i].val) is .Some(_) {
                 res.push(ssa_llvm_zero(pty))
             } else {
@@ -840,6 +921,7 @@ priv fn ssa_emit_func_impl(
         }
     }
     let ta_hoist = ssa_analyze_ta_hoists(f, st)
+    let (fast_bb_idxs, fast_pre_brs) = ssa_clone_ta_fast_loops(mut f, mut st, mut ta_hoist)
     let all_ta_ok_slots: Vec<str> = []
     for ta_a in ta_hoist.allocas {
         all_ta_ok_slots.push(ta_a.0.clone())
@@ -868,9 +950,10 @@ priv fn ssa_emit_func_impl(
         let body = ""
         let bb_active_tas = ta_hoist.active_by_bb.lookup(bi)
         let bb_math_ep = ta_hoist.math_ep_by_bb.lookup(bi)
+        let bb_in_ta_fast = fast_bb_idxs.contains(bi)
         for inst in b.insts {
             if !ssa_sb_maybe_emit_inst(mut body, mut st, f, inst) {
-                ssa_emit_inst(mut body, mut st, f, inst, codecs_plan, bb_active_tas, all_ta_ok_slots, bb_math_ep)
+                ssa_emit_inst(mut body, mut st, f, inst, codecs_plan, bb_active_tas, all_ta_ok_slots, bb_math_ep, bb_in_ta_fast)
             }
         }
         if ta_hoist.pre_hoists.lookup(bi) is .Some(ph_list) {
@@ -888,9 +971,22 @@ priv fn ssa_emit_func_impl(
                 body.push("  unreachable\n")
             },
             .Br { target, args } => {
-                let cargs = ssa_emit_edge_args(mut body, mut st, f, target, args)
-                ssa_record_edge_args(mut phi_edges, target, st.cur_lbl, cargs)
-                ssa_ir_br(mut body, ssa_ir_bb_name(target))
+                if fast_pre_brs.lookup(bi) is .Some((fast_hdr_id, orig_hdr_id, ok_slots)) && target == orig_hdr_id && !ok_slots.is_empty() {
+                    let t_cargs = ssa_emit_edge_args(mut body, mut st, f, fast_hdr_id, args)
+                    let e_cargs = ssa_emit_edge_args(mut body, mut st, f, orig_hdr_id, args)
+                    let all_ok = ssa_ir_load(mut body, mut st, "taf_ok", "i1", ok_slots[0])
+                    for oi in 1..ok_slots.len() {
+                        let ov = ssa_ir_load(mut body, mut st, "taf_ok", "i1", ok_slots[oi])
+                        all_ok = ssa_ir_and1(mut body, mut st, "taf_and", all_ok, ov)
+                    }
+                    ssa_record_edge_args(mut phi_edges, fast_hdr_id, st.cur_lbl, t_cargs)
+                    ssa_record_edge_args(mut phi_edges, orig_hdr_id, st.cur_lbl, e_cargs)
+                    ssa_ir_cond_br(mut body, all_ok, ssa_ir_bb_name(fast_hdr_id), ssa_ir_bb_name(orig_hdr_id))
+                } else {
+                    let cargs = ssa_emit_edge_args(mut body, mut st, f, target, args)
+                    ssa_record_edge_args(mut phi_edges, target, st.cur_lbl, cargs)
+                    ssa_ir_br(mut body, ssa_ir_bb_name(target))
+                }
             },
             .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
                 let c_ty = ssa_val_ty(st, cond)
@@ -1080,7 +1176,7 @@ priv fn ssa_emit_func_impl(
         if !b.params.is_empty() {
             for pi in 0..b.params.len() {
                 let bp = b.params[pi]
-                let pty = ssa_llvm_ty(bp.ty, bp.prov, bp.rc, rep)
+                let pty = ssa_val_ty(st, bp.val)
                 let count: u64 = 0
                 for ei in 0..phi_edges.len() {
                     let e = phi_edges[ei]
@@ -1115,6 +1211,106 @@ priv fn ssa_emit_func_impl(
     if is_step { ssa_emit_async_stepper_setup(mut out, fsym, f, orig_f, entry_param_slots, rep) }
     if is_gen_step { ssa_emit_gen_stepper_setup(mut out, fsym, f, orig_f, entry_param_slots, rep) }
     if is_async_wrap { ssa_emit_async_sync_wrapper(mut out, fsym, orig_f, rep) }
+}
+
+priv fn ssa_clone_ta_fast_loops(
+    mut f: SsaFunc,
+    mut st: SsaEmitFnState,
+    mut ta_hoist: SsaTaHoistPlan,
+) -> (Set<u64>, Map<u64, (u64, u64, Vec<str>)>) {
+    let fast_bb_idxs: Set<u64> = Set.new()
+    let fast_pre_brs: Map<u64, (u64, u64, Vec<str>)> = Map.new()
+    if ta_hoist.fast_loops.is_empty() {
+        return (fast_bb_idxs, fast_pre_brs)
+    }
+    let max_val = 0u64
+    for b in f.blocks {
+        for p in b.params { if p.val > max_val { max_val = p.val } }
+        for inst in b.insts {
+            if ssa_inst_def(inst) is .Some(d) {
+                if d > max_val { max_val = d }
+            }
+        }
+        if b.term is .Invoke { dst, .. } {
+            if dst > max_val { max_val = dst }
+        }
+    }
+    if f.next_val <= max_val {
+        f.next_val = max_val + 1u64
+    }
+    let empty_narrow: Map<u64, u64> = Map.new()
+    for fl in ta_hoist.fast_loops {
+        let bb_map: Map<u64, u64> = Map.new()
+        let val_map: Map<u64, u64> = Map.new()
+        let clone_pairs: Vec<(u64, u64)> = []
+        let fast_hdr_id = 0u64
+        for bi in fl.body_idxs {
+            let ob = f.blocks[bi].clone()
+            let nb_id = ssa_add_block(mut f, "ta_fast")
+            if bi == fl.header_idx { fast_hdr_id = nb_id }
+            bb_map.insert(ob.id, nb_id)
+            fast_bb_idxs.insert(nb_id)
+            for p in ob.params {
+                let np = ssa_alloc_val(mut f)
+                f.blocks[nb_id].params.push(SsaBlockParam {
+                    val: np,
+                    ty: p.ty,
+                    prov: p.prov,
+                    rc: p.rc,
+                })
+                val_map.insert(p.val, np)
+                if st.val_llvm_ty.lookup(p.val) is .Some(lt) {
+                    st.val_llvm_ty.insert(np, lt)
+                }
+                if st.val_tv.lookup(p.val) is .Some(tv) {
+                    st.val_tv.insert(np, tv)
+                }
+            }
+            if ta_hoist.active_by_bb.lookup(bi) is .Some(alist) {
+                ta_hoist.active_by_bb.insert(nb_id, alist.clone())
+            }
+            if ta_hoist.math_ep_by_bb.lookup(bi) is .Some(ep) {
+                ta_hoist.math_ep_by_bb.insert(nb_id, ep.clone())
+            }
+            clone_pairs.push((bi, nb_id))
+        }
+        // Pass 1: allocate fresh dst IDs for all cloned instructions.
+        let dst_plan: Vec<Vec<u64>> = []
+        for pair in clone_pairs {
+            let ob = f.blocks[pair.0].clone()
+            let plan: Vec<u64> = []
+            for inst in ob.insts {
+                if ssa_inst_def(inst) is .Some(d) {
+                    let nd = ssa_alloc_val(mut f)
+                    val_map.insert(d, nd)
+                    if st.val_llvm_ty.lookup(d) is .Some(lt) {
+                        st.val_llvm_ty.insert(nd, lt)
+                    }
+                    if st.val_tv.lookup(d) is .Some(tv) {
+                        st.val_tv.insert(nd, tv)
+                    }
+                    plan.push(nd)
+                } else {
+                    plan.push(0u64)
+                }
+            }
+            dst_plan.push(move plan)
+        }
+        // Pass 2: emit remapped instructions and terminators.
+        for pi in 0..clone_pairs.len() {
+            let orig_bi = clone_pairs[pi].0
+            let new_bi = clone_pairs[pi].1
+            let ob = f.blocks[orig_bi].clone()
+            let plan = dst_plan[pi]
+            for ii in 0..ob.insts.len() {
+                let remapped = opt_remap_inst(ob.insts[ii], val_map, empty_narrow, .Some(plan[ii]), 0u64)
+                f.blocks[new_bi].insts.push(move remapped)
+            }
+            f.blocks[new_bi].term = opt_remap_term(ob.term, val_map, empty_narrow, bb_map, false)
+        }
+        fast_pre_brs.insert(fl.pre_bi, (fast_hdr_id, fl.header_id, fl.ok_slots.clone()))
+    }
+    (fast_bb_idxs, fast_pre_brs)
 }
 
 priv fn ssa_hoist_body_allocas(body: str, mut entry_allocas: str) -> str {
