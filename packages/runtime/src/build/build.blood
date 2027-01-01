@@ -159,6 +159,82 @@ priv fn aot_try_write_cached_obj(cache_dir: str, cache_path: str, obj_bytes: Vec
     }
 }
 
+/// Compute the content-addressed `.o` build cache key incorporating optional PGO mode
+/// and canonical profile digest. Normal builds (`!pgo_capture && pgo_digest.is_empty()`)
+/// return the unmodified base cache key with zero extra hashing overhead.
+pub fn aot_obj_cache_key_with_pgo(
+    ll_bytes: [u8],
+    opt_level: u8,
+    pgo_capture: bool,
+    pgo_digest: str,
+) -> str {
+    let base_key = jam_compiler.compute_aot_obj_cache_key(ll_bytes, opt_level)
+    if !pgo_capture && pgo_digest.is_empty() {
+        return base_key
+    }
+    let h = std.crypto.Sha256.new()
+    let bkb: [u8] = base_key
+    h.update(bkb)
+    let sep: [u8; 1] = [0u8]
+    h.update(sep)
+    if pgo_capture {
+        let tag: [u8] = "pgo-capture-v1"
+        h.update(tag)
+    } else {
+        let pfx: [u8] = "pgo-profile-v1:"
+        h.update(pfx)
+        let db: [u8] = pgo_digest
+        h.update(db)
+    }
+    nm_digest_to_hex(h.finish())
+}
+
+/// Validate mutual exclusion and load/parse the optional `--pgo <profile.json>` file.
+pub fn resolve_pgo_compile_options(
+    opts: CompileOptions,
+) -> (jam_compiler.PgoCompileOptions, bool, str) needs { std.sys.Fs } fails { BuildError } {
+    if opts.pgo_capture && !opts.pgo_profile_path.is_empty() {
+        fail BuildError { message: "--pgo-capture and --pgo cannot be used together" }
+    }
+    if opts.pgo_capture {
+        return (jam_compiler.PgoCompileOptions { capture: true }, true, "")
+    }
+    if opts.pgo_profile_path.is_empty() {
+        return (jam_compiler.PgoCompileOptions {}, false, "")
+    }
+    if opts.pgo_profile_path.contains("\0") {
+        fail BuildError { message: "invalid PGO profile path '${opts.pgo_profile_path}'" }
+    }
+    let exists = try { std.sys.Fs.exists(opts.pgo_profile_path)? } catch {
+        std.sys.IoError { .. } => {
+            fail BuildError { message: "failed to access PGO profile '${opts.pgo_profile_path}'" }
+        },
+    }
+    if !exists {
+        fail BuildError { message: "PGO profile not found: '${opts.pgo_profile_path}'" }
+    }
+    let raw = try { std.sys.Fs.read(opts.pgo_profile_path)? } catch {
+        std.sys.IoError { .. } => {
+            fail BuildError { message: "failed to read PGO profile '${opts.pgo_profile_path}'" }
+        },
+    }
+    if raw.len() > jam_compiler.PGO_JSON_MAX_BYTES {
+        fail BuildError { message: "PGO profile '${opts.pgo_profile_path}' exceeds maximum size (16 MiB)" }
+    }
+    let text = try { std.text.from_utf8(raw)? } catch {
+        std.Malformed { .. } => {
+            fail BuildError { message: "PGO profile '${opts.pgo_profile_path}' is not valid UTF-8" }
+        },
+    }
+    let profile = try { jam_compiler.pgo_parse_json(text)? } catch {
+        jam_compiler.PgoParseError { message, offset } => {
+            fail BuildError { message: "invalid PGO profile '${opts.pgo_profile_path}' at byte $offset: $message" }
+        },
+    }
+    let digest = jam_compiler.pgo_profile_digest(profile)
+    (jam_compiler.PgoCompileOptions { profile: .Some(move profile) }, false, move digest)
+}
+
 pub fn compile_ll_to_jam(
     ll_text: str,
     out_path: str,
@@ -166,6 +242,8 @@ pub fn compile_ll_to_jam(
     mode: str,
     modules: u64,
     opt_level: u8 = JAM_OPT_O3,
+    pgo_capture: bool = false,
+    pgo_digest: str = "",
 ) -> BuildResult needs { JamRuntimeApi, std.sys.Fs } fails { BuildError } {
     if out_path.is_empty() || out_path.len() >= 512u64 || out_path.starts_with("-") || out_path.starts_with("@") || out_path.contains("\0") {
         fail BuildError { message: "unsafe output path '$out_path'" }
@@ -177,7 +255,7 @@ pub fn compile_ll_to_jam(
     // Content-addressed `.o` build cache under `.cache/jam-aot-obj/` (best-effort;
     // always runs `link_object_to_jam_image` + `verify_worker_artifact_bytes`).
     let cache_dir = ".cache/jam-aot-obj"
-    let cache_key = jam_compiler.compute_aot_obj_cache_key(ll_bytes, opt_level)
+    let cache_key = aot_obj_cache_key_with_pgo(ll_bytes, opt_level, pgo_capture, pgo_digest)
     let cache_path = "${cache_dir}/${cache_key}_O${opt_level}.o"
     let rc: i32 = -1
     if aot_try_read_cached_obj(cache_path) is .Some(obj_buf) {
@@ -255,13 +333,14 @@ pub fn compile_worker_source_with_options(
     source: str,
     opts: CompileOptions,
 ) -> BuildResult needs { QjsRuntime, JamRuntimeApi, std.sys.Fs } fails { BuildError } {
+    let (pgo_opts, pgo_capture, pgo_digest) = resolve_pgo_compile_options(opts)?
     let opt_cfg = jam_compiler.OptPipelineConfig {
         opt_level: opts.opt_level,
         disabled_passes: opts.disabled_passes.clone(),
         verify_each_pass: opts.verify_passes,
     }
     let (ll_text, _) = try {
-        jam_compiler.compile_source_to_llvm_ir_with_opts(virtual_path, source, opt_cfg)?
+        jam_compiler.compile_source_to_llvm_ir_with_pgo(virtual_path, source, opt_cfg, pgo_opts)?
     } catch {
         jam_ts.Unsupported { .. } => {
             fail BuildError { message: "compile unsupported syntax" }
@@ -270,7 +349,7 @@ pub fn compile_worker_source_with_options(
             fail BuildError { message: "compile failed: $message" }
         },
     }
-    compile_ll_to_jam(ll_text, opts.out_path, opts.keep_ll, "aot", 1, opts.opt_level)?
+    compile_ll_to_jam(ll_text, opts.out_path, opts.keep_ll, "aot", 1, opts.opt_level, pgo_capture, pgo_digest)?
 }
 
 /// Compile a single-file TypeScript/JavaScript worker source string to a verified
@@ -442,6 +521,8 @@ pub struct CompileOptions {
     pub opt_level: u8 = JAM_OPT_O3
     pub disabled_passes: Vec<str> = []
     pub verify_passes: bool = false
+    pub pgo_capture: bool = false
+    pub pgo_profile_path: str = ""
 }
 
 priv fn write_utf8_output(path: str, content: str) needs { std.sys.Fs } fails { BuildError } {
@@ -500,6 +581,7 @@ pub fn compile_worker_file_with_options(
     entry_path: str,
     opts: CompileOptions,
 ) -> BuildResult needs { QjsRuntime, JamRuntimeApi, std.sys.Fs } fails { BuildError, std.sys.IoError } {
+    let (pgo_opts, pgo_capture, pgo_digest) = resolve_pgo_compile_options(opts)?
     let norm_entry = std.path.normalize(entry_path)
     let r_opts = jam_compiler.ResolveOptions {
         workspace_root: opts.workspace_root.clone(),
@@ -513,6 +595,11 @@ pub fn compile_worker_file_with_options(
     }
     audit_workspace_manifests(graph_entry, vfs)?
 
+    let opt_cfg = jam_compiler.OptPipelineConfig {
+        opt_level: opts.opt_level,
+        disabled_passes: opts.disabled_passes.clone(),
+        verify_each_pass: opts.verify_passes,
+    }
     let non_pkg_count: u64 = 0
     for path in vfs.files.keys() {
         if path != "package.json" && !path.ends_with("/package.json") && !path.ends_with("/tsconfig.json") && path != "tsconfig.json" {
@@ -523,16 +610,21 @@ pub fn compile_worker_file_with_options(
         && (norm_entry.ends_with(".ts") || norm_entry.ends_with(".tsx"))
     {
         if vfs.files.lookup(graph_entry) is .Some(source) {
-            return compile_worker_source_with_options(graph_entry, source, opts)?
+            let (ll_text, _) = try {
+                jam_compiler.compile_source_to_llvm_ir_with_pgo(graph_entry, source, opt_cfg, pgo_opts)?
+            } catch {
+                jam_ts.Unsupported { .. } => {
+                    fail BuildError { message: "compile unsupported syntax" }
+                },
+                jam_compiler.LowerError { message, .. } => {
+                    fail BuildError { message: "compile failed: $message" }
+                },
+            }
+            return compile_ll_to_jam(ll_text, opts.out_path, opts.keep_ll, "aot", 1, opts.opt_level, pgo_capture, pgo_digest)?
         }
     }
-    let opt_cfg = jam_compiler.OptPipelineConfig {
-        opt_level: opts.opt_level,
-        disabled_passes: opts.disabled_passes.clone(),
-        verify_each_pass: opts.verify_passes,
-    }
     let (ll_text, _, mod_count) = try {
-        jam_compiler.compile_vfs_to_llvm_ir_with_opts(vfs, graph_entry, opt_cfg)?
+        jam_compiler.compile_vfs_to_llvm_ir_with_pgo(vfs, graph_entry, opt_cfg, pgo_opts)?
     } catch {
         jam_ts.Unsupported { .. } => {
             fail BuildError { message: "compile unsupported syntax" }
@@ -544,7 +636,7 @@ pub fn compile_worker_file_with_options(
             fail BuildError { message: "module graph failed: $message" }
         },
     }
-    compile_ll_to_jam(ll_text, opts.out_path, opts.keep_ll, "aot", mod_count, opts.opt_level)?
+    compile_ll_to_jam(ll_text, opts.out_path, opts.keep_ll, "aot", mod_count, opts.opt_level, pgo_capture, pgo_digest)?
 }
 
 /// Compile a TypeScript/JavaScript worker entry file on disk (single-file pure AOT
