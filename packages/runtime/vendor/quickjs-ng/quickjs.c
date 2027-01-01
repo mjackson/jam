@@ -790,10 +790,13 @@ typedef struct JSStringSlice {
  *   word0 @0 (u32): len = bits 0..30 (& 0x7FFFFFFFu), is_wide_char = bit 31 (byte 3 mask 0x80)
  *   word1 @4 (u32): hash = bits 0..27, kind = bits 28..29 (byte 7 mask 0x30), atom_type = bits 30..31 (byte 7 mask 0xC0)
  * Jam never passes -DNDEBUG in packages/runtime/package.blood, so ENABLE_DUMPS is always on. */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "AOT inline JSString requires little-endian bitfield layout"
+#endif
 #ifdef ENABLE_DUMPS
 _Static_assert(sizeof(JSString) == 40, "JSString ABI layout lock (ENABLE_DUMPS)");
 #else
-_Static_assert(sizeof(JSString) == 24, "JSString ABI layout lock (!ENABLE_DUMPS)");
+#error "AOT inline JSString requires ENABLE_DUMPS (sizeof(JSString)==40)"
 #endif
 _Static_assert(offsetof(JSString, hash_next) == 8 &&
                offsetof(JSString, first_weak_ref) == 16 &&
@@ -11252,6 +11255,13 @@ JSValue JS_GetPropertyStr(JSContext *ctx, JSValueConst this_obj,
     return ret;
 }
 
+static inline bool js_aot_tracks_prop_mutation(JSContext *ctx, JSObject *p, JSAtom prop)
+{
+    return p->is_prototype ||
+           (prop == JS_ATOM_Math && JS_IsObject(ctx->global_obj) &&
+            p == JS_VALUE_GET_OBJ(ctx->global_obj));
+}
+
 /* Note: the property value is not initialized. Return NULL if memory
    error. */
 static JSProperty *add_property(JSContext *ctx,
@@ -11259,7 +11269,7 @@ static JSProperty *add_property(JSContext *ctx,
 {
     JSShape *sh, *new_sh;
 
-    if (unlikely(p->is_prototype)) {
+    if (unlikely(js_aot_tracks_prop_mutation(ctx, p, prop))) {
         js_aot_bump_proto_epoch(ctx->rt);
         /* track addition of small integer properties to
            Array.prototype and Object.prototype */
@@ -11406,7 +11416,7 @@ static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom)
                 sh->deleted_prop_count >= ((unsigned)sh->prop_count / 2)) {
                 compact_properties(ctx, p);
             }
-            if (unlikely(p->is_prototype))
+            if (unlikely(js_aot_tracks_prop_mutation(ctx, p, atom)))
                 js_aot_bump_proto_epoch(ctx->rt);
             return true;
         }
@@ -11702,7 +11712,7 @@ retry:
         if (likely((prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE |
                                   JS_PROP_LENGTH)) == JS_PROP_WRITABLE)) {
             /* fast case */
-            if (unlikely(p1->is_prototype))
+            if (unlikely(js_aot_tracks_prop_mutation(ctx, p1, prop)))
                 js_aot_bump_proto_epoch(ctx->rt);
             set_value(ctx, &pr->u.value, val);
             return true;
@@ -12407,7 +12417,7 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
                 if ((prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET) {
                     if (js_shape_prepare_update(ctx, p, &prs))
                         return -1;
-                    if (unlikely(p->is_prototype))
+                    if (unlikely(js_aot_tracks_prop_mutation(ctx, p, prop)))
                         js_aot_bump_proto_epoch(ctx->rt);
                     /* convert to getset */
                     if ((prs->flags & JS_PROP_TMASK) == JS_PROP_VARREF) {
@@ -12451,7 +12461,7 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
                     /* convert to data descriptor */
                     if (js_shape_prepare_update(ctx, p, &prs))
                         return -1;
-                    if (unlikely(p->is_prototype))
+                    if (unlikely(js_aot_tracks_prop_mutation(ctx, p, prop)))
                         js_aot_bump_proto_epoch(ctx->rt);
                     if (pr->u.getset.getter)
                         JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, pr->u.getset.getter));
@@ -12513,7 +12523,7 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
                                                      prs->flags & ~JS_PROP_WRITABLE))
                             return -1;
                     }
-                    if (unlikely(p->is_prototype))
+                    if (unlikely(js_aot_tracks_prop_mutation(ctx, p, prop)))
                         js_aot_bump_proto_epoch(ctx->rt);
                     return res;
                 } else {
@@ -12538,7 +12548,7 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
         if (js_update_property_flags(ctx, p, &prs,
                                      (prs->flags & ~mask) | (flags & mask)))
             return -1;
-        if (unlikely(p->is_prototype))
+        if (unlikely(js_aot_tracks_prop_mutation(ctx, p, prop)))
             js_aot_bump_proto_epoch(ctx->rt);
         return true;
     }
@@ -67782,12 +67792,18 @@ const uint16_t *JS_AotProtoEpochPtr(JSContext *ctx) {
 
 void JS_AotProtoEpochSeal(JSContext *ctx) {
     if (ctx && ctx->rt && ctx->std_array_prototype) {
-        /* Ensure primitive String.prototype mutations bump aot_proto_epoch even
-         * when no boxed `new String(...)` object was ever created. */
+        /* Ensure primitive String.prototype and Math mutations bump
+         * aot_proto_epoch even when no boxed `new String(...)` exists or
+         * Math is mutated through an alias / Object.defineProperty. */
         if (JS_IsObject(ctx->class_proto[JS_CLASS_STRING])) {
             JSObject *sp = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_STRING]);
             sp->is_prototype = true;
         }
+        JSValue math_obj = JS_GetPropertyStr(ctx, ctx->global_obj, "Math");
+        if (JS_IsObject(math_obj)) {
+            JS_VALUE_GET_OBJ(math_obj)->is_prototype = true;
+        }
+        JS_FreeValue(ctx, math_obj);
         ctx->rt->aot_proto_epoch = 1u;
     }
 }
