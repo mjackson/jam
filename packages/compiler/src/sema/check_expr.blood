@@ -45,6 +45,88 @@ priv fn sc_is_numeric_lit_expr(tree: jam_ts.SyntaxTree, node: jam_ts.NodeId) -> 
     false
 }
 
+/// Returns true when `node` is a guaranteed-numeric arithmetic expression
+/// (`-`, `*`, `/`, `%`, `**`, unary `+/-`, `Math.*` numeric intrinsic, or `+`
+/// whose checked operands are BOTH numeric — never `any`, `unknown`, or `str`).
+priv fn sc_is_numeric_arith_field_expr(
+    ctx: CheckCtx,
+    tree: jam_ts.SyntaxTree,
+    node: jam_ts.NodeId,
+    vb: NarrowBinding,
+) -> bool {
+    if !(vb.ty is .F64 | .I32) {
+        return false
+    }
+    let u = sc_unwrap_parens(tree, node)
+    let k = jam_ts.node_kind(tree, u)
+    if k == .BinaryExpression && jam_ts.node_child_count(tree, u) >= 3u64 {
+        let op_k = jam_ts.node_kind(tree, jam_ts.node_child(tree, u, 1u64))
+        let lhs = jam_ts.node_child(tree, u, 0u64)
+        let rhs = jam_ts.node_child(tree, u, 2u64)
+        let lb = ctx.db.expr_types.lookup(sema_key(ctx.mod_id, lhs.raw))
+        let rb = ctx.db.expr_types.lookup(sema_key(ctx.mod_id, rhs.raw))
+        if op_k is .MinusToken | .AsteriskToken | .SlashToken | .PercentToken | .AsteriskAsteriskToken {
+            if lb is .Some(l) && rb is .Some(r) {
+                return sc_is_numeric_ty(l.ty) && sc_is_numeric_ty(r.ty)
+            }
+            return false
+        }
+        // Soundness: `+` on unknown/any/string MUST NOT assume f64.
+        if op_k == .PlusToken {
+            if lb is .Some(l) && rb is .Some(r) {
+                return sc_is_numeric_ty(l.ty) && sc_is_numeric_ty(r.ty)
+            }
+            return false
+        }
+        return false
+    }
+    if k == .PrefixUnaryExpression && jam_ts.node_has_children(tree, u) {
+        let op = jam_ts.node_op(tree, u)
+        if op is .Minus | .Plus {
+            let inner = jam_ts.node_first_child(tree, u)
+            if ctx.db.expr_types.lookup(sema_key(ctx.mod_id, inner.raw)) is .Some(ib) {
+                return sc_is_numeric_ty(ib.ty)
+            }
+        }
+        return false
+    }
+    if k == .CallExpression {
+        if ctx.db.intrinsics.lookup(sema_key(ctx.mod_id, u.raw)) is .Some(iid) {
+            for desc in ctx.catalog.entries {
+                if desc.id == iid {
+                    return desc.qualified_name.starts_with("Math.") && sc_is_numeric_ty(vb.ty)
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn sc_lookup_call_param_sem(
+    ctx: CheckCtx,
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    callee: jam_ts.NodeId,
+    param_idx: u64,
+) -> Option<SemTypeId> {
+    if jam_ts.node_kind(tree, callee) != .Identifier {
+        return .None
+    }
+    let cname = jam_ts.node_spelling(text, tree, callee)
+    let cb_opt: Option<NarrowBinding> = match narrow_lookup(ctx.env, cname) {
+        .Some(b) => .Some(b),
+        .None => ctx.module_val_types.lookup(cname),
+    }
+    let cb = cb_opt ?? { return .None }
+    let cst = cb.sem_ty ?? { return .None }
+    if sem_type_get(ctx.type_table, cst) is .Func { sig } {
+        if param_idx < sig.params.len() {
+            return .Some(sig.params[param_idx].ty)
+        }
+    }
+    .None
+}
+
 priv fn sc_check_object_lit(
     mut ctx: CheckCtx,
     text: str,
@@ -80,6 +162,10 @@ priv fn sc_check_object_lit(
                         } else {
                             sc_binding_to_sem(vb)
                         }
+                    } else if (vb.ty is .I32 | .F64) && sc_contextual_prop_is_float(ctx.type_table, expected_sem, kname) {
+                        SEM_TY_F64
+                    } else if sc_is_numeric_arith_field_expr(ctx, tree, val_node, vb) {
+                        SEM_TY_F64
                     } else {
                         SEM_TY_ANY
                     }
@@ -96,9 +182,16 @@ priv fn sc_check_object_lit(
                 let vb = sc_check_expr(mut ctx, text, tree, bindings, kn)
                 let kname = jam_ts.node_spelling(text, tree, kn)
                 if vb.prov != .Proven { all_proven = false }
+                let sprop_ty = if vb.prov == .Proven {
+                    sc_binding_to_sem(vb)
+                } else if (vb.ty is .I32 | .F64) && sc_contextual_prop_is_float(ctx.type_table, expected_sem, kname) {
+                    SEM_TY_F64
+                } else {
+                    SEM_TY_ANY
+                }
                 props.push(SemProp {
                     name: move kname,
-                    ty: if vb.prov == .Proven { sc_binding_to_sem(vb) } else { SEM_TY_ANY },
+                    ty: sprop_ty,
                     optional: false,
                     readonly: false,
                 })
@@ -351,11 +444,19 @@ priv fn sc_check_call_expr(
     let callee = sc_unwrap_parens(tree, jam_ts.node_child(tree, node, 0u64))
     let ck = jam_ts.node_kind(tree, callee)
 
-    // Check argument expressions first (evaluating left-to-right).
+    // Check argument expressions first (evaluating left-to-right), passing
+    // contextual parameter types to object-literal arguments when known.
     for i in 1..cc {
         let arg = jam_ts.node_child(tree, node, i)
         if jam_ts.node_kind(tree, arg) == .SpreadElement && jam_ts.node_has_children(tree, arg) {
             let _ = sc_check_expr(mut ctx, text, tree, bindings, jam_ts.node_first_child(tree, arg))
+        } else if jam_ts.node_kind(tree, sc_unwrap_parens(tree, arg)) == .ObjectLiteralExpression {
+            let param_sem = sc_lookup_call_param_sem(ctx, text, tree, callee, i - 1u64)
+            let ua = sc_unwrap_parens(tree, arg)
+            let ob = sc_check_object_lit(mut ctx, text, tree, bindings, ua, param_sem)
+            if ua.raw != arg.raw {
+                let _ = sc_record_expr(mut ctx, arg, ob)
+            }
         } else {
             let _ = sc_check_expr(mut ctx, text, tree, bindings, arg)
         }
@@ -634,6 +735,8 @@ priv fn sc_check_binary_expr(
                     .Hinted
                 }
                 NarrowBinding { ty: .Str, prov, sem_ty: .Some(SEM_TY_STRING) }
+            } else if op_k == .PlusEqualsToken && sc_is_numeric_ty(prev_lhs_b.ty) && sc_is_numeric_ty(rb.ty) {
+                NarrowBinding { ty: .F64, prov: .Hinted, sem_ty: .Some(SEM_TY_F64) }
             } else {
                 sc_dyn_binding()
             }

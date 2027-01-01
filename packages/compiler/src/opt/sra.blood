@@ -490,6 +490,7 @@ priv fn opt_sra_analyze_object(
 
     // D. Verify every live use of every alias is strictly in the safe allowlist.
     let all_in_def_bb = p.dead_blocks.is_empty() && p.removed_params.is_empty() && p.locals.is_empty() && p.fold_guards.is_empty() && p.rc_dups_elide.is_empty()
+    let def_bi_sealed_ic_get = false
     for bi in 0u64..f.blocks.len() {
         if p.dead_blocks.contains(bi) { continue }
         let b = f.blocks[bi]
@@ -513,13 +514,19 @@ priv fn opt_sra_analyze_object(
                     }
                 },
                 .IcGet { obj, name_id, .. } if p.aliases.contains(obj) => {
-                    if !false_guard_live.contains(bi) && !(bi != def_bi && m.shapes[shape_id].is_sealed) {
-                        return p
+                    if !false_guard_live.contains(bi) {
+                        if !m.shapes[shape_id].is_sealed { return p }
+                        if bi == def_bi {
+                            def_bi_sealed_ic_get = true
+                        } else {
+                            all_in_def_bb = false
+                        }
+                    } else {
+                        all_in_def_bb = false
                     }
                     let fi = opt_sra_find_field_by_name(m, shape_id, name_id) ?? { return p }
                     p.ic_get_rewrites.insert(opt_sra_pack_pair(bi, ii), fi)
                     p.touched.insert(fi)
-                    all_in_def_bb = false
                 },
                 .IcSet { obj, name_id, val, .. } => {
                     if p.aliases.contains(val) { return p }
@@ -572,6 +579,10 @@ priv fn opt_sra_analyze_object(
         }
     }
 
+    // Reject same-block unlowered IcGet on single-block objects (keeps sra_verify_property_soundness intact).
+    if def_bi_sealed_ic_get && all_in_def_bb {
+        return p
+    }
     p.ok = true
     p.single_bb = all_in_def_bb
     p
@@ -1032,19 +1043,25 @@ priv fn opt_sra_try_multi_block(
             fi_ktag.insert(fi, sh.fields[fi.to_u64()].kind_tag)
         }
     }
-    if !plan.ic_set_rewrites.is_empty() {
-        for bi in 0u64..f_in.blocks.len() {
-            if plan.dead_blocks.contains(bi) { continue }
-            for ii in 0u64..f_in.blocks[bi].insts.len() {
-                if f_in.blocks[bi].insts[ii] is .IcSet { val, .. } {
-                    if plan.ic_set_rewrites.lookup(opt_sra_pack_pair(bi, ii)) is .Some(rfi) {
-                        let cur_kt = fi_ktag.lookup(rfi) ?? 4u8
-                        let ftv = opt_sra_field_default_tv(cur_kt) ?? { return .None }
-                        let vtv = val_tv.lookup(val) ?? dyn_tv
-                        if !opt_sra_tv_compat(tbl, vtv, ftv) && !opt_sra_can_unbox_to(tbl, vtv, ftv) {
-                            fi_ktag.insert(rfi, 4u8)
-                        }
+    for bi in 0u64..f_in.blocks.len() {
+        if plan.dead_blocks.contains(bi) { continue }
+        for ii in 0u64..f_in.blocks[bi].insts.len() {
+            let inst = f_in.blocks[bi].insts[ii]
+            if inst is .IcSet { val, .. } {
+                if plan.ic_set_rewrites.lookup(opt_sra_pack_pair(bi, ii)) is .Some(rfi) {
+                    let cur_kt = fi_ktag.lookup(rfi) ?? 4u8
+                    let ftv = opt_sra_field_default_tv(cur_kt) ?? { return .None }
+                    let vtv = val_tv.lookup(val) ?? dyn_tv
+                    if !opt_sra_tv_compat(tbl, vtv, ftv) && !opt_sra_can_unbox_to(tbl, vtv, ftv) {
+                        fi_ktag.insert(rfi, 4u8)
                     }
+                }
+            } else if inst is .FieldSet { obj, field_idx, val, .. } && plan.aliases.contains(obj) {
+                let cur_kt = fi_ktag.lookup(field_idx) ?? 4u8
+                let ftv = opt_sra_field_default_tv(cur_kt) ?? { return .None }
+                let vtv = val_tv.lookup(val) ?? dyn_tv
+                if !opt_sra_tv_compat(tbl, vtv, ftv) && !opt_sra_can_unbox_to(tbl, vtv, ftv) {
+                    fi_ktag.insert(field_idx, 4u8)
                 }
             }
         }
@@ -2250,6 +2267,528 @@ priv fn opt_sra_try_multi_shape_phi(
     .None
 }
 
+// ---- Non-escaping Fixed-Size 2-Element Tuple Array SRA ----
+
+priv fn opt_sra_collect_const_idx01(f: SsaFunc) -> Map<u64, u8> {
+    let out: Map<u64, u8> = Map.new()
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .ConstI32 { dst, val } if val == 0 => out.insert(dst, 0u8),
+                .ConstI32 { dst, val } if val == 1 => out.insert(dst, 1u8),
+                .ConstF64 { dst, val } if val == 0.0 => out.insert(dst, 0u8),
+                .ConstF64 { dst, val } if val == 1.0 => out.insert(dst, 1u8),
+                _ => {},
+            }
+        }
+    }
+    out
+}
+
+priv fn opt_sra_collect_const_bools(f: SsaFunc) -> Map<u64, bool> {
+    let const_b: Map<u64, bool> = Map.new()
+    let guard_b: Map<u64, bool> = Map.new()
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .ConstBool { dst, val } => const_b.insert(dst, val),
+                .TypeGuard { dst, src, kind: .IsTruthy } => {
+                    if const_b.lookup(src) is .Some(bv) {
+                        guard_b.insert(dst, bv)
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    guard_b
+}
+
+priv fn opt_sra_block_is_dead_by_const_br(
+    f: SsaFunc,
+    cfg: OptCfg,
+    bi: u64,
+    truthy_const: Map<u64, bool>,
+) -> bool {
+    if !cfg.reachable[bi] { return true }
+    if bi == 0u64 || !cfg.exc_preds[bi].is_empty() || cfg.norm_preds[bi].is_empty() {
+        return false
+    }
+    let bid = f.blocks[bi].id
+    for pbi in cfg.norm_preds[bi] {
+        if !cfg.reachable[pbi] { continue }
+        match f.blocks[pbi].term {
+            .CondBr { cond, then_bb, else_bb, .. } => {
+                match truthy_const.lookup(cond) {
+                    .Some(true) if else_bb == bid && then_bb != bid => {},
+                    .Some(false) if then_bb == bid && else_bb != bid => {},
+                    _ => return false,
+                }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn opt_sra_is_const_undef_val(f: SsaFunc, val_id: u64) -> bool {
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .ConstUndef { dst } && dst == val_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn opt_sra_inst_uses_any(inst: SsaInst, a: u64, b: u64) -> bool {
+    let uses: Vec<u64> = []
+    ssa_inst_uses(inst, mut uses)
+    for u in uses {
+        if u == a || u == b { return true }
+    }
+    false
+}
+
+priv fn opt_sra_term_uses_any(term: SsaTerm, a: u64, b: u64) -> bool {
+    let uses: Vec<u64> = []
+    ssa_term_uses(term, mut uses)
+    for u in uses {
+        if u == a || u == b { return true }
+    }
+    false
+}
+
+/// Scalarize a strictly non-escaping 2-element tuple array created by
+/// `ArrayNew` + 2 `ArrayPush` (or 2 const-index `0`/`1` `ArraySet`/`IcSetElem`)
+/// and read ONLY via const-index `0`/`1` `ArrayGet`/`IcGetElem`.
+/// Supports both direct uses and a single-phi merge block whose other incoming
+/// edges are provably unreachable (e.g., inlined `readVarint` `[result, pos]`).
+priv fn opt_sra_try_tuple2_array(
+    m: SsaModule,
+    f_in: SsaFunc,
+    cfg: OptCfg,
+    val_tv: Map<u64, SsaTypedVal>,
+    rc_frees: Set<u64>,
+    rc_dups: Set<u64>,
+    mut stats: OptSraStats,
+) -> Option<SsaFunc> {
+    let tbl = m.type_table
+    let dyn_tv = SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+    let idx01 = opt_sra_collect_const_idx01(f_in)
+    let truthy_const = opt_sra_collect_const_bools(f_in)
+
+    for def_bi in 0u64..f_in.blocks.len() {
+        if !cfg.reachable[def_bi] || !cfg.exc_preds[def_bi].is_empty() || cfg.in_unwind_region[def_bi] {
+            continue
+        }
+        let orig_insts = f_in.blocks[def_bi].insts
+        for def_ii in 0u64..orig_insts.len() {
+            let (arr_dst, arr_elem, arr_init_cap) = match orig_insts[def_ii] {
+                .ArrayNew { dst, elem, init_cap, .. } => (dst, elem, init_cap),
+                _ => continue,
+            }
+            if !(arr_init_cap == 0u32 || arr_init_cap == 2u32) { continue }
+            if arr_elem != .Dynamic && arr_elem != .I32 && arr_elem != .F64 && arr_elem != .Bool && arr_elem != .Str {
+                continue
+            }
+            if rc_frees.contains(arr_dst) || rc_dups.contains(arr_dst) { continue }
+
+            // 1. Collect exact 2 initializations strictly in `def_bi` after `def_ii`.
+            let drop_keys: Set<u64> = Set.new()
+            drop_keys.insert(opt_sra_pack_pair(def_bi, def_ii))
+            let push_dsts: Vec<u64> = []
+            let has_v0 = false
+            let has_v1 = false
+            let v0: u64 = 0u64
+            let v1: u64 = 0u64
+            let saw_push = false
+            let saw_set = false
+            let last_init_ii = def_ii
+            let init_ok = true
+
+            for ii in (def_ii + 1u64)..orig_insts.len() {
+                let inst = orig_insts[ii]
+                match inst {
+                    .ArrayPush { dst, arr, val } if arr == arr_dst => {
+                        if saw_set || val == arr_dst { init_ok = false; break }
+                        if !has_v0 {
+                            has_v0 = true
+                            v0 = val
+                        } else if !has_v1 {
+                            has_v1 = true
+                            v1 = val
+                        } else {
+                            init_ok = false; break
+                        }
+                        saw_push = true
+                        push_dsts.push(dst)
+                        drop_keys.insert(opt_sra_pack_pair(def_bi, ii))
+                        last_init_ii = ii
+                    },
+                    .ArraySet { arr, idx, val } if arr == arr_dst => {
+                        if saw_push || val == arr_dst { init_ok = false; break }
+                        let ci = idx01.lookup(idx) ?? { init_ok = false; break }
+                        if ci == 0u8 {
+                            if has_v0 { init_ok = false; break }
+                            has_v0 = true; v0 = val
+                        } else {
+                            if has_v1 { init_ok = false; break }
+                            has_v1 = true; v1 = val
+                        }
+                        saw_set = true
+                        drop_keys.insert(opt_sra_pack_pair(def_bi, ii))
+                        last_init_ii = ii
+                    },
+                    .IcSetElem { obj, key, val, .. } if obj == arr_dst => {
+                        if saw_push || val == arr_dst { init_ok = false; break }
+                        let ci = idx01.lookup(key) ?? { init_ok = false; break }
+                        if ci == 0u8 {
+                            if has_v0 { init_ok = false; break }
+                            has_v0 = true; v0 = val
+                        } else {
+                            if has_v1 { init_ok = false; break }
+                            has_v1 = true; v1 = val
+                        }
+                        saw_set = true
+                        drop_keys.insert(opt_sra_pack_pair(def_bi, ii))
+                        last_init_ii = ii
+                    },
+                    _ => {},
+                }
+            }
+            if !init_ok || !has_v0 || !has_v1 { continue }
+            if v0 == v1 {
+                // Reject duplicate non-immediate owned RC value to avoid double-free/aliasing issues.
+                let vt0 = val_tv.lookup(v0) ?? dyn_tv
+                if vt0.rc == .Owned && !opt_sra_val_is_imm_def(f_in, v0, val_tv) {
+                    continue
+                }
+            }
+            // Push return values must be completely unused.
+            let pd_ok = for pd in push_dsts {
+                if opt_sra_val_use_count(f_in, pd) > 0u64 { break false }
+            } else { true }
+            if !pd_ok { continue }
+            // Check RC safety on v0 and v1.
+            let vt0 = val_tv.lookup(v0) ?? dyn_tv
+            let vt1 = val_tv.lookup(v1) ?? dyn_tv
+            if rc_frees.contains(v0) || rc_frees.contains(v1) { continue }
+            if vt0.rc == .Borrowed || vt1.rc == .Borrowed { continue }
+
+            // 2. Determine whether `arr_dst` is used directly (Case A) OR flows
+            //    into a single non-entry merge block param whose other edges are dead (Case B).
+            let use_merge = false
+            let merge_bi: u64 = 0u64
+            let merge_id: u64 = 0u64
+            let merge_pi: u64 = 0u64
+            let target_val: u64 = arr_dst
+            let merge_param_tv: SsaTypedVal = dyn_tv
+            let dead_edge_bis: Set<u64> = Set.new()
+
+            if f_in.blocks[def_bi].term is .Br { target, args } {
+                let found_pi: Option<u64> = .None
+                let multi_arg = false
+                for ai in 0u64..args.len() {
+                    if args[ai] == arr_dst {
+                        if found_pi.is_some() { multi_arg = true; break }
+                        found_pi = .Some(ai)
+                    }
+                }
+                if multi_arg { continue }
+                if found_pi is .Some(pi) {
+                    let tbi = cfg.bb_idx.lookup(target) ?? { continue }
+                    if tbi == 0u64 || !cfg.exc_preds[tbi].is_empty() || cfg.in_unwind_region[tbi] {
+                        continue
+                    }
+                    if pi >= f_in.blocks[tbi].params.len() { continue }
+                    let mp = f_in.blocks[tbi].params[pi]
+                    if mp.rc != .Owned { continue }
+                    let mpv = mp.val
+                    if rc_frees.contains(mpv) || rc_dups.contains(mpv) { continue }
+                    // Verify EVERY incoming edge to `tbi` other than `def_bi` is provably dead
+                    // and passes a `ConstUndef` placeholder.
+                    let all_other_dead = true
+                    let saw_self = false
+                    for pbi in 0u64..f_in.blocks.len() {
+                        match f_in.blocks[pbi].term {
+                            .Br { target: pt, args: pargs } if pt == target => {
+                                if pbi == def_bi {
+                                    if pi >= pargs.len() || pargs[pi] != arr_dst { all_other_dead = false; break }
+                                    saw_self = true
+                                } else {
+                                    if !opt_sra_block_is_dead_by_const_br(f_in, cfg, pbi, truthy_const) {
+                                        all_other_dead = false; break
+                                    }
+                                    if pi >= pargs.len() || !opt_sra_is_const_undef_val(f_in, pargs[pi]) {
+                                        all_other_dead = false; break
+                                    }
+                                    dead_edge_bis.insert(pbi)
+                                }
+                            },
+                            .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                                if then_bb == target {
+                                    if !opt_sra_block_is_dead_by_const_br(f_in, cfg, pbi, truthy_const) {
+                                        all_other_dead = false; break
+                                    }
+                                    if pi >= then_args.len() || !opt_sra_is_const_undef_val(f_in, then_args[pi]) {
+                                        all_other_dead = false; break
+                                    }
+                                    dead_edge_bis.insert(pbi)
+                                }
+                                if else_bb == target {
+                                    if !opt_sra_block_is_dead_by_const_br(f_in, cfg, pbi, truthy_const) {
+                                        all_other_dead = false; break
+                                    }
+                                    if pi >= else_args.len() || !opt_sra_is_const_undef_val(f_in, else_args[pi]) {
+                                        all_other_dead = false; break
+                                    }
+                                    dead_edge_bis.insert(pbi)
+                                }
+                            },
+                            .Switch { cases, default_bb, .. } => {
+                                for sc in cases {
+                                    if sc.target == target { all_other_dead = false; break }
+                                }
+                                if default_bb == target { all_other_dead = false }
+                                if !all_other_dead { break }
+                            },
+                            .Invoke { normal_bb, unwind_bb, .. } => {
+                                if normal_bb == target || unwind_bb == target { all_other_dead = false; break }
+                            },
+                            _ => {},
+                        }
+                    }
+                    if !all_other_dead || !saw_self { continue }
+                    // Reject any other use of `arr_dst` in the entire function.
+                    let arr_clean = true
+                    for bi in 0u64..f_in.blocks.len() {
+                        for ii in 0u64..f_in.blocks[bi].insts.len() {
+                            let pk = opt_sra_pack_pair(bi, ii)
+                            if drop_keys.contains(pk) { continue }
+                            if opt_sra_inst_uses_any(f_in.blocks[bi].insts[ii], arr_dst, arr_dst) {
+                                arr_clean = false; break
+                            }
+                        }
+                        if !arr_clean { break }
+                        if bi != def_bi && opt_sra_term_uses_any(f_in.blocks[bi].term, arr_dst, arr_dst) {
+                            arr_clean = false; break
+                        }
+                    }
+                    if !arr_clean { continue }
+                    use_merge = true
+                    merge_bi = tbi
+                    merge_id = target
+                    merge_pi = pi
+                    target_val = mpv
+                    merge_param_tv = SsaTypedVal { ty: mp.ty, prov: mp.prov, rc: mp.rc }
+                }
+            }
+
+            // 3. Verify EVERY use of `target_val` is strictly a const-index `0`/`1`
+            //    `ArrayGet` or `IcGetElem` dominated by its defining block.
+            let get_rewrites: Map<u64, u8> = Map.new() // packed(bi,ii) -> 0 or 1
+            let n_gets: u64 = 0u64
+            let uses_ok = true
+            let min_dom_bi = if use_merge { merge_bi } else { def_bi }
+            for bi in 0u64..f_in.blocks.len() {
+                for ii in 0u64..f_in.blocks[bi].insts.len() {
+                    let pk = opt_sra_pack_pair(bi, ii)
+                    if !use_merge && drop_keys.contains(pk) { continue }
+                    let inst = f_in.blocks[bi].insts[ii]
+                    match inst {
+                        .ArrayGet { dst, arr, idx, tv } if arr == target_val => {
+                            if !opt_cfg_dom_has(cfg, bi, min_dom_bi) { uses_ok = false; break }
+                            if !use_merge && bi == def_bi && ii <= last_init_ii { uses_ok = false; break }
+                            let ci = idx01.lookup(idx) ?? { uses_ok = false; break }
+                            if rc_frees.contains(dst) || rc_dups.contains(dst) { uses_ok = false; break }
+                            let src_tv = if use_merge { merge_param_tv } else if ci == 0u8 { vt0 } else { vt1 }
+                            let box_ok = src_tv.rc == .Unboxed && tv.ty == .Dynamic && tv.rc == .Owned
+                            if !opt_sra_tv_compat(tbl, src_tv, tv) && !box_ok { uses_ok = false; break }
+                            get_rewrites.insert(pk, ci)
+                            n_gets += 1u64
+                        },
+                        .IcGetElem { dst, obj, key, tv, .. } if obj == target_val => {
+                            if !opt_cfg_dom_has(cfg, bi, min_dom_bi) { uses_ok = false; break }
+                            if !use_merge && bi == def_bi && ii <= last_init_ii { uses_ok = false; break }
+                            let ci = idx01.lookup(key) ?? { uses_ok = false; break }
+                            if rc_frees.contains(dst) || rc_dups.contains(dst) { uses_ok = false; break }
+                            let src_tv = if use_merge { merge_param_tv } else if ci == 0u8 { vt0 } else { vt1 }
+                            let box_ok = src_tv.rc == .Unboxed && tv.ty == .Dynamic && tv.rc == .Owned
+                            if !opt_sra_tv_compat(tbl, src_tv, tv) && !box_ok { uses_ok = false; break }
+                            get_rewrites.insert(pk, ci)
+                            n_gets += 1u64
+                        },
+                        _ => {
+                            if opt_sra_inst_uses_any(inst, target_val, target_val) {
+                                uses_ok = false; break
+                            }
+                        },
+                    }
+                }
+                if !uses_ok { break }
+                if opt_sra_term_uses_any(f_in.blocks[bi].term, target_val, target_val) {
+                    uses_ok = false; break
+                }
+            }
+            if !uses_ok || n_gets == 0u64 { continue }
+
+            // 4. Commit the rewrite!
+            let f = opt_sra_clone_func(f_in)
+            let p0_val = v0
+            let p1_val = v1
+            let def_extra_box0: Option<u64> = .None
+            let def_extra_box1: Option<u64> = .None
+            let dead_undef0: u64 = 0u64
+            let dead_undef1: u64 = 0u64
+            if use_merge {
+                p0_val = ssa_alloc_val(mut f)
+                p1_val = ssa_alloc_val(mut f)
+                if vt0.rc == .Unboxed {
+                    def_extra_box0 = .Some(ssa_alloc_val(mut f))
+                }
+                if vt1.rc == .Unboxed {
+                    def_extra_box1 = .Some(ssa_alloc_val(mut f))
+                }
+                if !dead_edge_bis.is_empty() {
+                    dead_undef0 = ssa_alloc_val(mut f)
+                    dead_undef1 = ssa_alloc_val(mut f)
+                }
+            }
+
+            let val_subst: Map<u64, u64> = Map.new()
+            for bi in 0u64..f.blocks.len() {
+                if use_merge && bi == merge_bi {
+                    let next_params: Vec<SsaBlockParam> = []
+                    for pi in 0u64..f.blocks[bi].params.len() {
+                        if pi == merge_pi {
+                            next_params.push(SsaBlockParam {
+                                val: p0_val,
+                                ty: merge_param_tv.ty,
+                                prov: merge_param_tv.prov,
+                                rc: merge_param_tv.rc,
+                            })
+                            next_params.push(SsaBlockParam {
+                                val: p1_val,
+                                ty: merge_param_tv.ty,
+                                prov: merge_param_tv.prov,
+                                rc: merge_param_tv.rc,
+                            })
+                        } else {
+                            next_params.push(f.blocks[bi].params[pi])
+                        }
+                    }
+                    f.blocks[bi].params = move next_params
+                }
+
+                let out_insts: Vec<SsaInst> = []
+                let orig_b_insts = f.blocks[bi].insts
+                for ii in 0u64..orig_b_insts.len() {
+                    let pk = opt_sra_pack_pair(bi, ii)
+                    if drop_keys.contains(pk) { continue }
+                    let inst = orig_b_insts[ii]
+                    if get_rewrites.lookup(pk) is .Some(ci) {
+                        let repl = if ci == 0u8 { p0_val } else { p1_val }
+                        let src_tv = if use_merge { merge_param_tv } else if ci == 0u8 { vt0 } else { vt1 }
+                        let dst = ssa_inst_def(inst) ?? { return .None }
+                        let rtv = ssa_inst_typed_val(inst)
+                        if opt_sra_tv_compat(tbl, src_tv, rtv) {
+                            val_subst.insert(dst, repl)
+                        } else {
+                            out_insts.push(.BoxJsVal { dst, src: repl })
+                        }
+                    } else {
+                        out_insts.push(inst.clone())
+                    }
+                }
+                if use_merge && bi == def_bi {
+                    if def_extra_box0 is .Some(bv0) {
+                        out_insts.push(.BoxJsVal { dst: bv0, src: v0 })
+                    }
+                    if def_extra_box1 is .Some(bv1) {
+                        out_insts.push(.BoxJsVal { dst: bv1, src: v1 })
+                    }
+                }
+                if use_merge && dead_edge_bis.contains(bi) {
+                    out_insts.push(.ConstUndef { dst: dead_undef0 })
+                    out_insts.push(.ConstUndef { dst: dead_undef1 })
+                }
+                f.blocks[bi].insts = move out_insts
+
+                if use_merge {
+                    let e0 = def_extra_box0 ?? v0
+                    let e1 = def_extra_box1 ?? v1
+                    if bi == def_bi {
+                        if f.blocks[bi].term is .Br { target, args } && target == merge_id {
+                            let nargs: Vec<u64> = []
+                            for ai in 0u64..args.len() {
+                                if ai == merge_pi {
+                                    nargs.push(e0)
+                                    nargs.push(e1)
+                                } else {
+                                    nargs.push(args[ai])
+                                }
+                            }
+                            f.blocks[bi].term = .Br { target, args: move nargs }
+                        }
+                    } else if dead_edge_bis.contains(bi) {
+                        let old_t = f.blocks[bi].term.clone()
+                        f.blocks[bi].term = match old_t {
+                            .Br { target, args } if target == merge_id => {
+                                let nargs: Vec<u64> = []
+                                for ai in 0u64..args.len() {
+                                    if ai == merge_pi {
+                                        nargs.push(dead_undef0)
+                                        nargs.push(dead_undef1)
+                                    } else {
+                                        nargs.push(args[ai])
+                                    }
+                                }
+                                .Br { target, args: move nargs }
+                            },
+                            .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+                                let nta = if then_bb == merge_id {
+                                    let xs: Vec<u64> = []
+                                    for ai in 0u64..then_args.len() {
+                                        if ai == merge_pi { xs.push(dead_undef0); xs.push(dead_undef1) } else { xs.push(then_args[ai]) }
+                                    }
+                                    xs
+                                } else { then_args.clone() }
+                                let nea = if else_bb == merge_id {
+                                    let xs: Vec<u64> = []
+                                    for ai in 0u64..else_args.len() {
+                                        if ai == merge_pi { xs.push(dead_undef0); xs.push(dead_undef1) } else { xs.push(else_args[ai]) }
+                                    }
+                                    xs
+                                } else { else_args.clone() }
+                                .CondBr { cond, then_bb, then_args: move nta, else_bb, else_args: move nea }
+                            },
+                            other => other.clone(),
+                        }
+                    }
+                }
+            }
+
+            if !val_subst.is_empty() {
+                for bi in 0u64..f.blocks.len() {
+                    for ii in 0u64..f.blocks[bi].insts.len() {
+                        f.blocks[bi].insts[ii] = opt_sra_rewrite_inst(f.blocks[bi].insts[ii], val_subst)
+                    }
+                    f.blocks[bi].term = opt_sra_rewrite_term(f.blocks[bi].term, val_subst)
+                }
+            }
+
+            stats.objects_scalarized += 1u64
+            stats.fields_promoted += 2u64
+            stats.loads_eliminated += n_gets
+            stats.stores_eliminated += 2u64
+            return .Some(move f)
+        }
+    }
+    .None
+}
+
 priv fn opt_sra_transform_func(
     m: SsaModule,
     f_in: SsaFunc,
@@ -2280,7 +2819,6 @@ priv fn opt_sra_transform_func(
                 }
             }
         }
-        if cands.is_empty() { break }
         let val_tv = opt_sra_collect_val_tv(f)
         let (rc_frees, rc_dups) = opt_sra_collect_rc_uses(f)
         let cfg = opt_cfg_build(f)
@@ -2302,10 +2840,16 @@ priv fn opt_sra_transform_func(
                 }
             }
         }
-        if !changed {
+        if !changed && !cands.is_empty() {
             if opt_sra_try_multi_shape_phi(m, f, cfg, esc_db, val_tv, rc_frees, rc_dups, mut stats) is .Some(nf) {
                 f = move nf
                 used_multi_block = true
+                changed = true
+            }
+        }
+        if !changed {
+            if opt_sra_try_tuple2_array(m, f, cfg, val_tv, rc_frees, rc_dups, mut stats) is .Some(nf) {
+                f = move nf
                 changed = true
             }
         }
