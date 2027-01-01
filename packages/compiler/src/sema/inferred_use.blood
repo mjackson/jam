@@ -357,15 +357,19 @@ priv fn iu_collect_untyped_locals(
     }
 }
 
+/// Scan a function body for conservative hazards (`delete`, computed writes,
+/// `Object.defineProperty`/`defineProperties`/`setPrototypeOf`/`assign`, `Reflect.*`,
+/// and `eval`) plus local variable reassignments. Stops at nested function/constructor scopes.
 priv fn iu_scan_hazards_and_assigns(
     text: str,
     tree: jam_ts.SyntaxTree,
     node: jam_ts.NodeId,
     mut poisoned_params: Set<str>,
     mut reassigned_vars: Set<str>,
+    mut has_eval: bool,
 ) {
     let nk = jam_ts.node_kind(tree, node)
-    if nk is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration {
+    if nk is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration | .Constructor {
         return
     }
     if nk == .DeleteExpression && jam_ts.node_has_children(tree, node) {
@@ -377,17 +381,25 @@ priv fn iu_scan_hazards_and_assigns(
                 poisoned_params.insert(jam_ts.node_spelling(text, tree, obj))
             }
         }
-    } else if nk == .CallExpression && jam_ts.node_child_count(tree, node) >= 2u64 {
+    } else if nk == .CallExpression && jam_ts.node_has_children(tree, node) {
         let cal = iu_unwrap_parens(tree, jam_ts.node_child(tree, node, 0u64))
-        if jam_ts.node_kind(tree, cal) == .PropertyAccessExpression && jam_ts.node_child_count(tree, cal) >= 2u64 {
+        let ck = jam_ts.node_kind(tree, cal)
+        if ck == .Identifier && jam_ts.node_spelling(text, tree, cal) == "eval" {
+            has_eval = true
+        } else if ck == .PropertyAccessExpression && jam_ts.node_child_count(tree, cal) >= 2u64 {
             let obj = iu_unwrap_parens(tree, jam_ts.node_child(tree, cal, 0u64))
             let prop_n = jam_ts.node_child(tree, cal, jam_ts.node_child_count(tree, cal) - 1u64)
-            if jam_ts.node_kind(tree, obj) == .Identifier && jam_ts.node_spelling(text, tree, obj) == "Object" {
+            if jam_ts.node_kind(tree, obj) == .Identifier {
+                let onm = jam_ts.node_spelling(text, tree, obj)
                 let mn = jam_ts.node_spelling(text, tree, prop_n)
-                if mn == "defineProperty" || mn == "defineProperties" || mn == "setPrototypeOf" {
+                let is_obj_mut = onm == "Object" && (mn == "defineProperty" || mn == "defineProperties" || mn == "setPrototypeOf" || mn == "assign")
+                let is_refl = onm == "Reflect"
+                if (is_obj_mut || is_refl) && jam_ts.node_child_count(tree, node) >= 2u64 {
                     let arg0 = iu_unwrap_parens(tree, jam_ts.node_child(tree, node, 1u64))
                     if jam_ts.node_kind(tree, arg0) == .Identifier {
                         poisoned_params.insert(jam_ts.node_spelling(text, tree, arg0))
+                    } else if is_refl {
+                        has_eval = true
                     }
                 }
             }
@@ -419,7 +431,7 @@ priv fn iu_scan_hazards_and_assigns(
         }
     }
     for ch in jam_ts.node_children(tree, node) {
-        iu_scan_hazards_and_assigns(text, tree, ch, mut poisoned_params, mut reassigned_vars)
+        iu_scan_hazards_and_assigns(text, tree, ch, mut poisoned_params, mut reassigned_vars, mut has_eval)
     }
 }
 
@@ -433,7 +445,7 @@ priv fn iu_collect_local_aliases(
     mut alias_to_chain: Map<str, (str, str)>,
 ) {
     let nk = jam_ts.node_kind(tree, node)
-    if nk is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration {
+    if nk is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration | .Constructor {
         return
     }
     if nk == .VariableDeclaration && jam_ts.node_child_count(tree, node) >= 2u64 {
@@ -515,7 +527,7 @@ priv fn iu_scan_body_uses(
     mut sub_recv_nodes: Map<str, Vec<u32>>,
 ) {
     let nk = jam_ts.node_kind(tree, node)
-    if nk is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration {
+    if nk is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration | .Constructor {
         return
     }
     if nk == .CallExpression && jam_ts.node_has_children(tree, node) {
@@ -846,8 +858,12 @@ priv fn iu_infer_fn_node(
 
     let poisoned_params: Set<str> = Set.new()
     let reassigned_vars: Set<str> = Set.new()
+    let has_eval = false
     for bn in body_nodes {
-        iu_scan_hazards_and_assigns(text, tree, bn, mut poisoned_params, mut reassigned_vars)
+        iu_scan_hazards_and_assigns(text, tree, bn, mut poisoned_params, mut reassigned_vars, mut has_eval)
+    }
+    if has_eval {
+        return
     }
 
     // Include unannotated, un-reassigned locals & `for-of` loop vars in body use tracking
@@ -858,6 +874,35 @@ priv fn iu_infer_fn_node(
         iu_collect_untyped_locals(text, tree, bn, mut local_seen, mut local_names)
     }
 
+    // Collect local aliases (`const x = p`, `const x = p.a`, `const x = p.a.b`) against
+    // explicit params first so unannotated locals remain eligible as `alias_to_chain` targets.
+    let alias_to_root: Map<str, str> = Map.new()
+    let alias_to_chain: Map<str, (str, str)> = Map.new()
+    let alias_roots: Set<str> = Set.new()
+    for (_, pnm) in params {
+        if !poisoned_params.contains(pnm) {
+            alias_roots.insert(pnm.clone())
+        }
+    }
+    for bn in body_nodes {
+        iu_collect_local_aliases(text, tree, bn, alias_roots, reassigned_vars, mut alias_to_root, mut alias_to_chain)
+    }
+    // Propagate alias poisoning back to root bindings (`const x = p; delete x.k;`).
+    for anm in alias_to_root.keys() {
+        if poisoned_params.contains(anm) {
+            if alias_to_root.lookup(anm) is .Some(root) {
+                poisoned_params.insert(root.clone())
+            }
+        }
+    }
+    for anm in alias_to_chain.keys() {
+        if poisoned_params.contains(anm) {
+            if alias_to_chain.lookup(anm) is .Some((root_or_chain, _)) {
+                poisoned_params.insert(root_or_chain.clone())
+            }
+        }
+    }
+
     let safe_param_set: Set<str> = Set.new()
     for (_, pnm) in params {
         if !poisoned_params.contains(pnm) {
@@ -865,17 +910,15 @@ priv fn iu_infer_fn_node(
         }
     }
     for lnm in local_names {
-        if !poisoned_params.contains(lnm) && !reassigned_vars.contains(lnm) {
+        if !poisoned_params.contains(lnm)
+            && !reassigned_vars.contains(lnm)
+            && !alias_to_root.contains(lnm)
+            && !alias_to_chain.contains(lnm)
+        {
             safe_param_set.insert(lnm.clone())
         }
     }
-    if safe_param_set.is_empty() { return }
-
-    let alias_to_root: Map<str, str> = Map.new()
-    let alias_to_chain: Map<str, (str, str)> = Map.new()
-    for bn in body_nodes {
-        iu_collect_local_aliases(text, tree, bn, safe_param_set, reassigned_vars, mut alias_to_root, mut alias_to_chain)
-    }
+    if safe_param_set.is_empty() && alias_to_root.is_empty() && alias_to_chain.is_empty() { return }
 
     let uses: Map<str, InferredUseShape> = Map.new()
     let sub_uses: Map<str, InferredUseShape> = Map.new()
@@ -945,9 +988,33 @@ priv fn iu_infer_fn_node(
         }
         said.param_shapes.insert(move pkey, move sh)
     }
+    // Apply inferred open `.Hinted` shapes for chained local aliases (`const cfg = a.b.c; cfg.flag;`).
+    for anm in alias_to_chain.keys() {
+        if poisoned_params.contains(anm) || reassigned_vars.contains(anm) { continue }
+        if alias_to_chain.lookup(anm) is .Some((root_or_chain, field)) {
+            if poisoned_params.contains(root_or_chain) { continue }
+            let ck = iu_chain_key(root_or_chain, field)
+            if sub_uses.lookup(ck) is .Some(ssh) && !ssh.field_order.is_empty() && created < IU_MAX_SHAPES_PER_MOD {
+                let ckey = std.text.show(mod_id)
+                ckey.push(":")
+                ckey.push(fn_name)
+                ckey.push(":chain:")
+                ckey.push(ck)
+                if iu_plan_or_reuse_shape(mut planner, mut said, mut method_seen, ckey, ssh) is .Some(csid) {
+                    created += 1u64
+                    if sub_recv_nodes.lookup(ck) is .Some(nids) {
+                        for nid in nids {
+                            iu_record_hinted_shape(mut db, mut stats, mod_id, nid, csid)
+                        }
+                    }
+                }
+            }
+        }
+    }
     // Apply inferred open `.Hinted` shapes for untyped local & `for-of` bindings.
     for lnm in local_names {
         if poisoned_params.contains(lnm) || reassigned_vars.contains(lnm) { continue }
+        if alias_to_root.contains(lnm) || alias_to_chain.contains(lnm) { continue }
         let sh = uses.lookup(lnm) ?? { continue }
         if sh.field_order.is_empty() { continue }
         let lkey = std.text.show(mod_id)
@@ -1096,6 +1163,50 @@ priv fn iu_collect_esm_export_names(
     }
 }
 
+/// Recursively collect binding identifiers from an identifier or destructuring pattern
+/// (`{ a, b: c }`, `[x, ...rest]`) matching any tracked namespace name in `ns_shapes`.
+priv fn iu_collect_pattern_shadows(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    pat: jam_ts.NodeId,
+    ns_shapes: Map<str, u64>,
+    mut out: Set<str>,
+) {
+    let pk = jam_ts.node_kind(tree, pat)
+    if pk == .Identifier {
+        let nm = jam_ts.node_spelling(text, tree, pat)
+        if ns_shapes.contains(nm) {
+            let _ = out.insert(move nm)
+        }
+    } else if pk == .BindingElement {
+        let cc = jam_ts.node_child_count(tree, pat)
+        if cc == 0u64 { return }
+        let has_colon = jam_ts.node_op(tree, pat) == .Colon
+        let target_idx: u64 = if has_colon && cc >= 2u64 { 1u64 } else { 0u64 }
+        if target_idx < cc {
+            iu_collect_pattern_shadows(text, tree, jam_ts.node_child(tree, pat, target_idx), ns_shapes, mut out)
+        }
+    } else if pk is .ObjectBindingPattern | .ArrayBindingPattern {
+        for ch in jam_ts.node_children(tree, pat) {
+            iu_collect_pattern_shadows(text, tree, ch, ns_shapes, mut out)
+        }
+    }
+}
+
+priv fn iu_collect_var_list_shadows(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    list_node: jam_ts.NodeId,
+    ns_shapes: Map<str, u64>,
+    mut out: Set<str>,
+) {
+    for decl in jam_ts.node_children(tree, list_node) {
+        if jam_ts.node_kind(tree, decl) == .VariableDeclaration && jam_ts.node_has_children(tree, decl) {
+            iu_collect_pattern_shadows(text, tree, jam_ts.node_first_child(tree, decl), ns_shapes, mut out)
+        }
+    }
+}
+
 /// Annotate unshadowed `ns.prop` accesses on static `import * as ns from "./esm"`
 /// bindings with the module namespace's `.Hinted` open shape.
 priv fn iu_annotate_ns_uses(
@@ -1112,23 +1223,14 @@ priv fn iu_annotate_ns_uses(
     let next_shadowed = shadowed.clone()
     if nk == .Block {
         for stmt in jam_ts.node_children(tree, node) {
-            if jam_ts.node_kind(tree, stmt) == .VariableStatement {
+            let sk = jam_ts.node_kind(tree, stmt)
+            if sk == .VariableStatement {
                 for ch in jam_ts.node_children(tree, stmt) {
                     if jam_ts.node_kind(tree, ch) == .VariableDeclarationList {
-                        for decl in jam_ts.node_children(tree, ch) {
-                            if jam_ts.node_kind(tree, decl) == .VariableDeclaration && jam_ts.node_has_children(tree, decl) {
-                                let v0 = jam_ts.node_first_child(tree, decl)
-                                if jam_ts.node_kind(tree, v0) == .Identifier {
-                                    let vnm = jam_ts.node_spelling(text, tree, v0)
-                                    if ns_shapes.contains(vnm) {
-                                        next_shadowed.insert(move vnm)
-                                    }
-                                }
-                            }
-                        }
+                        iu_collect_var_list_shadows(text, tree, ch, ns_shapes, mut next_shadowed)
                     }
                 }
-            } else if jam_ts.node_kind(tree, stmt) is .FunctionDeclaration | .ClassDeclaration {
+            } else if sk is .FunctionDeclaration | .ClassDeclaration {
                 for ch in jam_ts.node_children(tree, stmt) {
                     if jam_ts.node_kind(tree, ch) == .Identifier {
                         let dnm = jam_ts.node_spelling(text, tree, ch)
@@ -1140,17 +1242,29 @@ priv fn iu_annotate_ns_uses(
                 }
             }
         }
+    } else if nk is .ForStatement | .ForOfStatement | .ForInStatement {
+        for ch in jam_ts.node_children(tree, node) {
+            if jam_ts.node_kind(tree, ch) == .VariableDeclarationList {
+                iu_collect_var_list_shadows(text, tree, ch, ns_shapes, mut next_shadowed)
+            }
+        }
+    } else if nk == .CatchClause {
+        for ch in jam_ts.node_children(tree, node) {
+            let ck = jam_ts.node_kind(tree, ch)
+            if ck == .VariableDeclaration && jam_ts.node_has_children(tree, ch) {
+                iu_collect_pattern_shadows(text, tree, jam_ts.node_first_child(tree, ch), ns_shapes, mut next_shadowed)
+            } else if ck is .Identifier | .ObjectBindingPattern | .ArrayBindingPattern {
+                iu_collect_pattern_shadows(text, tree, ch, ns_shapes, mut next_shadowed)
+            }
+        }
     } else if nk is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration | .Constructor {
         for ch in jam_ts.node_children(tree, node) {
-            if jam_ts.node_kind(tree, ch) == .Parameter {
-                if jam_ts.node_has_children(tree, ch) {
-                    let p0 = jam_ts.node_first_child(tree, ch)
-                    if jam_ts.node_kind(tree, p0) == .Identifier {
-                        let pnm = jam_ts.node_spelling(text, tree, p0)
-                        if ns_shapes.contains(pnm) {
-                            next_shadowed.insert(move pnm)
-                        }
-                    }
+            if jam_ts.node_kind(tree, ch) == .Parameter && jam_ts.node_has_children(tree, ch) {
+                let p0 = jam_ts.node_first_child(tree, ch)
+                if jam_ts.node_kind(tree, p0) == .DotDotDotToken && jam_ts.node_child_count(tree, ch) >= 2u64 {
+                    iu_collect_pattern_shadows(text, tree, jam_ts.node_child(tree, ch, 1u64), ns_shapes, mut next_shadowed)
+                } else {
+                    iu_collect_pattern_shadows(text, tree, p0, ns_shapes, mut next_shadowed)
                 }
             }
         }
