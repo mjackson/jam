@@ -784,6 +784,27 @@ typedef struct JSStringSlice {
     JSString *parent;
     uint32_t start; // in bytes, not characters
 } JSStringSlice;
+#if INTPTR_MAX == INT64_MAX
+/* Note: JSString has no u.str8/u.str16 union; payload sits at &p[1] (offset sizeof(JSString))
+ * when kind == JS_STRING_KIND_NORMAL (0). On little-endian:
+ *   word0 @0 (u32): len = bits 0..30 (& 0x7FFFFFFFu), is_wide_char = bit 31 (byte 3 mask 0x80)
+ *   word1 @4 (u32): hash = bits 0..27, kind = bits 28..29 (byte 7 mask 0x30), atom_type = bits 30..31 (byte 7 mask 0xC0)
+ * Jam never passes -DNDEBUG in packages/runtime/package.blood, so ENABLE_DUMPS is always on. */
+#ifdef ENABLE_DUMPS
+_Static_assert(sizeof(JSString) == 40, "JSString ABI layout lock (ENABLE_DUMPS)");
+#else
+_Static_assert(sizeof(JSString) == 24, "JSString ABI layout lock (!ENABLE_DUMPS)");
+#endif
+_Static_assert(offsetof(JSString, hash_next) == 8 &&
+               offsetof(JSString, first_weak_ref) == 16 &&
+               sizeof(JSStringSlice) == 16 &&
+               offsetof(JSStringSlice, parent) == 0 &&
+               offsetof(JSStringSlice, start) == 8 &&
+               JS_STRING_KIND_NORMAL == 0 &&
+               JS_STRING_KIND_SLICE == 1 &&
+               JS_STRING_KIND_INDIRECT == 2,
+               "JSString/JSStringSlice field layout lock");
+#endif
 
 struct JSStringRope {
     uint32_t len;
@@ -1034,6 +1055,23 @@ typedef struct JSTypedArray {
     uint32_t length; /* byte length in the array buffer */
     bool track_rab; /* auto-track length of backing array buffer */
 } JSTypedArray;
+#if INTPTR_MAX == INT64_MAX
+_Static_assert(sizeof(JSArrayBuffer) == 56 &&
+               offsetof(JSArrayBuffer, byte_length) == 0 &&
+               offsetof(JSArrayBuffer, max_byte_length) == 4 &&
+               offsetof(JSArrayBuffer, detached) == 8 &&
+               offsetof(JSArrayBuffer, immutable) == 9 &&
+               offsetof(JSArrayBuffer, shared) == 10 &&
+               offsetof(JSArrayBuffer, data) == 16,
+               "JSArrayBuffer ABI layout lock");
+_Static_assert(sizeof(JSTypedArray) == 48 &&
+               offsetof(JSTypedArray, obj) == 16 &&
+               offsetof(JSTypedArray, buffer) == 24 &&
+               offsetof(JSTypedArray, offset) == 32 &&
+               offsetof(JSTypedArray, length) == 36 &&
+               offsetof(JSTypedArray, track_rab) == 40,
+               "JSTypedArray ABI layout lock");
+#endif
 
 typedef struct JSAsyncFunctionState {
     JSValue this_val; /* 'this' generator argument */
@@ -1297,10 +1335,26 @@ _Static_assert(sizeof(JSObject) == 72 &&
                offsetof(JSObject, shape) == 24 &&
                offsetof(JSObject, prop) == 32 &&
                offsetof(JSObject, u.array.u1.size) == 48 &&
+               offsetof(JSObject, u.array.u1.typed_array) == 48 &&
                offsetof(JSObject, u.array.u.values) == 56 &&
+               offsetof(JSObject, u.array.u.ptr) == 56 &&
                offsetof(JSObject, u.array.count) == 64 &&
+               offsetof(JSObject, u.array_buffer) == 48 &&
                sizeof(JSProperty) == 16,
                "JSObject/JSProperty ABI layout lock");
+_Static_assert(JS_CLASS_ARRAY == 2 &&
+               JS_CLASS_ARRAY_BUFFER == 20 &&
+               JS_CLASS_UINT8C_ARRAY == 22 &&
+               JS_CLASS_INT8_ARRAY == 23 &&
+               JS_CLASS_UINT8_ARRAY == 24 &&
+               JS_CLASS_INT16_ARRAY == 25 &&
+               JS_CLASS_UINT16_ARRAY == 26 &&
+               JS_CLASS_INT32_ARRAY == 27 &&
+               JS_CLASS_UINT32_ARRAY == 28 &&
+               JS_CLASS_FLOAT32_ARRAY == 32 &&
+               JS_CLASS_FLOAT64_ARRAY == 33 &&
+               JS_CLASS_DATAVIEW == 34,
+               "JSObject TypedArray/ArrayBuffer class_id lock");
 #endif
 #define JS_INLINE_PROP_COUNT 4
 
@@ -67727,8 +67781,15 @@ const uint16_t *JS_AotProtoEpochPtr(JSContext *ctx) {
 }
 
 void JS_AotProtoEpochSeal(JSContext *ctx) {
-    if (ctx && ctx->rt && ctx->std_array_prototype)
+    if (ctx && ctx->rt && ctx->std_array_prototype) {
+        /* Ensure primitive String.prototype mutations bump aot_proto_epoch even
+         * when no boxed `new String(...)` object was ever created. */
+        if (JS_IsObject(ctx->class_proto[JS_CLASS_STRING])) {
+            JSObject *sp = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_STRING]);
+            sp->is_prototype = true;
+        }
         ctx->rt->aot_proto_epoch = 1u;
+    }
 }
 
 uintptr_t JS_AotStackLimit(JSContext *ctx) {
