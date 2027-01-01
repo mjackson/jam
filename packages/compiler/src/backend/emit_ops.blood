@@ -153,17 +153,215 @@ priv fn ssa_emit_ta_get_arm(
 }
 
 pub struct SsaTaHoistPlan {
-    /// Preheader block index -> list of `(ta_obj_val, class_id, needs_proto_epoch)` to snapshot.
-    pub pre_hoists: Map<u64, Vec<(u64, u16, bool)>>
-    /// Active hoisted `(ok_slot, dp_slot, ln_slot, class_id)` by `(block_idx -> obj_val -> info)`.
-    /// Stored flat as `block_idx -> Vec<(obj_val, class_id, ok_slot, dp_slot, ln_slot)>` for zero nesting overhead.
-    pub active_by_bb: Map<u64, Vec<(u64, u16, str, str, str)>>
-    /// Unique `(obj_val, class_id, ok_slot, dp_slot, ln_slot)` allocas to emit in `entry_allocas`.
+    /// Preheader block index -> list of `(ta_obj_val, class_id, needs_proto_epoch, min_len)` to snapshot.
+    /// `min_len > 0` folds `tah_ln >= min_len` into `ok_slot` so inner accesses skip per-element bounds checks.
+    pub pre_hoists: Map<u64, Vec<(u64, u16, bool, u32)>>
+    /// Active hoisted `(obj_val, class_id, ok_slot, dp_slot, ln_slot, bounds_hoisted)` by block index.
+    pub active_by_bb: Map<u64, Vec<(u64, u16, str, str, str, bool)>>
+    /// Unique `(ok_slot, dp_slot, ln_slot)` allocas to emit in `entry_allocas`.
     pub allocas: Vec<(str, str, str)>
+    /// Preheader block index -> `proto_epoch == 1` `i1` slots to snapshot for loop-invariant `Math.imul`.
+    pub math_ep_pre: Map<u64, Vec<str>>
+    /// Active `proto_epoch == 1` `i1` slot by block index for `Math.imul`.
+    pub math_ep_by_bb: Map<u64, str>
+    /// Unique `proto_epoch == 1` `i1` allocas to emit in `entry_allocas`.
+    pub math_ep_allocas: Vec<str>
 }
 
 priv fn ssa_ta_hoist_empty() -> SsaTaHoistPlan {
-    SsaTaHoistPlan { pre_hoists: Map.new(), active_by_bb: Map.new(), allocas: [] }
+    SsaTaHoistPlan {
+        pre_hoists: Map.new(),
+        active_by_bb: Map.new(),
+        allocas: [],
+        math_ep_pre: Map.new(),
+        math_ep_by_bb: Map.new(),
+        math_ep_allocas: [],
+    }
+}
+
+/// Sound upper bound (in `[0, 4096]`) for a non-negative proven `i32` SSA value inside a loop.
+priv fn ssa_ta_compute_loop_idx_max(
+    f: SsaFunc,
+    st: SsaEmitFnState,
+    loops: Vec<OptCfgLoop>,
+    lp_idx: u64,
+) -> Map<u64, u32> {
+    let const_i32: Map<u64, i32> = Map.new()
+    let val_max: Map<u64, u32> = Map.new()
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .ConstI32 { dst, val } {
+                const_i32.insert(dst, val)
+                if val >= 0 && val <= 4096 {
+                    val_max.insert(dst, val.to_u32())
+                }
+            }
+        }
+    }
+    let cur_hdr = loops[lp_idx].header_idx
+    // Seed canonical `for (let i = C; i < N; i += 1)` (or `<= N`) IVs for `lp_idx` and enclosing loops.
+    for li in 0u64..loops.len() {
+        let lp2 = loops[li]
+        if !lp2.is_reducible || (li != lp_idx && !lp2.body_set.contains(cur_hdr)) {
+            continue
+        }
+        let hb = f.blocks[lp2.header_idx]
+        let cond_src: Option<u64> = match hb.term {
+            .CondBr { cond, then_bb, .. } => {
+                let then_in = for bi2 in lp2.body_idxs {
+                    if f.blocks[bi2].id == then_bb { break true }
+                } else { false }
+                if !then_in { .None } else {
+                    let cs = cond
+                    for hi in hb.insts {
+                        if hi is .TypeGuard { dst, src, kind: .IsTruthy } && dst == cond {
+                            cs = src
+                            break
+                        }
+                    }
+                    .Some(cs)
+                }
+            },
+            _ => .None,
+        }
+        let cmp_v = cond_src ?? continue
+        let iv_opt: Option<(u64, u32)> = .None
+        for hi in hb.insts {
+            if hi is .BinOp { dst, op, lhs, rhs, .. } && dst == cmp_v && (op == .Lt || op == .Le) {
+                if const_i32.lookup(rhs) is .Some(bound) && bound >= 0 && bound <= 4096 {
+                    let mk = if op == .Lt {
+                        if bound == 0 { 0u32 } else { (bound - 1).to_u32() }
+                    } else {
+                        bound.to_u32()
+                    }
+                    iv_opt = .Some((lhs, mk))
+                }
+                break
+            }
+        }
+        let (iv_val, iv_hi) = iv_opt ?? continue
+        let param_idx_opt: Option<u64> = .None
+        for pi in 0u64..hb.params.len() {
+            if hb.params[pi].val == iv_val && hb.params[pi].prov == .Proven && hb.params[pi].ty == .I32 {
+                param_idx_opt = .Some(pi)
+                break
+            }
+        }
+        let pidx = param_idx_opt ?? continue
+        let ok_iv = true
+        let saw_edge = false
+        for pbi in 0u64..f.blocks.len() {
+            let pb = f.blocks[pbi]
+            let is_back = lp2.body_set.contains(pbi)
+            match pb.term {
+                .Br { target, args } if target == hb.id => {
+                    if pidx >= args.len() { ok_iv = false; break }
+                    saw_edge = true
+                    let av = args[pidx]
+                    if !is_back {
+                        if !(const_i32.lookup(av) is .Some(c0) && c0 >= 0 && c0 <= 4096) {
+                            ok_iv = false; break
+                        }
+                    } else {
+                        let step_ok = for bi_inst in pb.insts {
+                            if bi_inst is .BinOp { dst, op: .Add, lhs, rhs, tv } && dst == av && tv.prov == .Proven && tv.ty == .I32 {
+                                let l_ok = lhs == iv_val && const_i32.lookup(rhs) == .Some(1)
+                                let r_ok = rhs == iv_val && const_i32.lookup(lhs) == .Some(1)
+                                if l_ok || r_ok { break true }
+                            }
+                        } else { false }
+                        if !step_ok { ok_iv = false; break }
+                    }
+                },
+                .CondBr { then_bb, else_bb, .. } => {
+                    if then_bb == hb.id || else_bb == hb.id {
+                        ok_iv = false; break
+                    }
+                },
+                .Switch { cases, default_bb, .. } => {
+                    if default_bb == hb.id { ok_iv = false; break }
+                    for sc in cases {
+                        if sc.target == hb.id { ok_iv = false; break }
+                    }
+                    if !ok_iv { break }
+                },
+                _ => {},
+            }
+        }
+        if ok_iv && saw_edge {
+            val_max.insert(iv_val, iv_hi)
+        }
+    }
+    let prop_bbs: Vec<u64> = []
+    for li in 0u64..loops.len() {
+        let lp2 = loops[li]
+        if lp2.is_reducible && (li == lp_idx || lp2.body_set.contains(cur_hdr)) {
+            for bi2 in lp2.body_idxs {
+                prop_bbs.push(bi2)
+            }
+        }
+    }
+    for _it in 0..4 {
+        let chg = false
+        for bi in prop_bbs {
+            for inst in f.blocks[bi].insts {
+                match inst {
+                    .BinOp { dst, op, lhs, rhs, tv } if tv.prov == .Proven && tv.ty == .I32 => {
+                        if val_max.lookup(dst) is .Some(_) { continue }
+                        let nm: Option<u32> = match op {
+                            .BitAnd => {
+                                if const_i32.lookup(rhs) is .Some(m) && m >= 0 && m <= 4096 {
+                                    .Some(m.to_u32())
+                                } else if const_i32.lookup(lhs) is .Some(m) && m >= 0 && m <= 4096 {
+                                    .Some(m.to_u32())
+                                } else { .None }
+                            },
+                            .UShr => {
+                                if const_i32.lookup(rhs) is .Some(s) && s >= 20 && s <= 31 {
+                                    .Some(0xFFFFFFFFu32 >> s.to_u32())
+                                } else { .None }
+                            },
+                            .BitOr => {
+                                if const_i32.lookup(rhs) == .Some(0) {
+                                    val_max.lookup(lhs)
+                                } else if const_i32.lookup(lhs) == .Some(0) {
+                                    val_max.lookup(rhs)
+                                } else { .None }
+                            },
+                            .Add => {
+                                if val_max.lookup(lhs) is .Some(ml) && val_max.lookup(rhs) is .Some(mr) && ml + mr <= 4096u32 {
+                                    .Some(ml + mr)
+                                } else { .None }
+                            },
+                            .Mul => {
+                                if val_max.lookup(lhs) is .Some(ml) && val_max.lookup(rhs) is .Some(mr) {
+                                    let prod = ml.to_u64() * mr.to_u64()
+                                    if prod <= 4096u64 { .Some(prod.to_u32()) } else { .None }
+                                } else { .None }
+                            },
+                            _ => .None,
+                        }
+                        if nm is .Some(mk) {
+                            val_max.insert(dst, mk)
+                            chg = true
+                        }
+                    },
+                    .Narrow { dst, src, tv, .. } | .UnboxJsVal { dst, src, tv, .. } if tv.prov == .Proven && tv.ty == .I32 => {
+                        if !(val_max.lookup(dst) is .Some(_)) {
+                            if val_max.lookup(src) is .Some(ms) {
+                                val_max.insert(dst, ms)
+                                chg = true
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        if !chg { break }
+    }
+    let _ = st
+    move val_max
 }
 
 priv fn ssa_ta_val_is_non_obj(v: u64, val_tv: Map<u64, SsaTypedVal>, ta_elem_vals: Set<u64>) -> bool {
@@ -362,8 +560,9 @@ pub fn ssa_analyze_ta_hoists(f: SsaFunc, st: SsaEmitFnState) -> SsaTaHoistPlan {
     let plan = ssa_ta_hoist_empty()
     let obj_slots: Map<u64, (u16, str, str, str)> = Map.new()
     let hoisted_pre_seen: Map<u64, Set<u64>> = Map.new()
-    // Track `(obj, loop_idx, needs_epoch, needs_write)` for loops that already hoisted `obj`.
-    let hoisted_in_loops: Vec<(u64, u64, bool, bool)> = []
+    // Track `(obj, loop_idx, needs_epoch, needs_write, min_len)` for loops that already hoisted `obj`.
+    let hoisted_in_loops: Vec<(u64, u64, bool, bool, u32)> = []
+    let math_ep_loops: Vec<(u64, str)> = []
     for lpi in 0..loops.len() {
         let lp = loops[lpi]
         if !lp.is_reducible || !lp.has_outside_entry || !cfg.exc_preds[lp.header_idx].is_empty() {
@@ -486,24 +685,92 @@ pub fn ssa_analyze_ta_hoists(f: SsaFunc, st: SsaEmitFnState) -> SsaTaHoistPlan {
         }
         if !safe || cand_objs.is_empty() { continue }
 
+        let has_math_imul = false
+        for bi in lp.body_idxs {
+            for inst in f.blocks[bi].insts {
+                if inst is .IntrinsicCall { intrinsic_id, .. } {
+                    if st.intr_catalog is .Some(c) {
+                        if intrinsic_by_id(c, IntrinsicId { id: intrinsic_id }) is .Some(desc) {
+                            if desc.receiver == "Math" && desc.is_static && desc.method == "imul" {
+                                has_math_imul = true
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if has_math_imul { break }
+        }
+        if has_math_imul {
+            let outer_ep: Option<str> = for me in math_ep_loops {
+                if loops[me.0].body_set.contains(pre_bi) { break .Some(me.1.clone()) }
+            } else { .None }
+            let ep_slot = match outer_ep {
+                .Some(s) => s,
+                .None => {
+                    let s = ssa_ir_lbl_seq("%math_ep_", lpi)
+                    plan.math_ep_allocas.push(s.clone())
+                    let ml = plan.math_ep_pre.lookup(pre_bi) ?? []
+                    ml.push(s.clone())
+                    plan.math_ep_pre.insert(pre_bi, move ml)
+                    math_ep_loops.push((lpi, s.clone()))
+                    s
+                },
+            }
+            for bi in lp.body_idxs {
+                if !(plan.math_ep_by_bb.lookup(bi) is .Some(_)) {
+                    plan.math_ep_by_bb.insert(bi, ep_slot.clone())
+                }
+            }
+        }
+
+        let idx_max = ssa_ta_compute_loop_idx_max(f, st, loops, lpi)
         for co in cand_objs {
             let (obj, kc) = co
             let needs_write = write_objs.contains(obj)
+            let all_bounded = true
+            let saw_acc = false
+            let max_idx: u32 = 0u32
+            for bi in lp.body_idxs {
+                for inst in f.blocks[bi].insts {
+                    let key_opt: Option<u64> = match inst {
+                        .IcGetElem { obj: o, key, .. } if o == obj => .Some(key),
+                        .IcSetElem { obj: o, key, .. } if o == obj => .Some(key),
+                        _ => .None,
+                    }
+                    if key_opt is .Some(key) {
+                        saw_acc = true
+                        let is_i32 = match st.val_tv.lookup(key) {
+                            .Some(ktv) => ktv.prov == .Proven && ktv.ty == .I32,
+                            .None => false,
+                        }
+                        if is_i32 {
+                            if idx_max.lookup(key) is .Some(mk) && mk <= 4096u32 {
+                                if mk > max_idx { max_idx = mk }
+                            } else {
+                                all_bounded = false
+                            }
+                        } else {
+                            all_bounded = false
+                        }
+                    }
+                }
+            }
+            let min_len: u32 = if saw_acc && all_bounded { max_idx + 1u32 } else { 0u32 }
+            let bounds_ok = min_len > 0u32
             let (ok_slot, dp_slot, ln_slot) = match obj_slots.lookup(obj) {
                 .Some((_, os, ds, ls)) => (os, ds, ls),
                 .None => {
-                    let s_id = ssa_ir_u64_str(obj)
                     let os = ssa_ir_lbl_seq("%ta_hok_", obj)
                     let ds = ssa_ir_lbl_seq("%ta_hdp_", obj)
                     let ls = ssa_ir_lbl_seq("%ta_hln_", obj)
-                    let _ = s_id
                     obj_slots.insert(obj, (kc, os.clone(), ds.clone(), ls.clone()))
                     plan.allocas.push((os.clone(), ds.clone(), ls.clone()))
                     (os, ds, ls)
                 },
             }
             let covered_by_outer = for hl in hoisted_in_loops {
-                if hl.0 == obj && loops[hl.1].body_set.contains(pre_bi) && (!needs_epoch || hl.2) && (!needs_write || hl.3) {
+                if hl.0 == obj && loops[hl.1].body_set.contains(pre_bi) && (!needs_epoch || hl.2) && (!needs_write || hl.3) && (!bounds_ok || hl.4 >= min_len) {
                     break true
                 }
             } else { false }
@@ -513,16 +780,17 @@ pub fn ssa_analyze_ta_hoists(f: SsaFunc, st: SsaEmitFnState) -> SsaTaHoistPlan {
             let packed_kc = if needs_write { kc | 0x8000u16 } else { kc }
             if !covered_by_outer && pre_is_new {
                 let list = plan.pre_hoists.lookup(pre_bi) ?? []
-                list.push((obj, packed_kc, needs_epoch))
+                list.push((obj, packed_kc, needs_epoch, min_len))
                 plan.pre_hoists.insert(pre_bi, move list)
-                hoisted_in_loops.push((obj, lpi, needs_epoch, needs_write))
-            } else if !pre_is_new && (needs_epoch || needs_write) {
+                hoisted_in_loops.push((obj, lpi, needs_epoch, needs_write, min_len))
+            } else if !pre_is_new && (needs_epoch || needs_write || bounds_ok) {
                 let list = plan.pre_hoists.lookup(pre_bi) ?? []
                 for li in 0..list.len() {
                     if list[li].0 == obj {
                         let up_kc = if needs_write { list[li].1 | 0x8000u16 } else { list[li].1 }
                         let up_ep = list[li].2 || needs_epoch
-                        list[li] = (obj, up_kc, up_ep)
+                        let up_ml = if min_len > list[li].3 { min_len } else { list[li].3 }
+                        list[li] = (obj, up_kc, up_ep, up_ml)
                         break
                     }
                 }
@@ -530,12 +798,21 @@ pub fn ssa_analyze_ta_hoists(f: SsaFunc, st: SsaEmitFnState) -> SsaTaHoistPlan {
             }
             for bi in lp.body_idxs {
                 let blist = plan.active_by_bb.lookup(bi) ?? []
-                let already = for e in blist {
-                    if e.0 == obj { break true }
-                } else { false }
-                if !already {
-                    blist.push((obj, kc, ok_slot.clone(), dp_slot.clone(), ln_slot.clone()))
-                    plan.active_by_bb.insert(bi, move blist)
+                let found_idx: Option<u64> = .None
+                for ei in 0u64..blist.len() {
+                    if blist[ei].0 == obj { found_idx = .Some(ei); break }
+                }
+                match found_idx {
+                    .Some(ei) => {
+                        if bounds_ok && !blist[ei].5 {
+                            blist[ei] = (obj, kc, ok_slot.clone(), dp_slot.clone(), ln_slot.clone(), true)
+                            plan.active_by_bb.insert(bi, move blist)
+                        }
+                    },
+                    .None => {
+                        blist.push((obj, kc, ok_slot.clone(), dp_slot.clone(), ln_slot.clone(), bounds_ok))
+                        plan.active_by_bb.insert(bi, move blist)
+                    },
                 }
             }
         }
@@ -543,14 +820,40 @@ pub fn ssa_analyze_ta_hoists(f: SsaFunc, st: SsaEmitFnState) -> SsaTaHoistPlan {
     move plan
 }
 
+/// Emit hoisted `proto_epoch == 1` snapshot in a loop preheader for `Math.imul`.
+pub fn ssa_emit_math_epoch_preheader_hoist(mut out: str, mut st: SsaEmitFnState, ep_slot: str) {
+    let ep_ptr = if !st.proto_epoch_ptr.is_empty() {
+        st.proto_epoch_ptr.clone()
+    } else {
+        ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_PROTO_EPOCH_PTR, "ptr", 8u32)
+    }
+    let seq = st.tmp_seq; st.tmp_seq += 1
+    let c_l = ssa_ir_lbl_seq("mep_c_", seq)
+    let f_l = ssa_ir_lbl_seq("mep_f_", seq)
+    let j_l = ssa_ir_lbl_seq("mep_j_", seq)
+    ssa_ir_store(mut out, "i1", "false", ep_slot)
+    let nn = ssa_icmp_ne_ptr(mut out, mut st, "mep_nn", ep_ptr, "null")
+    ssa_ir_cond_br(mut out, nn, c_l, f_l)
+    ssa_ir_label(mut out, c_l); st.cur_lbl = c_l.clone()
+    let ev = ssa_ir_load(mut out, mut st, "mep_ev", "i16", ep_ptr)
+    let eq = ssa_icmp(mut out, mut st, "mep_eq", "eq", "i16", ev, "1")
+    ssa_ir_store(mut out, "i1", eq, ep_slot)
+    ssa_ir_br(mut out, j_l)
+    ssa_ir_label(mut out, f_l); st.cur_lbl = f_l.clone()
+    ssa_ir_br(mut out, j_l)
+    ssa_ir_label(mut out, j_l); st.cur_lbl = move j_l
+}
+
 /// Emit hoisted TypedArray `(ok, data_ptr, length)` + `is_detached == 0` guard in a loop preheader.
 /// Bit `0x8000` of `known_cid` requests the writable `is_immutable == 0` check for `IcSetElem`.
+/// When `min_len > 0`, folds `tah_ln >= min_len` into `ok_slot`.
 pub fn ssa_emit_ta_preheader_hoist(
     mut out: str,
     mut st: SsaEmitFnState,
     obj: u64,
     known_cid: u16,
     needs_proto_epoch: bool,
+    min_len: u32 = 0u32,
 ) {
     let needs_write = (known_cid & 0x8000u16) != 0u16
     let cid = known_cid & 0x7FFFu16
@@ -610,10 +913,16 @@ pub fn ssa_emit_ta_preheader_hoist(
     }
     ssa_ir_tmpl_seq(
         mut out,
-        "%tah_lp_~ = getelementptr inbounds i8, ptr %tah_p_~, i64 64\n%tah_ln_~ = load i32, ptr %tah_lp_~\nstore ptr %tah_dp_~, ptr `\nstore i32 %tah_ln_~, ptr ^\nstore i1 |, ptr ",
-        seq_s, dp_slot, ln_slot, valid_val,
+        "%tah_lp_~ = getelementptr inbounds i8, ptr %tah_p_~, i64 64\n%tah_ln_~ = load i32, ptr %tah_lp_~\nstore ptr %tah_dp_~, ptr `\nstore i32 %tah_ln_~, ptr ^\n",
+        seq_s, dp_slot, ln_slot, "",
     )
-    out.push(ok_slot); out.push("\n")
+    let ok_val = if min_len > 0u32 {
+        let ml_ok = ssa_icmp(mut out, mut st, "tah_ml", "uge", "i32", ssa_ir_lbl_seq("%tah_ln_", seq), ssa_ir_u32_str(min_len))
+        if valid_val == "true" { ml_ok } else { ssa_ir_and1(mut out, mut st, "tah_mo", ml_ok, valid_val) }
+    } else {
+        valid_val
+    }
+    ssa_ir_store(mut out, "i1", ok_val, ok_slot)
     ssa_ir_br(mut out, j_lbl)
     ssa_ir_label(mut out, f_lbl); st.cur_lbl = f_lbl.clone()
     ssa_ir_br(mut out, j_lbl)
@@ -630,7 +939,7 @@ priv fn ssa_emit_ta_invalidate_slots(mut out: str, ok_slot: str, inv_ok_slots: V
     }
 }
 
-/// Emit `ok_slot && idx < len_slot` guard for a hoisted TypedArray load/store.
+/// Emit `ok_slot` (and `idx < len_slot` unless `bounds_hoisted`) guard for a hoisted TypedArray load/store.
 /// Returns `Some((dp_v, i6))` with `cur_lbl` positioned at the fast-path block, or `None`
 /// if `key` is neither `i32` nor `double`.
 priv fn ssa_emit_ta_hoisted_idx_check(
@@ -643,13 +952,19 @@ priv fn ssa_emit_ta_hoisted_idx_check(
     pfx: str,
     seq: u64,
     m_lbl: str,
+    bounds_hoisted: bool,
 ) -> Option<(str, str)> {
     let kty = ssa_val_ty(st, key)
     let kn = ssa_ir_val_name(key)
     let seq_s = ssa_ir_u64_str(seq)
     let ok_v = ssa_ir_load(mut out, mut st, jc_cat2(pfx, "_ok"), "i1", ok_slot)
-    let ln_v = ssa_ir_load(mut out, mut st, jc_cat2(pfx, "_ln"), "i32", ln_slot)
-    let idx_v = if kty == "i32" {
+    let idx_v = if kty == "i32" && bounds_hoisted {
+        let f_lbl = ssa_ir_lbl_seq(jc_cat2(pfx, "_f_"), seq)
+        ssa_ir_cond_br(mut out, ok_v, f_lbl, m_lbl)
+        ssa_ir_label(mut out, f_lbl); st.cur_lbl = f_lbl.clone()
+        kn
+    } else if kty == "i32" {
+        let ln_v = ssa_ir_load(mut out, mut st, jc_cat2(pfx, "_ln"), "i32", ln_slot)
         let inb = ssa_icmp(mut out, mut st, jc_cat2(pfx, "_ib"), "ult", "i32", kn, ln_v)
         let go = ssa_ir_and1(mut out, mut st, jc_cat2(pfx, "_go"), ok_v, inb)
         let f_lbl = ssa_ir_lbl_seq(jc_cat2(pfx, "_f_"), seq)
@@ -657,6 +972,7 @@ priv fn ssa_emit_ta_hoisted_idx_check(
         ssa_ir_label(mut out, f_lbl); st.cur_lbl = f_lbl.clone()
         kn
     } else if kty == "double" {
+        let ln_v = ssa_ir_load(mut out, mut st, jc_cat2(pfx, "_ln"), "i32", ln_slot)
         let c_lbl = ssa_ir_lbl_seq(jc_cat2(pfx, "_c_"), seq)
         let f_lbl = ssa_ir_lbl_seq(jc_cat2(pfx, "_f_"), seq)
         ssa_ir_cond_br(mut out, ok_v, c_lbl, m_lbl)
@@ -693,12 +1009,13 @@ priv fn ssa_emit_ic_get_elem_hoisted(
     ok_slot: str,
     dp_slot: str,
     ln_slot: str,
+    bounds_hoisted: bool,
     inv_ok_slots: Vec<str>,
 ) {
     let seq = st.tmp_seq; st.tmp_seq += 1
     let m_lbl = ssa_ir_lbl_seq("thg_m_", seq)
     let j_lbl = ssa_ir_lbl_seq("thg_j_", seq)
-    let (dp_v, i6) = match ssa_emit_ta_hoisted_idx_check(mut out, mut st, key, ok_slot, dp_slot, ln_slot, "thg", seq, m_lbl) {
+    let (dp_v, i6) = match ssa_emit_ta_hoisted_idx_check(mut out, mut st, key, ok_slot, dp_slot, ln_slot, "thg", seq, m_lbl, bounds_hoisted) {
         .Some(pair) => pair,
         .None => {
             ssa_emit_ta_invalidate_slots(mut out, ok_slot, inv_ok_slots)
@@ -761,11 +1078,11 @@ priv fn ssa_emit_ic_get_elem_hoisted(
     }
 }
 
-priv fn ssa_emit_ic_get_elem(mut out: str, mut st: SsaEmitFnState, dst: u64, obj: u64, key: u64, tv: SsaTypedVal, hoisted_ta: Option<(u16, str, str, str)> = .None, inv_ok_slots: Vec<str> = []) {
+priv fn ssa_emit_ic_get_elem(mut out: str, mut st: SsaEmitFnState, dst: u64, obj: u64, key: u64, tv: SsaTypedVal, hoisted_ta: Option<(u16, str, str, str, bool)> = .None, inv_ok_slots: Vec<str> = []) {
     let dst_ty = ssa_record_dst(mut st, dst, tv)
     if st.rep == .NanBox64 {
-        if hoisted_ta is .Some((kc, os, ds, ls)) {
-            ssa_emit_ic_get_elem_hoisted(mut out, mut st, dst, obj, key, dst_ty, kc, os, ds, ls, inv_ok_slots)
+        if hoisted_ta is .Some((kc, os, ds, ls, bh)) {
+            ssa_emit_ic_get_elem_hoisted(mut out, mut st, dst, obj, key, dst_ty, kc, os, ds, ls, bh, inv_ok_slots)
             return
         }
     }
@@ -825,8 +1142,11 @@ priv fn ssa_emit_ic_get_elem(mut out: str, mut st: SsaEmitFnState, dst: u64, obj
             let dv = ssa_next_tmp(mut st, "ige_dv")
             ssa_ir_assign_t(mut out, dv, "call i64 @__jam_rc_dup(ptr %ctx, i64 ")
             out.push(rv); out.push(")\n")
+            st.cur_lbl = ok_lbl.clone()
+            ssa_emit_exc_check(mut out, mut st)
+            let ok_end = st.cur_lbl.clone()
             ssa_ir_br(mut out, j_lbl)
-            phi_arms.push((dv, ok_lbl))
+            phi_arms.push((dv, ok_end))
         }
         let ta_cids: [u16] = [24u16, 23u16, 25u16, 26u16, 27u16, 28u16, 32u16, 33u16]
         for tc in ta_cids {
@@ -961,6 +1281,7 @@ priv fn ssa_emit_ic_set_elem_hoisted(
     ok_slot: str,
     dp_slot: str,
     ln_slot: str,
+    bounds_hoisted: bool,
     inv_ok_slots: Vec<str>,
 ) {
     let seq = st.tmp_seq; st.tmp_seq += 1
@@ -969,7 +1290,7 @@ priv fn ssa_emit_ic_set_elem_hoisted(
     let j_lbl = ssa_ir_lbl_seq("ths_j_", seq)
     let vty = ssa_val_ty(st, val)
     let vn = ssa_ir_val_name(val)
-    let (dp_v, i6) = match ssa_emit_ta_hoisted_idx_check(mut out, mut st, key, ok_slot, dp_slot, ln_slot, "ths", seq, m_lbl) {
+    let (dp_v, i6) = match ssa_emit_ta_hoisted_idx_check(mut out, mut st, key, ok_slot, dp_slot, ln_slot, "ths", seq, m_lbl, bounds_hoisted) {
         .Some(pair) => pair,
         .None => {
             ssa_emit_ta_invalidate_slots(mut out, ok_slot, inv_ok_slots)
@@ -1037,11 +1358,11 @@ priv fn ssa_emit_ic_set_elem_hoisted(
     ssa_ir_label(mut out, j_lbl); st.cur_lbl = move j_lbl
 }
 
-priv fn ssa_emit_ic_set_elem(mut out: str, mut st: SsaEmitFnState, obj: u64, key: u64, val: u64, hoisted_ta: Option<(u16, str, str, str)> = .None, inv_ok_slots: Vec<str> = []) {
+priv fn ssa_emit_ic_set_elem(mut out: str, mut st: SsaEmitFnState, obj: u64, key: u64, val: u64, hoisted_ta: Option<(u16, str, str, str, bool)> = .None, inv_ok_slots: Vec<str> = []) {
     if st.rep == .NanBox64 {
-        if hoisted_ta is .Some((kc, os, ds, ls)) {
+        if hoisted_ta is .Some((kc, os, ds, ls, bh)) {
             if ssa_emit_ta_set_hoist_ok(kc) {
-                ssa_emit_ic_set_elem_hoisted(mut out, mut st, obj, key, val, kc, os, ds, ls, inv_ok_slots)
+                ssa_emit_ic_set_elem_hoisted(mut out, mut st, obj, key, val, kc, os, ds, ls, bh, inv_ok_slots)
                 return
             }
         }
@@ -1108,56 +1429,220 @@ priv fn ssa_emit_ic_set_elem(mut out: str, mut st: SsaEmitFnState, obj: u64, key
     ssa_ir_label(mut out, j_lbl); st.cur_lbl = move j_lbl
 }
 
-priv fn ssa_emit_array_push_arena(mut out: str, mut st: SsaEmitFnState, pfx: str, arr_p: str, val_boxed: str) -> str {
-    let slot = ssa_ir_alloca_align(mut out, mut st, pfx, "i64, align 8")
-    ssa_st_i64(mut out, val_boxed, slot)
-    let arena = ssa_load_arena(mut out, mut st)
-    let hfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_ARENA_ARRAY_PUSH)
-    let nl = ssa_next_tmp(mut st, pfx)
-    ssa_ir_tmpl_seq(mut out, "  ~ = call i64 `(ptr ^, ptr |", nl, hfn, arena, arr_p)
-    ssa_ir_t1(mut out, ", ptr `, i64 8, i64 8)\n", slot)
+priv fn ssa_arena_arr_elem(st: SsaEmitFnState, arr: u64) -> SsaArrayElem {
+    match st.val_tv.lookup(arr) {
+        .Some(tv) => match tv.ty {
+            .Array { elem } => if tv.prov == .Proven { elem } else { .Dynamic },
+            _ => .Dynamic,
+        },
+        .None => .Dynamic,
+    }
+}
+
+priv fn ssa_arena_arr_layout(elem: SsaArrayElem) -> (u64, str, str) {
+    // `(elem_byte_size, storage_llvm_ty, logical_llvm_ty)`
+    match elem {
+        .I32 => (4u64, "i32", "i32"),
+        .F64 => (8u64, "double", "double"),
+        .Bool => (1u64, "i8", "i1"),
+        .Str => (16u64, "{ ptr, i64 }", "{ ptr, i64 }"),
+        .Struct { .. } => (8u64, "ptr", "ptr"),
+        .Dynamic => (8u64, "i64", "i64"),
+    }
+}
+
+priv fn ssa_emit_array_push_arena_elem(
+    mut out: str,
+    mut st: SsaEmitFnState,
+    pfx: str,
+    arr_p: str,
+    elem: SsaArrayElem,
+    val_name: str,
+    val_ty: str,
+) -> str {
+    let (elem_sz, store_ty, log_ty) = ssa_arena_arr_layout(elem)
+    let lv = ssa_emit_coerce(mut out, mut st, val_name, val_ty, log_ty)
+    let sv = if elem == .Bool {
+        ssa_ir_cvt(mut out, mut st, jc_cat2(pfx, "_b8"), "zext i1", lv, "i8")
+    } else {
+        lv
+    }
+    let seq = st.tmp_seq; st.tmp_seq += 1
+    let chk_l = ssa_ir_lbl_seq(jc_cat2(pfx, "_ck_"), seq)
+    let grw_l = ssa_ir_lbl_seq(jc_cat2(pfx, "_gr_"), seq)
+    let rld_l = ssa_ir_lbl_seq(jc_cat2(pfx, "_rl_"), seq)
+    let st_l = ssa_ir_lbl_seq(jc_cat2(pfx, "_st_"), seq)
+    let oom_l = ssa_ir_lbl_seq(jc_cat2(pfx, "_om_"), seq)
+    let dn_l = ssa_ir_lbl_seq(jc_cat2(pfx, "_dn_"), seq)
+    let ann = ssa_icmp_ne_ptr(mut out, mut st, jc_cat2(pfx, "_nn"), arr_p, "null")
+    ssa_ir_cond_br(mut out, ann, chk_l, oom_l)
+    ssa_ir_label(mut out, chk_l); st.cur_lbl = chk_l.clone()
+    let dp = ssa_gep_field(mut out, mut st, jc_cat2(pfx, "_dp"), "%JamArray", arr_p, 0u32)
+    let d0 = ssa_ld_ptr(mut out, mut st, jc_cat2(pfx, "_d0"), dp)
+    let lp = ssa_gep_field(mut out, mut st, jc_cat2(pfx, "_lp"), "%JamArray", arr_p, 1u32)
+    let l0 = ssa_ld_i64(mut out, mut st, jc_cat2(pfx, "_l0"), lp)
+    let cp = ssa_gep_field(mut out, mut st, jc_cat2(pfx, "_cp"), "%JamArray", arr_p, 2u32)
+    let c0 = ssa_ld_i64(mut out, mut st, jc_cat2(pfx, "_c0"), cp)
+    let dnn = ssa_icmp_ne_ptr(mut out, mut st, jc_cat2(pfx, "_dn"), d0, "null")
+    let hcap = ssa_icmp(mut out, mut st, jc_cat2(pfx, "_hc"), "ult", "i64", l0, c0)
+    let fok = ssa_ir_and1(mut out, mut st, jc_cat2(pfx, "_fk"), dnn, hcap)
+    let fek = ssa_expect_i1(mut out, mut st, jc_cat2(pfx, "_fe"), fok, true)
+    ssa_ir_cond_br(mut out, fek, st_l, grw_l)
+    ssa_ir_label(mut out, grw_l); st.cur_lbl = grw_l.clone()
+    let gr = ssa_next_tmp(mut st, jc_cat2(pfx, "_gr"))
+    ssa_ir_tmpl_seq(mut out, "  ~ = call i1 @__jam_arena_arr_grow(ptr %ctx, ptr `, i64 ^)\n", gr, arr_p, ssa_ir_u64_str(elem_sz), "")
+    ssa_ir_cond_br(mut out, gr, rld_l, oom_l)
+    ssa_ir_label(mut out, rld_l); st.cur_lbl = rld_l.clone()
+    let d1 = ssa_ld_ptr(mut out, mut st, jc_cat2(pfx, "_d1"), dp)
+    ssa_ir_br(mut out, st_l)
+    ssa_ir_label(mut out, st_l); st.cur_lbl = st_l.clone()
+    let sd = ssa_ir_phi2_t(mut out, mut st, jc_cat2(pfx, "_sd"), "ptr", d0, chk_l, d1, rld_l)
+    let ep = ssa_next_tmp(mut st, jc_cat2(pfx, "_ep"))
+    if elem_sz == 16u64 {
+        let boff = ssa_ir_bop(mut out, mut st, jc_cat2(pfx, "_bo"), "mul i64", l0, "16")
+        ssa_ir_tmpl_seq(mut out, "  ~ = getelementptr inbounds i8, ptr `, i64 ^\n", ep, sd, boff, "")
+    } else {
+        ssa_ir_tmpl_seq(mut out, "  ~ = getelementptr inbounds `, ptr ^, i64 |\n", ep, store_ty, sd, l0)
+    }
+    ssa_ir_store(mut out, store_ty, sv, ep)
+    let nl = ssa_ir_bop(mut out, mut st, jc_cat2(pfx, "_nl"), "add i64", l0, "1")
+    ssa_ir_store(mut out, "i64", nl, lp)
+    ssa_ir_br(mut out, dn_l)
+    ssa_ir_label(mut out, oom_l); st.cur_lbl = oom_l.clone()
+    let tfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_THROW_ERROR)
+    ssa_ir_t1(mut out, "  call void `(ptr %ctx, ptr @.oom_msg, i64 13)\n", tfn)
+    ssa_emit_exc_check(mut out, mut st)
+    ssa_ir_p(mut out, "  unreachable\n")
+    ssa_ir_label(mut out, dn_l); st.cur_lbl = move dn_l
     nl
 }
 
 priv fn ssa_emit_array_get(mut out: str, mut st: SsaEmitFnState, dst: u64, arr: u64, idx: u64, tv: SsaTypedVal) {
     let dst_ty = ssa_record_dst(mut st, dst, tv)
+    let elem = ssa_arena_arr_elem(st, arr)
+    let (elem_sz, store_ty, log_ty) = ssa_arena_arr_layout(elem)
     let arr_p = ssa_coerce_val(mut out, mut st, arr, "ptr")
     let idx_i32 = ssa_coerce_val(mut out, mut st, idx, "i32")
     let seq = st.tmp_seq; st.tmp_seq += 1
     let seq_s = ssa_ir_u64_str(seq)
+    let hit_l = ssa_ir_lbl_seq("ag_hit_", seq)
+    let miss_l = ssa_ir_lbl_seq("ag_miss_", seq)
+    let join_l = ssa_ir_lbl_seq("ag_join_", seq)
     ssa_ir_tmpl_seq(
         mut out,
-        "%ag_i_~ = sext i32 ^ to i64\n%ag_ann_~ = icmp ne ptr `, null\nbr i1 %ag_ann_~, label %ag_chk_~, label %ag_miss_~\nag_chk_~:\n%ag_dp_~ = getelementptr inbounds %JamArray, ptr `, i32 0, i32 0\n%ag_d_~ = load ptr, ptr %ag_dp_~\n%ag_lp_~ = getelementptr inbounds %JamArray, ptr `, i32 0, i32 1\n%ag_l_~ = load i64, ptr %ag_lp_~\n%ag_dnn_~ = icmp ne ptr %ag_d_~, null\n%ag_ib_~ = icmp ult i64 %ag_i_~, %ag_l_~\n%ag_ok_~ = and i1 %ag_dnn_~, %ag_ib_~\nbr i1 %ag_ok_~, label %ag_hit_~, label %ag_miss_~\nag_hit_~:\n%ag_ep_~ = getelementptr inbounds i64, ptr %ag_d_~, i64 %ag_i_~\n%ag_v_~ = load i64, ptr %ag_ep_~\nbr label %ag_join_~\nag_miss_~:\nbr label %ag_join_~\nag_join_~:\n%ag_m_~ = phi i64 [ %ag_v_~, %ag_hit_~ ], [ |, %ag_miss_~ ]\n",
-        seq_s, arr_p, idx_i32, ssa_valrep_undef(st.rep),
+        "%ag_i_~ = sext i32 ^ to i64\n%ag_ann_~ = icmp ne ptr `, null\nbr i1 %ag_ann_~, label %ag_chk_~, label %ag_miss_~\nag_chk_~:\n%ag_dp_~ = getelementptr inbounds %JamArray, ptr `, i32 0, i32 0\n%ag_d_~ = load ptr, ptr %ag_dp_~\n%ag_lp_~ = getelementptr inbounds %JamArray, ptr `, i32 0, i32 1\n%ag_l_~ = load i64, ptr %ag_lp_~\n%ag_dnn_~ = icmp ne ptr %ag_d_~, null\n%ag_ib_~ = icmp ult i64 %ag_i_~, %ag_l_~\n%ag_ok_~ = and i1 %ag_dnn_~, %ag_ib_~\nbr i1 %ag_ok_~, label %ag_hit_~, label %ag_miss_~\n",
+        seq_s, arr_p, idx_i32, "",
     )
-    let join_lbl = ssa_ir_lbl_seq("ag_join_", seq)
-    st.cur_lbl = move join_lbl
-    let merged = ssa_ir_lbl_seq("%ag_m_", seq)
-    ssa_assign_i64(mut out, mut st, dst, dst_ty, merged)
+    ssa_ir_label(mut out, hit_l); st.cur_lbl = hit_l.clone()
+    let d_v = ssa_ir_lbl_seq("%ag_d_", seq)
+    let i_v = ssa_ir_lbl_seq("%ag_i_", seq)
+    let ep = ssa_next_tmp(mut st, "ag_ep")
+    if elem_sz == 16u64 {
+        let boff = ssa_ir_bop(mut out, mut st, "ag_bo", "mul i64", i_v, "16")
+        ssa_ir_tmpl_seq(mut out, "  ~ = getelementptr inbounds i8, ptr `, i64 ^\n", ep, d_v, boff, "")
+    } else {
+        ssa_ir_tmpl_seq(mut out, "  ~ = getelementptr inbounds `, ptr ^, i64 |\n", ep, store_ty, d_v, i_v)
+    }
+    let raw_v = ssa_ir_load(mut out, mut st, "ag_rv", store_ty, ep)
+    let log_v = if elem == .Bool {
+        ssa_ir_cvt(mut out, mut st, "ag_b1", "trunc i8", raw_v, "i1")
+    } else {
+        raw_v
+    }
+    let use_i64_phi = elem == .Dynamic || dst_ty == "i64"
+    let hit_v = if use_i64_phi {
+        ssa_emit_box_expr(mut out, mut st, log_v, log_ty)
+    } else {
+        ssa_emit_coerce(mut out, mut st, log_v, log_ty, dst_ty)
+    }
+    let hit_end = st.cur_lbl.clone()
+    ssa_ir_br(mut out, join_l)
+    ssa_ir_label(mut out, miss_l); st.cur_lbl = miss_l.clone()
+    ssa_ir_br(mut out, join_l)
+    ssa_ir_label(mut out, join_l); st.cur_lbl = move join_l
+    if use_i64_phi {
+        let merged = ssa_ir_phi2_t(mut out, mut st, "ag_m", "i64", hit_v, hit_end, ssa_valrep_undef(st.rep), miss_l)
+        ssa_assign_i64(mut out, mut st, dst, dst_ty, merged)
+    } else {
+        ssa_ir_phi2_dst(mut out, dst, dst_ty, hit_v, hit_end, ssa_llvm_zero(dst_ty), miss_l)
+    }
 }
 
 priv fn ssa_emit_array_set(mut out: str, mut st: SsaEmitFnState, arr: u64, idx: u64, val: u64) {
+    let elem = ssa_arena_arr_elem(st, arr)
+    let (elem_sz, store_ty, log_ty) = ssa_arena_arr_layout(elem)
     let arr_p = ssa_coerce_val(mut out, mut st, arr, "ptr")
     let idx_i32 = ssa_coerce_val(mut out, mut st, idx, "i32")
-    let boxed = ssa_box_val(mut out, mut st, val)
+    let vty = ssa_val_ty(st, val)
+    let lv = ssa_emit_coerce(mut out, mut st, ssa_ir_val_name(val), vty, log_ty)
+    let sv = if elem == .Bool {
+        ssa_ir_cvt(mut out, mut st, "as_b8", "zext i1", lv, "i8")
+    } else {
+        lv
+    }
     let seq = st.tmp_seq; st.tmp_seq += 1
     let seq_s = ssa_ir_u64_str(seq)
     let idx64 = ssa_ir_lbl_seq("%as_i_", seq)
+    let st_lbl = ssa_ir_lbl_seq("as_st_", seq)
+    let gc_lbl = ssa_ir_lbl_seq("as_gc_", seq)
+    let app_lbl = ssa_ir_lbl_seq("as_app_", seq)
+    let p_lbl = ssa_ir_lbl_seq("as_p_", seq)
+    let hl_lbl = ssa_ir_lbl_seq("as_hl_", seq)
     let hole_body_lbl = ssa_ir_lbl_seq("as_hb_", seq)
     let gp_lbl = ssa_ir_lbl_seq("as_gp_", seq)
     let done_lbl = ssa_ir_lbl_seq("as_done_", seq)
     ssa_ir_tmpl_seq(
         mut out,
-        "%as_i_~ = sext i32 ^ to i64\n%as_ann_~ = icmp ne ptr `, null\n%as_nn_~ = icmp sge i32 ^, 0\n%as_aok_~ = and i1 %as_ann_~, %as_nn_~\nbr i1 %as_aok_~, label %as_chk_~, label %as_done_~\nas_chk_~:\n%as_dp_~ = getelementptr inbounds %JamArray, ptr `, i32 0, i32 0\n%as_d_~ = load ptr, ptr %as_dp_~\n%as_lp_~ = getelementptr inbounds %JamArray, ptr `, i32 0, i32 1\n%as_l_~ = load i64, ptr %as_lp_~\n%as_cp_~ = getelementptr inbounds %JamArray, ptr `, i32 0, i32 2\n%as_c_~ = load i64, ptr %as_cp_~\n%as_dnn_~ = icmp ne ptr %as_d_~, null\n%as_il_~ = icmp ult i64 %as_i_~, %as_l_~\n%as_cst_~ = and i1 %as_dnn_~, %as_il_~\nbr i1 %as_cst_~, label %as_st_~, label %as_gc_~\nas_st_~:\n%as_ep_~ = getelementptr inbounds i64, ptr %as_d_~, i64 %as_i_~\nstore i64 |, ptr %as_ep_~\nbr label %as_done_~\nas_gc_~:\n%as_ae_~ = icmp eq i64 %as_i_~, %as_l_~\n%as_hc_~ = icmp ult i64 %as_i_~, %as_c_~\n%as_aic_~ = and i1 %as_dnn_~, %as_hc_~\n%as_fa_~ = and i1 %as_ae_~, %as_aic_~\nbr i1 %as_fa_~, label %as_app_~, label %as_p_~\nas_app_~:\n%as_aep_~ = getelementptr inbounds i64, ptr %as_d_~, i64 %as_i_~\nstore i64 |, ptr %as_aep_~\n%as_nl_~ = add i64 %as_i_~, 1\nstore i64 %as_nl_~, ptr %as_lp_~\nbr label %as_done_~\nas_p_~:\n%as_ip_~ = icmp eq i64 %as_i_~, %as_l_~\n%as_sp_~ = icmp ugt i64 %as_i_~, %as_l_~\nbr i1 %as_ip_~, label %as_gp_~, label %as_hl_~\nas_hl_~:\nbr i1 %as_sp_~, label %as_hb_~, label %as_done_~\nas_hb_~:\n",
-        seq_s, arr_p, idx_i32, boxed,
+        "%as_i_~ = sext i32 ^ to i64\n%as_ann_~ = icmp ne ptr `, null\n%as_nn_~ = icmp sge i32 ^, 0\n%as_aok_~ = and i1 %as_ann_~, %as_nn_~\nbr i1 %as_aok_~, label %as_chk_~, label %as_done_~\nas_chk_~:\n%as_dp_~ = getelementptr inbounds %JamArray, ptr `, i32 0, i32 0\n%as_d_~ = load ptr, ptr %as_dp_~\n%as_lp_~ = getelementptr inbounds %JamArray, ptr `, i32 0, i32 1\n%as_l_~ = load i64, ptr %as_lp_~\n%as_cp_~ = getelementptr inbounds %JamArray, ptr `, i32 0, i32 2\n%as_c_~ = load i64, ptr %as_cp_~\n%as_dnn_~ = icmp ne ptr %as_d_~, null\n%as_il_~ = icmp ult i64 %as_i_~, %as_l_~\n%as_cst_~ = and i1 %as_dnn_~, %as_il_~\nbr i1 %as_cst_~, label %as_st_~, label %as_gc_~\n",
+        seq_s, arr_p, idx_i32, "",
     )
-    let h_nl = ssa_emit_array_push_arena(mut out, mut st, "as_hl", arr_p, ssa_valrep_undef(st.rep))
+    let d_v = ssa_ir_lbl_seq("%as_d_", seq)
+    let lp_v = ssa_ir_lbl_seq("%as_lp_", seq)
+    ssa_ir_label(mut out, st_lbl); st.cur_lbl = st_lbl.clone()
+    let sep = ssa_next_tmp(mut st, "as_ep")
+    if elem_sz == 16u64 {
+        let boff = ssa_ir_bop(mut out, mut st, "as_bo", "mul i64", idx64, "16")
+        ssa_ir_tmpl_seq(mut out, "  ~ = getelementptr inbounds i8, ptr `, i64 ^\n", sep, d_v, boff, "")
+    } else {
+        ssa_ir_tmpl_seq(mut out, "  ~ = getelementptr inbounds `, ptr ^, i64 |\n", sep, store_ty, d_v, idx64)
+    }
+    ssa_ir_store(mut out, store_ty, sv, sep)
+    ssa_ir_br(mut out, done_lbl)
+    ssa_ir_label(mut out, gc_lbl); st.cur_lbl = gc_lbl.clone()
+    ssa_ir_tmpl_seq(
+        mut out,
+        "%as_ae_~ = icmp eq i64 %as_i_~, %as_l_~\n%as_hc_~ = icmp ult i64 %as_i_~, %as_c_~\n%as_aic_~ = and i1 %as_dnn_~, %as_hc_~\n%as_fa_~ = and i1 %as_ae_~, %as_aic_~\nbr i1 %as_fa_~, label %as_app_~, label %as_p_~\n",
+        seq_s, "", "", "",
+    )
+    ssa_ir_label(mut out, app_lbl); st.cur_lbl = app_lbl.clone()
+    let aep = ssa_next_tmp(mut st, "as_aep")
+    if elem_sz == 16u64 {
+        let boff = ssa_ir_bop(mut out, mut st, "as_abo", "mul i64", idx64, "16")
+        ssa_ir_tmpl_seq(mut out, "  ~ = getelementptr inbounds i8, ptr `, i64 ^\n", aep, d_v, boff, "")
+    } else {
+        ssa_ir_tmpl_seq(mut out, "  ~ = getelementptr inbounds `, ptr ^, i64 |\n", aep, store_ty, d_v, idx64)
+    }
+    ssa_ir_store(mut out, store_ty, sv, aep)
+    let nl = ssa_ir_bop(mut out, mut st, "as_nl", "add i64", idx64, "1")
+    ssa_ir_store(mut out, "i64", nl, lp_v)
+    ssa_ir_br(mut out, done_lbl)
+    ssa_ir_label(mut out, p_lbl); st.cur_lbl = p_lbl.clone()
+    ssa_ir_tmpl_seq(
+        mut out,
+        "%as_ip_~ = icmp eq i64 %as_i_~, %as_l_~\n%as_sp_~ = icmp ugt i64 %as_i_~, %as_l_~\nbr i1 %as_ip_~, label %as_gp_~, label %as_hl_~\n",
+        seq_s, "", "", "",
+    )
+    ssa_ir_label(mut out, hl_lbl); st.cur_lbl = hl_lbl.clone()
+    ssa_ir_cond_br(mut out, ssa_ir_lbl_seq("%as_sp_", seq), hole_body_lbl, done_lbl)
+    ssa_ir_label(mut out, hole_body_lbl); st.cur_lbl = hole_body_lbl.clone()
+    let hole_v = if elem == .Dynamic { ssa_valrep_undef(st.rep) } else { ssa_llvm_zero(log_ty) }
+    let h_nl = ssa_emit_array_push_arena_elem(mut out, mut st, "as_hl", arr_p, elem, hole_v, log_ty)
     let h_more = ssa_icmp(mut out, mut st, "as_hm", "ult", "i64", h_nl, idx64)
     let h_ok = ssa_icmp(mut out, mut st, "as_hok", "ne", "i64", h_nl, "0")
     let h_cont = ssa_ir_and1(mut out, mut st, "as_hc", h_more, h_ok)
     ssa_ir_cond_br(mut out, h_cont, hole_body_lbl, gp_lbl)
-    ssa_ir_label(mut out, gp_lbl)
-    let _pl = ssa_emit_array_push_arena(mut out, mut st, "as_pl", arr_p, boxed)
+    ssa_ir_label(mut out, gp_lbl); st.cur_lbl = gp_lbl.clone()
+    let _pl = ssa_emit_array_push_arena_elem(mut out, mut st, "as_pl", arr_p, elem, lv, log_ty)
     ssa_ir_br(mut out, done_lbl)
     ssa_ir_label(mut out, done_lbl); st.cur_lbl = move done_lbl
 }
@@ -1947,7 +2432,7 @@ priv fn ssa_emit_const_global_get_ic(mut out: str, mut st: SsaEmitFnState, f: Ss
     .None
 }
 
-priv fn ssa_emit_intrinsic_call(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, dst: u64, intrinsic_id: u32, args: [u64], tv: SsaTypedVal, codecs_plan: Option<OptCodecsPlan>) {
+priv fn ssa_emit_intrinsic_call(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, dst: u64, intrinsic_id: u32, args: [u64], tv: SsaTypedVal, codecs_plan: Option<OptCodecsPlan>, math_ep_slot: Option<str> = .None) {
     let dst_ty = ssa_record_dst(mut st, dst, tv)
     if intrinsic_id == 0x10021u32 {
         let a0 = if args.len() >= 1u64 { ssa_box_val(mut out, mut st, args[0]) } else { ssa_valrep_undef(st.rep) }
@@ -2029,6 +2514,8 @@ priv fn ssa_emit_intrinsic_call(mut out: str, mut st: SsaEmitFnState, f: SsaFunc
         }
     } else if intrinsic_id >= 0x10030u32 && intrinsic_id <= 0x1004Au32 {
         ssa_emit_arena_web_or_array_intr(mut out, mut st, dst, intrinsic_id, args, tv, dst_ty)
+    } else if intrinsic_id >= SSA_INTR_ARENA_FIELD_GET && intrinsic_id <= SSA_INTR_ARENA_OBJ_MATERIALIZE {
+        ssa_emit_arena_struct_intr(mut out, mut st, f, dst, intrinsic_id, args, tv, dst_ty)
     } else if intrinsic_id >= SSA_INTR_JSON_STRINGIFY_SHAPE && intrinsic_id <= SSA_INTR_STR_BUILDER_APPEND {
         ssa_emit_codec_intr(mut out, mut st, f, dst, intrinsic_id, args, tv, dst_ty, codecs_plan)
     } else if intrinsic_id >= SSA_INTR_ARRAY_FAST_GUARD && intrinsic_id <= SSA_INTR_ARRAY_FAST_GET {
@@ -2036,19 +2523,38 @@ priv fn ssa_emit_intrinsic_call(mut out: str, mut st: SsaEmitFnState, f: SsaFunc
     } else if intrinsic_id == SSA_INTR_OBJECT_KEYS {
         ssa_emit_object_keys(mut out, mut st, dst, args, dst_ty)
     } else {
-        // Direct unboxed Math.imul(i32, i32) -> i32 guarded by proto_epoch == 1,
-        // avoiding i32 -> i64 -> i32 boxing and raw fptosi on the cold slow path.
+        // Direct unboxed Math.imul(i32, i32) -> i32 guarded by proto_epoch == 1
+        // (hoisted to loop preheader when loop cannot mutate Math/Object.prototype).
         if st.rep == .NanBox64 && dst_ty == "i32" && args.len() == 2u64
             && ssa_val_ty(st, args[0]) == "i32" && ssa_val_ty(st, args[1]) == "i32"
         {
             if st.intr_catalog is .Some(cat) {
                 if intrinsic_by_id(cat, IntrinsicId { id: intrinsic_id }) is .Some(desc) {
                     if desc.receiver == "Math" && desc.is_static && desc.method == "imul" {
-                        let (s_lbl, j_lbl, _) = ssa_emit_math_epoch_begin(mut out, mut st, "iml")
+                        let (s_lbl, j_lbl) = match math_ep_slot {
+                            .Some(eps) => {
+                                let seq = st.tmp_seq; st.tmp_seq += 1
+                                let fl = ssa_ir_lbl_seq("iml_f_", seq)
+                                let sl = ssa_ir_lbl_seq("iml_s_", seq)
+                                let jl = ssa_ir_lbl_seq("iml_j_", seq)
+                                let ev = ssa_ir_load(mut out, mut st, "iml_ep", "i1", eps)
+                                let ee = ssa_expect_i1(mut out, mut st, "iml_ee", ev, true)
+                                ssa_ir_cond_br(mut out, ee, fl, sl)
+                                ssa_ir_label(mut out, fl); st.cur_lbl = fl
+                                (sl, jl)
+                            },
+                            .None => {
+                                let (sl, jl, _) = ssa_emit_math_epoch_begin(mut out, mut st, "iml")
+                                (sl, jl)
+                            },
+                        }
                         let r = ssa_ir_bop(mut out, mut st, "imul_r", "mul i32", ssa_ir_val_name(args[0]), ssa_ir_val_name(args[1]))
                         let f_end = st.cur_lbl.clone()
                         ssa_ir_br(mut out, j_lbl)
                         ssa_ir_label(mut out, s_lbl); st.cur_lbl = s_lbl.clone()
+                        if math_ep_slot is .Some(eps) {
+                            ssa_ir_store(mut out, "i1", "false", eps)
+                        }
                         let sv = ssa_emit_math_fallback_i64(mut out, mut st, "imul", args)
                         let sc = ssa_emit_i64_to_i32_slow(mut out, mut st, sv)
                         let s_end = st.cur_lbl.clone()
@@ -2266,7 +2772,7 @@ priv fn ssa_emit_field_set_call(
 
 // ---- Main instruction dispatcher (exhaustive over all 53 SsaInst variants) ----
 
-pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: SsaInst, codecs_plan: Option<OptCodecsPlan> = .None, active_tas: Option<Vec<(u64, u16, str, str, str)>> = .None, all_ta_ok_slots: Vec<str> = []) {
+pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: SsaInst, codecs_plan: Option<OptCodecsPlan> = .None, active_tas: Option<Vec<(u64, u16, str, str, str, bool)>> = .None, all_ta_ok_slots: Vec<str> = [], math_ep_slot: Option<str> = .None) {
     let dyn_ty = ssa_valrep_llvm_ty(st.rep)
     match inst {
         .ConstUndef { dst } => {
@@ -2319,8 +2825,10 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
         .CellNew { dst, init, tier } => {
             ssa_record_val(mut st, dst, ssa_inst_typed_val(inst), dyn_ty)
             let boxed = ssa_box_val(mut out, mut st, init)
+            if ssa_val_ty(st, init) == "{ ptr, i64 }" { ssa_emit_exc_check(mut out, mut st) }
             if tier == .QuickJsHeap {
                 let r = ssa_rt_op0(mut out, mut st, 26u32, boxed)
+                ssa_emit_exc_check(mut out, mut st)
                 ssa_emit_assign_from(mut out, mut st, dst, dyn_ty, r)
             } else {
                 let cell_p = if tier == .Stack { ssa_alloca_i64(mut out, mut st, "cell_s") } else { ssa_emit_alloc_bytes(mut out, mut st, 8u64, 8u64) }
@@ -2342,12 +2850,14 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
                     ssa_ir_val_name(cell),
                     if do_dup { "true" } else { "false" },
                 )
+                ssa_emit_exc_check(mut out, mut st)
                 r
             }
             ssa_assign_i64(mut out, mut st, dst, dst_ty, raw)
         },
         .CellSet { cell, val } => {
             let boxed = ssa_box_val(mut out, mut st, val)
+            if ssa_val_ty(st, val) == "{ ptr, i64 }" { ssa_emit_exc_check(mut out, mut st) }
             if ssa_val_ty(st, cell) == "ptr" {
                 ssa_st_i64(mut out, boxed, ssa_ir_val_name(cell))
             } else {
@@ -2391,6 +2901,7 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
         .ModuleSet { binding_id, val } => {
             let vty = ssa_val_ty(st, val)
             let boxed = ssa_box_val(mut out, mut st, val)
+            if vty == "{ ptr, i64 }" { ssa_emit_exc_check(mut out, mut st) }
             let is_imm = vty == "i1" || vty == "i32" || vty == "double" || vty == "i8"
             if st.rep == .NanBox64 && binding_id <= 0xFFFFFFFFu64 && is_imm {
                 let seq = st.tmp_seq; st.tmp_seq += 1
@@ -2416,10 +2927,12 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
                 ssa_ir_br(mut out, dn_l)
                 ssa_ir_label(mut out, slow_l); st.cur_lbl = slow_l
                 let _ = ssa_emit_rt_op(mut out, mut st, 19u32, ssa_ir_u64_str(binding_id), boxed, "0", "null")
+                ssa_emit_exc_check(mut out, mut st)
                 ssa_ir_br(mut out, dn_l)
                 ssa_ir_label(mut out, dn_l); st.cur_lbl = dn_l
             } else {
                 let _ = ssa_emit_rt_op(mut out, mut st, 19u32, ssa_ir_u64_str(binding_id), boxed, "0", "null")
+                ssa_emit_exc_check(mut out, mut st)
             }
         },
         .BinOp { dst, op, lhs, rhs, tv } => { ssa_emit_binop(mut out, mut st, f, dst, op, lhs, rhs, tv) },
@@ -2427,6 +2940,7 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
         .NewObject { dst } => {
             ssa_record_val(mut st, dst, ssa_inst_typed_val(inst), dyn_ty)
             let r = ssa_rt_op0(mut out, mut st, 2u32, "0")
+            ssa_emit_exc_check(mut out, mut st)
             ssa_emit_assign_from(mut out, mut st, dst, dyn_ty, r)
         },
         .NewAotObject { dst, shape_id, tier } => {
@@ -2439,11 +2953,16 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
                 ssa_emit_exc_check(mut out, mut st)
             } else {
                 ssa_record_val(mut st, dst, tv, "ptr")
+                let total_sz = 8u64 + sz
                 let buf = if tier == .Stack {
                     let b = ssa_next_tmp(mut st, "aobj_s")
-                    ssa_ir_s1(mut out, "  ~ = alloca [` x i8], align 8\n", b, ssa_ir_u64_str(sz))
+                    ssa_ir_s1(mut out, "  ~ = alloca [` x i8], align 8\n", b, ssa_ir_u64_str(total_sz))
                     b
-                } else { ssa_emit_alloc_bytes(mut out, mut st, sz, 8u64) }
+                } else { ssa_emit_alloc_bytes_checked(mut out, mut st, total_sz, 8u64) }
+                // 8-byte `[u32 shape_id, u32 flags]` header at offset 0.
+                ssa_st_i32(mut out, ssa_ir_u32_str(shape_id.to_u32()), buf)
+                let flp = ssa_gep_i8(mut out, mut st, "aobj_fl", buf, "4")
+                ssa_st_i32(mut out, "0", flp)
                 ssa_emit_assign_from(mut out, mut st, dst, "ptr", buf)
             }
         },
@@ -2475,11 +2994,11 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
         },
         .IcSet { site_id, obj, name_id, val } => { ssa_emit_ic_set(mut out, mut st, site_id, obj, name_id, val) },
         .IcGetElem { dst, site_id: _, obj, key, tv } => {
-            let hta: Option<(u16, str, str, str)> = .None
+            let hta: Option<(u16, str, str, str, bool)> = .None
             if active_tas is .Some(list) {
                 for e in list {
                     if e.0 == obj {
-                        hta = .Some((e.1, e.2.clone(), e.3.clone(), e.4.clone()))
+                        hta = .Some((e.1, e.2.clone(), e.3.clone(), e.4.clone(), e.5))
                         break
                     }
                 }
@@ -2487,11 +3006,11 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
             ssa_emit_ic_get_elem(mut out, mut st, dst, obj, key, tv, hta, all_ta_ok_slots)
         },
         .IcSetElem { site_id: _, obj, key, val } => {
-            let hta: Option<(u16, str, str, str)> = .None
+            let hta: Option<(u16, str, str, str, bool)> = .None
             if active_tas is .Some(list) {
                 for e in list {
                     if e.0 == obj {
-                        hta = .Some((e.1, e.2.clone(), e.3.clone(), e.4.clone()))
+                        hta = .Some((e.1, e.2.clone(), e.3.clone(), e.4.clone(), e.5))
                         break
                     }
                 }
@@ -2541,6 +3060,7 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
             {
                 let vty = ssa_val_ty(st, val)
                 let val_i64 = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(val), vty)
+                if vty == "{ ptr, i64 }" { ssa_emit_exc_check(mut out, mut st) }
                 if ssa_exact_shape_inline_ok(f, obj, shape_id, .None, field_idx, val) {
                     let new_is_imm = vty == "i1" || vty == "i32" || vty == "double" || vty == "i8"
                     let vp = ssa_emit_inline_prop_ptr(mut out, mut st, ssa_ir_val_name(obj), field_idx)
@@ -2596,22 +3116,26 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
             ssa_ir_assign_binop_dst(mut out, dst, "icmp eq i64 ", raw, ssa_valrep_true(st.rep))
             ssa_emit_exc_check(mut out, mut st)
         },
-        .ArrayNew { dst, elem: _, init_cap, tier } => {
+        .ArrayNew { dst, elem, init_cap, tier } => {
             let tv = ssa_inst_typed_val(inst)
             if tier == .QuickJsHeap {
                 ssa_record_val(mut st, dst, tv, dyn_ty)
                 let r = ssa_rt_op0(mut out, mut st, 3u32, "0")
+                ssa_emit_exc_check(mut out, mut st)
                 ssa_emit_assign_from(mut out, mut st, dst, dyn_ty, r)
             } else {
                 ssa_record_val(mut st, dst, tv, "ptr")
-                let hdr = if tier == .Stack { ssa_ir_alloca_align(mut out, mut st, "arr_s", "%JamArray, align 8") } else { ssa_emit_alloc_bytes(mut out, mut st, 24u64, 8u64) }
-                let data_p = if init_cap > 0 { ssa_emit_alloc_bytes(mut out, mut st, init_cap * 8u64, 8u64) } else { "null" }
+                let (elem_sz, _, _) = ssa_arena_arr_layout(elem)
+                let hdr = if tier == .Stack { ssa_ir_alloca_align(mut out, mut st, "arr_s", "%JamArray, align 8") } else { ssa_emit_alloc_bytes_checked(mut out, mut st, 24u64, 8u64) }
+                let max_cap = 0x7FFFFFFFFFFFFFFFu64 / elem_sz
+                let eff_cap = if init_cap > max_cap { 0u64 } else { init_cap }
+                let data_p = if eff_cap > 0u64 { ssa_emit_alloc_bytes_checked(mut out, mut st, eff_cap * elem_sz, 8u64) } else { "null" }
                 let dp = ssa_gep_field(mut out, mut st, "arr_dp", "%JamArray", hdr, 0u32)
                 ssa_st_ptr(mut out, data_p, dp)
                 let lp = ssa_gep_field(mut out, mut st, "arr_lp", "%JamArray", hdr, 1u32)
                 ssa_st_i64(mut out, "0", lp)
                 let cp = ssa_gep_field(mut out, mut st, "arr_cp", "%JamArray", hdr, 2u32)
-                ssa_st_i64(mut out, ssa_ir_u64_str(init_cap), cp)
+                ssa_st_i64(mut out, ssa_ir_u64_str(eff_cap), cp)
                 ssa_emit_assign_from(mut out, mut st, dst, "ptr", hdr)
             }
         },
@@ -2623,6 +3147,7 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
             if aty == "i64" {
                 ssa_record_val(mut st, dst, tv, dyn_ty)
                 let bv = ssa_box_val(mut out, mut st, val)
+                if ssa_val_ty(st, val) == "{ ptr, i64 }" { ssa_emit_exc_check(mut out, mut st) }
                 let r = if st.rep == .NanBox64 {
                     let t = ssa_next_tmp(mut st, "apf_r")
                     ssa_ir_s2(mut out, "  ~ = call i64 @__jam_fast_array_push(ptr %ctx, i64 `, i64 ^)\n", t, ssa_ir_val_name(arr), bv)
@@ -2633,8 +3158,8 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
             } else {
                 ssa_record_val(mut st, dst, tv, "double")
                 let arr_p = ssa_emit_coerce(mut out, mut st, ssa_ir_val_name(arr), aty, "ptr")
-                let boxed = ssa_box_val(mut out, mut st, val)
-                let new_len = ssa_emit_array_push_arena(mut out, mut st, "ap_e", arr_p, boxed)
+                let elem = ssa_arena_arr_elem(st, arr)
+                let new_len = ssa_emit_array_push_arena_elem(mut out, mut st, "ap_e", arr_p, elem, ssa_ir_val_name(val), ssa_val_ty(st, val))
                 ssa_ir_ln4(mut out, ssa_ir_val_name(dst), " = sitofp i64 ", new_len, " to double")
             }
         },
@@ -2645,6 +3170,14 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
             let len64 = ssa_ld_i64(mut out, mut st, "al_l", lp)
             if dst_ty == "i32" { ssa_ir_ln4(mut out, ssa_ir_val_name(dst), " = trunc i64 ", len64, " to i32") }
             else if dst_ty == "double" { ssa_ir_ln4(mut out, ssa_ir_val_name(dst), " = sitofp i64 ", len64, " to double") }
+            else if dst_ty == "i64" && st.rep == .NanBox64 {
+                let fits = ssa_icmp(mut out, mut st, "al_fi", "ule", "i64", len64, "2147483647")
+                let tag_v = ssa_ir_bop(mut out, mut st, "al_ti", "or i64", len64, ssa_valrep_zero(st.rep))
+                let f64_v = ssa_ir_cvt(mut out, mut st, "al_df", "sitofp i64", len64, "double")
+                let f64_i = ssa_ir_cvt(mut out, mut st, "al_db", "bitcast double", f64_v, "i64")
+                let boxed = ssa_ir_sel(mut out, mut st, "al_bx", fits, "i64", tag_v, f64_i)
+                ssa_emit_assign_from(mut out, mut st, dst, "i64", boxed)
+            }
             else {
                 ssa_assign_i64(mut out, mut st, dst, dst_ty, len64)
             }
@@ -2784,6 +3317,7 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
         .BoxJsVal { dst, src } => {
             ssa_record_val(mut st, dst, ssa_inst_typed_val(inst), dyn_ty)
             let boxed = ssa_box_val(mut out, mut st, src)
+            if ssa_val_ty(st, src) == "{ ptr, i64 }" { ssa_emit_exc_check(mut out, mut st) }
             ssa_emit_assign_from(mut out, mut st, dst, dyn_ty, boxed)
         },
         .UnboxJsVal { dst, src, guard: _, tv } => {
@@ -2804,6 +3338,7 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
                 let hfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_JSVAL_DUP)
                 ssa_ir_call_ctx1_i64(mut out, mut st, "rc_d", hfn, "i64", bs)
             }
+            ssa_emit_exc_check(mut out, mut st)
             let c = ssa_coerce_i64(mut out, mut st, dup, sty)
             ssa_emit_assign_from(mut out, mut st, dst, sty, c)
         },
@@ -2831,7 +3366,7 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
             ssa_emit_assign_from(mut out, mut st, dst, dyn_ty, raw)
             ssa_emit_exc_check(mut out, mut st)
         },
-        .IntrinsicCall { dst, intrinsic_id, args, tv } => { ssa_emit_intrinsic_call(mut out, mut st, f, dst, intrinsic_id, args, tv, codecs_plan) },
+        .IntrinsicCall { dst, intrinsic_id, args, tv } => { ssa_emit_intrinsic_call(mut out, mut st, f, dst, intrinsic_id, args, tv, codecs_plan, math_ep_slot) },
         .EvalDynamic { dst, code } => {
             ssa_record_val(mut st, dst, ssa_inst_typed_val(inst), dyn_ty)
             let cty = ssa_val_ty(st, code)
