@@ -1363,10 +1363,21 @@
 
   // ---- CloseEvent ----
   const _closeEventState = new _WeakMap();
+  const _trustedCloseEventToken = _objectCreate(null);
 
   function CloseEvent(this: any): any {
     if (!new.target) {
       throw new _TypeError("Failed to construct 'CloseEvent': Please use the 'new' operator.");
+    }
+    if (arguments.length >= 2 && arguments[0] === _trustedCloseEventToken) {
+      const info = arguments[1];
+      const self = _reflectConstruct(Event, [_trustedEventToken, info.type], new.target);
+      _wmSet(_closeEventState, self, {
+        wasClean: !!info.wasClean,
+        code: info.code,
+        reason: info.reason,
+      });
+      return self;
     }
     if (arguments.length < 1) {
       throw new _TypeError(
@@ -1732,9 +1743,22 @@
   W.EventTarget = EventTarget;
   W.AbortController = AbortController;
   W.AbortSignal = AbortSignal;
+  function createTrustedEvent(type: string): any {
+    return new Event(_trustedEventToken, type);
+  }
+
+  function createTrustedCloseEvent(type: string, init?: any): any {
+    const wasClean = !!(init && init.wasClean);
+    const code = init && init.code !== undefined ? init.code : 0;
+    const reason = init && init.reason !== undefined ? init.reason : "";
+    return new CloseEvent(_trustedCloseEventToken, { type, wasClean, code, reason });
+  }
+
   W.defineEventHandler = defineEventHandler;
   W.reportException = reportException;
   W.reportError = reportError;
+  W.createTrustedEvent = createTrustedEvent;
+  W.createTrustedCloseEvent = createTrustedCloseEvent;
   W.createTrustedMessageEvent = createTrustedMessageEvent;
   W.isAbortSignal = isAbortSignal;
   W.addAbortStep = function (signal: any, step: any): void {

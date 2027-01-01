@@ -62,9 +62,9 @@
 
   const _EventTarget = W.EventTarget;
   const _dispatchEvent = _uncurry(_EventTarget.prototype.dispatchEvent);
-  const _Event = W.Event;
-  const _CloseEvent = W.CloseEvent;
   const _defineEventHandler = W.defineEventHandler;
+  const _createTrustedEvent = W.createTrustedEvent;
+  const _createTrustedCloseEvent = W.createTrustedCloseEvent;
   const _createTrustedMessageEvent = W.createTrustedMessageEvent;
 
   const _URL = W.URL;
@@ -340,10 +340,10 @@
       st.readyState = CLOSED;
       st.inFlightBytes = 0;
       st.bufferedAmount = 0;
-      _dispatchEvent(ws, new _Event("error"));
+      _dispatchEvent(ws, _createTrustedEvent("error"));
       _dispatchEvent(
         ws,
-        new _CloseEvent("close", { wasClean: false, code: 1006, reason: "" })
+        _createTrustedCloseEvent("close", { wasClean: false, code: 1006, reason: "" })
       );
     });
   }
@@ -492,7 +492,7 @@
         if (st.readyState !== CONNECTING) return;
         st.readyState = OPEN;
         st.protocol = protoStr;
-        _dispatchEvent(ws, new _Event("open"));
+        _dispatchEvent(ws, _createTrustedEvent("open"));
         flushSendQueue(ws, st);
       });
       return;
@@ -549,7 +549,7 @@
         st.bufferedAmount = 0;
         _dispatchEvent(
           ws,
-          new _CloseEvent("close", { wasClean, code: closeCode, reason: reasonStr })
+          _createTrustedCloseEvent("close", { wasClean, code: closeCode, reason: reasonStr })
         );
       });
       return;
