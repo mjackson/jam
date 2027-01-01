@@ -1,0 +1,1005 @@
+namespace jam_compiler
+
+// Loop Strip-Mining Pass for `CheckInterrupt` (Invariant P2 + LLVM LoopVectorize).
+//
+// Removes atomic preemption polls (`CheckInterrupt`) from innermost counted `i32`
+// loop headers while keeping preemption strictly bounded (`<= 2048` iterations)
+// and 100% deterministic:
+//
+//   - Case A (Small statically bounded inner loops, exact trip count `<= 2048`):
+//     Removes `CheckInterrupt` from header `H`. If `H` is NOT inside an enclosing
+//     outer loop whose header carries `CheckInterrupt`, inserts one `CheckInterrupt`
+//     in the unique single-successor preheader (or a tiny guard block before `H`).
+//
+//   - Case B (General counted inner loops with `step == 1`, `iv_init >= 0`,
+//     loop-invariant `i32` `limit`, condition `iv < limit`):
+//     Rewrites into a 2-level strip-mined chunk loop with `CHUNK = 2048`:
+//       - `sm.outer` (reuses `H`'s block ID and param IDs): runs `CheckInterrupt`,
+//         tests `iv < limit` -> `orig_exit` on false, `sm.chk` on true.
+//       - `sm.chk` / `sm.cf` / `sm.cl`: overflow-free `rem = limit - iv`,
+//         `has_full = rem > 2048`, `chunk_end = has_full ? iv + 2048 : limit`.
+//       - `sm.inner` (fresh param IDs + `chunk_end`, NO `CheckInterrupt`):
+//         tests `iv < chunk_end` -> `body_bb` on true, `sm.outer` on false.
+//     Body uses of `H`'s block params are remapped to `sm.inner`'s params, and
+//     latch backedges jump to `sm.inner` appending the invariant `chunk_end`.
+
+pub const OPT_STRIP_MINE_CHUNK: i32 = 2048
+
+priv const OPT_SM_CHUNK_I64: i64 = 2048
+priv const OPT_SM_I32_MIN_I64: i64 = -2147483648
+priv const OPT_SM_I32_MAX_I64: i64 = 2147483647
+
+pub struct OptLoopStripMineStats {
+    pub loops_checked: u64 = 0u64
+    pub loops_bounded_elided: u64 = 0u64
+    pub preheader_checks_inserted: u64 = 0u64
+    pub loops_strip_mined: u64 = 0u64
+    pub checks_eliminated_from_inner: u64 = 0u64
+    pub skipped_nested: u64 = 0u64
+    pub skipped_effect: u64 = 0u64
+    pub skipped_shape: u64 = 0u64
+    pub skipped_iv: u64 = 0u64
+}
+
+pub fn opt_loop_strip_mine_empty_stats() -> OptLoopStripMineStats {
+    OptLoopStripMineStats {}
+}
+
+priv struct OptSmHeaderInfo {
+    pub cond_val: u64
+    pub guard_idx: Option<u64>
+    pub cmp_val: u64
+    pub cmp_idx: u64
+    pub cmp_op: SsaBinOp
+    pub cmp_lhs: u64
+    pub cmp_rhs: u64
+    pub body_bb: u64
+    pub body_args: Vec<u64>
+    pub exit_bb: u64
+    pub exit_args: Vec<u64>
+    pub body_is_then: bool
+}
+
+priv struct OptSmValIndex {
+    pub val_tv: Map<u64, SsaTypedVal>
+    pub val_def_bb: Map<u64, u64>
+    pub const_i32s: Map<u64, i32>
+    pub val_def_inst: Map<u64, SsaInst>
+}
+
+priv fn opt_sm_index_func(f: SsaFunc) -> OptSmValIndex {
+    let val_tv: Map<u64, SsaTypedVal> = Map.new()
+    let val_def_bb: Map<u64, u64> = Map.new()
+    let const_i32s: Map<u64, i32> = Map.new()
+    let val_def_inst: Map<u64, SsaInst> = Map.new()
+    for bi in 0..f.blocks.len() {
+        let b = f.blocks[bi]
+        for p in b.params {
+            val_tv.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+            val_def_bb.insert(p.val, bi)
+        }
+        for inst in b.insts {
+            if inst is .ConstI32 { dst, val } {
+                const_i32s.insert(dst, val)
+            }
+            if ssa_inst_def(inst) is .Some(d) {
+                val_tv.insert(d, ssa_inst_typed_val(inst))
+                val_def_bb.insert(d, bi)
+                val_def_inst.insert(d, inst.clone())
+            }
+        }
+        if b.term is .Invoke { dst, tv, .. } {
+            val_tv.insert(dst, tv)
+            val_def_bb.insert(dst, bi)
+        }
+    }
+    OptSmValIndex {
+        val_tv: move val_tv,
+        val_def_bb: move val_def_bb,
+        const_i32s: move const_i32s,
+        val_def_inst: move val_def_inst,
+    }
+}
+
+priv fn opt_sm_is_i32_proven(tv: SsaTypedVal) -> bool {
+    tv.ty == .I32 && tv.prov == .Proven && tv.rc == .Unboxed
+}
+
+priv fn opt_sm_is_bool_proven(tv: SsaTypedVal) -> bool {
+    tv.ty == .Bool && tv.prov == .Proven && tv.rc == .Unboxed
+}
+
+priv fn opt_sm_inst_forbidden(inst: SsaInst) -> bool {
+    match inst {
+        .CallDirect { .. }
+        | .CallIndirect { .. }
+        | .Construct { .. }
+        | .SuperCall { .. }
+        | .EvalDynamic { .. }
+        | .Await { .. }
+        | .Yield { .. }
+        | .YieldStar { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn opt_sm_inst_is_pure_const(inst: SsaInst) -> bool {
+    match inst {
+        .ConstUndef { .. }
+        | .ConstNull { .. }
+        | .ConstBool { .. }
+        | .ConstI32 { .. }
+        | .ConstF64 { .. }
+        | .ConstStr { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn opt_sm_block_has_check(b: SsaBlock) -> bool {
+    for inst in b.insts {
+        if inst is .CheckInterrupt { return true }
+    }
+    false
+}
+
+priv fn opt_sm_loop_is_innermost(loops: Vec<OptCfgLoop>, idx: u64) -> bool {
+    let lp = loops[idx]
+    for j in 0..loops.len() {
+        if j == idx { continue }
+        let other = loops[j]
+        if other.header_idx != lp.header_idx && lp.body_set.contains(other.header_idx) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn opt_sm_enclosing_has_check(f: SsaFunc, loops: Vec<OptCfgLoop>, idx: u64) -> bool {
+    let lp = loops[idx]
+    for j in 0..loops.len() {
+        if j == idx { continue }
+        let other = loops[j]
+        if other.header_idx != lp.header_idx
+            && other.body_set.contains(lp.header_idx)
+            && opt_sm_block_has_check(f.blocks[other.header_idx])
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn opt_sm_collect_outside_preds(cfg: OptCfg, lp: OptCfgLoop) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in cfg.norm_preds[lp.header_idx] {
+        if cfg.reachable[p] && !lp.body_set.contains(p) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn opt_sm_term_edges_to(term: SsaTerm, target_id: u64) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    match term {
+        .Br { target, args } => {
+            if target == target_id { out.push(args.clone()) }
+        },
+        .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+            if then_bb == target_id { out.push(then_args.clone()) }
+            if else_bb == target_id { out.push(else_args.clone()) }
+        },
+        .Switch { cases, default_bb, default_args, .. } => {
+            for c in cases {
+                if c.target == target_id { out.push(c.args.clone()) }
+            }
+            if default_bb == target_id { out.push(default_args.clone()) }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn opt_sm_redirect_term(term: SsaTerm, old_id: u64, new_id: u64, extra_arg: Option<u64>) -> SsaTerm {
+    match term {
+        .Br { target, args } => {
+            if target == old_id {
+                let na = args.clone()
+                if extra_arg is .Some(ea) { na.push(ea) }
+                .Br { target: new_id, args: move na }
+            } else {
+                term
+            }
+        },
+        .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+            let nt = if then_bb == old_id { new_id } else { then_bb }
+            let ne = if else_bb == old_id { new_id } else { else_bb }
+            let nta = then_args.clone()
+            let nea = else_args.clone()
+            if then_bb == old_id {
+                if extra_arg is .Some(ea) { nta.push(ea) }
+            }
+            if else_bb == old_id {
+                if extra_arg is .Some(ea) { nea.push(ea) }
+            }
+            .CondBr { cond, then_bb: nt, then_args: move nta, else_bb: ne, else_args: move nea }
+        },
+        .Switch { val, cases, default_bb, default_args } => {
+            let ncases: Vec<SsaSwitchCase> = []
+            for c in cases {
+                if c.target == old_id {
+                    let ca = c.args.clone()
+                    if extra_arg is .Some(ea) { ca.push(ea) }
+                    ncases.push(SsaSwitchCase { val: c.val, target: new_id, args: move ca })
+                } else {
+                    ncases.push(SsaSwitchCase { val: c.val, target: c.target, args: c.args.clone() })
+                }
+            }
+            let nd = if default_bb == old_id { new_id } else { default_bb }
+            let nda = default_args.clone()
+            if default_bb == old_id {
+                if extra_arg is .Some(ea) { nda.push(ea) }
+            }
+            .Switch { val, cases: move ncases, default_bb: nd, default_args: move nda }
+        },
+        _ => term,
+    }
+}
+
+priv fn opt_sm_invert_cmp(op: SsaBinOp) -> Option<SsaBinOp> {
+    match op {
+        .Lt => .Some(.Ge),
+        .Le => .Some(.Gt),
+        .Gt => .Some(.Le),
+        .Ge => .Some(.Lt),
+        _ => .None,
+    }
+}
+
+priv fn opt_sm_flip_cmp(op: SsaBinOp) -> Option<SsaBinOp> {
+    match op {
+        .Lt => .Some(.Gt),
+        .Le => .Some(.Ge),
+        .Gt => .Some(.Lt),
+        .Ge => .Some(.Le),
+        _ => .None,
+    }
+}
+
+priv fn opt_sm_parse_header(f: SsaFunc, cfg: OptCfg, lp: OptCfgLoop, vidx: OptSmValIndex) -> Option<OptSmHeaderInfo> {
+    let h = f.blocks[lp.header_idx]
+    let (cond, then_bb, then_args, else_bb, else_args) = match h.term {
+        .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+            (cond, then_bb, then_args.clone(), else_bb, else_args.clone())
+        },
+        _ => return .None,
+    }
+    let ti = cfg.bb_idx.lookup(then_bb) ?? return .None
+    let ei = cfg.bb_idx.lookup(else_bb) ?? return .None
+    let then_in = lp.body_set.contains(ti)
+    let else_in = lp.body_set.contains(ei)
+    if then_in == else_in { return .None }
+
+    let guard_idx: Option<u64> = .None
+    let cmp_val: u64 = cond
+    for i in 0..h.insts.len() {
+        if h.insts[i] is .TypeGuard { dst, src, kind: .IsTruthy } && dst == cond {
+            if vidx.val_tv.lookup(src) is .Some(stv) && opt_sm_is_bool_proven(stv) {
+                guard_idx = .Some(i)
+                cmp_val = src
+            }
+            break
+        }
+    }
+
+    let cmp_idx: Option<u64> = .None
+    let cmp_op: SsaBinOp = .Lt
+    let cmp_lhs: u64 = 0u64
+    let cmp_rhs: u64 = 0u64
+    for i in 0..h.insts.len() {
+        if h.insts[i] is .BinOp { dst, op, lhs, rhs, tv } && dst == cmp_val {
+            if !opt_sm_is_bool_proven(tv) { return .None }
+            if !(op is .Lt | .Le | .Gt | .Ge) { return .None }
+            cmp_idx = .Some(i)
+            cmp_op = op
+            cmp_lhs = lhs
+            cmp_rhs = rhs
+            break
+        }
+    }
+    let ci = cmp_idx ?? return .None
+    if then_in {
+        .Some(OptSmHeaderInfo {
+            cond_val: cond,
+            guard_idx,
+            cmp_val,
+            cmp_idx: ci,
+            cmp_op,
+            cmp_lhs,
+            cmp_rhs,
+            body_bb: then_bb,
+            body_args: then_args.clone(),
+            exit_bb: else_bb,
+            exit_args: else_args.clone(),
+            body_is_then: true,
+        })
+    } else {
+        .Some(OptSmHeaderInfo {
+            cond_val: cond,
+            guard_idx,
+            cmp_val,
+            cmp_idx: ci,
+            cmp_op,
+            cmp_lhs,
+            cmp_rhs,
+            body_bb: else_bb,
+            body_args: else_args.clone(),
+            exit_bb: then_bb,
+            exit_args: then_args.clone(),
+            body_is_then: false,
+        })
+    }
+}
+
+priv fn opt_sm_find_param_idx(params: Vec<SsaBlockParam>, val: u64) -> Option<u64> {
+    for k in 0..params.len() {
+        if params[k].val == val { return .Some(k) }
+    }
+    .None
+}
+
+priv fn opt_sm_const_step(vidx: OptSmValIndex, latch_arg: u64, iv_val: u64) -> Option<i64> {
+    let inst = vidx.val_def_inst.lookup(latch_arg) ?? return .None
+    match inst {
+        .BinOp { op: .Add, lhs, rhs, tv, .. } => {
+            if !opt_sm_is_i32_proven(tv) { return .None }
+            if lhs == iv_val {
+                if vidx.const_i32s.lookup(rhs) is .Some(s) { return .Some(s.to_i64()) }
+            }
+            if rhs == iv_val {
+                if vidx.const_i32s.lookup(lhs) is .Some(s) { return .Some(s.to_i64()) }
+            }
+            .None
+        },
+        .BinOp { op: .Sub, lhs, rhs, tv, .. } => {
+            if !opt_sm_is_i32_proven(tv) { return .None }
+            if lhs == iv_val {
+                if vidx.const_i32s.lookup(rhs) is .Some(s) {
+                    let s64 = s.to_i64()
+                    return .Some(-s64)
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn opt_sm_check_bounded_trip(start: i64, limit: i64, step: i64, op: SsaBinOp) -> bool {
+    if step == 0 { return false }
+    if step > 0 {
+        match op {
+            .Lt => {
+                if start >= limit { return true }
+                let diff = limit - start
+                let trips = (diff + step - 1) / step
+                if trips > OPT_SM_CHUNK_I64 { return false }
+                let final_iv = start + trips * step
+                final_iv <= OPT_SM_I32_MAX_I64
+            },
+            .Le => {
+                if start > limit { return true }
+                let diff = limit - start
+                let trips = diff / step + 1
+                if trips > OPT_SM_CHUNK_I64 { return false }
+                let final_iv = start + trips * step
+                final_iv <= OPT_SM_I32_MAX_I64
+            },
+            _ => false,
+        }
+    } else {
+        let abs_step = -step
+        match op {
+            .Gt => {
+                if start <= limit { return true }
+                let diff = start - limit
+                let trips = (diff + abs_step - 1) / abs_step
+                if trips > OPT_SM_CHUNK_I64 { return false }
+                let final_iv = start - trips * abs_step
+                final_iv >= OPT_SM_I32_MIN_I64
+            },
+            .Ge => {
+                if start < limit { return true }
+                let diff = start - limit
+                let trips = diff / abs_step + 1
+                if trips > OPT_SM_CHUNK_I64 { return false }
+                let final_iv = start - trips * abs_step
+                final_iv >= OPT_SM_I32_MIN_I64
+            },
+            _ => false,
+        }
+    }
+}
+
+priv fn opt_sm_resolve_const_i32(f: SsaFunc, cfg: OptCfg, vidx: OptSmValIndex, val: u64) -> Option<i32> {
+    let cur = val
+    for _ in 0..4 {
+        if vidx.const_i32s.lookup(cur) is .Some(c) {
+            return .Some(c)
+        }
+        let def_bi = vidx.val_def_bb.lookup(cur) ?? return .None
+        let pidx = opt_sm_find_param_idx(f.blocks[def_bi].params, cur) ?? return .None
+        if cfg.norm_preds[def_bi].len() != 1u64 || !cfg.exc_preds[def_bi].is_empty() {
+            return .None
+        }
+        let pred_bi = cfg.norm_preds[def_bi][0]
+        if !cfg.reachable[pred_bi] { return .None }
+        let edges = opt_sm_term_edges_to(f.blocks[pred_bi].term, f.blocks[def_bi].id)
+        if edges.is_empty() { return .None }
+        let next_opt: Option<u64> = .None
+        for eargs in edges {
+            if pidx >= eargs.len() { return .None }
+            if next_opt is .Some(prev) {
+                if prev != eargs[pidx] { return .None }
+            } else {
+                next_opt = .Some(eargs[pidx])
+            }
+        }
+        cur = next_opt ?? return .None
+    }
+    vidx.const_i32s.lookup(cur)
+}
+
+priv fn opt_sm_val_is_nonneg_i32(f: SsaFunc, cfg: OptCfg, vidx: OptSmValIndex, val: u64) -> bool {
+    if opt_sm_resolve_const_i32(f, cfg, vidx, val) is .Some(c) {
+        return c >= 0
+    }
+    let inst = vidx.val_def_inst.lookup(val) ?? return false
+    match inst {
+        .BinOp { op: .BitAnd, lhs, rhs, tv, .. } => {
+            if !opt_sm_is_i32_proven(tv) { return false }
+            if vidx.const_i32s.lookup(lhs) is .Some(c) && c >= 0 { return true }
+            if vidx.const_i32s.lookup(rhs) is .Some(c) && c >= 0 { return true }
+            false
+        },
+        .BinOp { op: .UShr, rhs, tv, .. } => {
+            if !opt_sm_is_i32_proven(tv) { return false }
+            if vidx.const_i32s.lookup(rhs) is .Some(c) { return (c & 31) >= 1 }
+            false
+        },
+        .ArrayLen { tv, .. } => opt_sm_is_i32_proven(tv),
+        _ => false,
+    }
+}
+
+priv fn opt_sm_val_used_outside_header_term(f: SsaFunc, h_idx: u64, val: u64) -> bool {
+    for bi in 0..f.blocks.len() {
+        let b = f.blocks[bi]
+        for inst in b.insts {
+            let uses: Vec<u64> = []
+            ssa_inst_uses(inst, mut uses)
+            for u in uses {
+                if u == val { return true }
+            }
+        }
+        if bi != h_idx {
+            let tuses: Vec<u64> = []
+            ssa_term_uses(b.term, mut tuses)
+            for u in tuses {
+                if u == val { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn opt_sm_outside_uses_any_param(f: SsaFunc, lp: OptCfgLoop, params: Vec<SsaBlockParam>) -> bool {
+    let pset: Set<u64> = Set.new()
+    for p in params { pset.insert(p.val) }
+    for bi in 0..f.blocks.len() {
+        if lp.body_set.contains(bi) { continue }
+        let b = f.blocks[bi]
+        for inst in b.insts {
+            let uses: Vec<u64> = []
+            ssa_inst_uses(inst, mut uses)
+            for u in uses {
+                if pset.contains(u) { return true }
+            }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(b.term, mut tuses)
+        for u in tuses {
+            if pset.contains(u) { return true }
+        }
+    }
+    false
+}
+
+priv fn opt_sm_has_body_early_exit(f: SsaFunc, cfg: OptCfg, lp: OptCfgLoop) -> bool {
+    for bi in lp.body_idxs {
+        if bi == lp.header_idx { continue }
+        for s in cfg.norm_succs[bi] {
+            if !lp.body_set.contains(s) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn opt_sm_try_case_a(
+    mut f: SsaFunc,
+    cfg: OptCfg,
+    loops: Vec<OptCfgLoop>,
+    loop_idx: u64,
+    vidx: OptSmValIndex,
+    hdr: OptSmHeaderInfo,
+    outside_preds: Vec<u64>,
+    mut stats: OptLoopStripMineStats,
+) -> bool {
+    let lp = loops[loop_idx]
+    let h_idx = lp.header_idx
+    let h_id = f.blocks[h_idx].id
+    let l_idx = lp.latches[0]
+
+    // Normalize condition to (iv, eff_op, const_limit) with body_is_then semantics.
+    let eff_op = if hdr.body_is_then {
+        hdr.cmp_op
+    } else {
+        opt_sm_invert_cmp(hdr.cmp_op) ?? return false
+    }
+    let iv_val: u64 = 0u64
+    let limit_i32: i32 = 0
+    if opt_sm_find_param_idx(f.blocks[h_idx].params, hdr.cmp_lhs) is .Some(_)
+        && vidx.const_i32s.lookup(hdr.cmp_rhs) is .Some(lim)
+    {
+        iv_val = hdr.cmp_lhs
+        limit_i32 = lim
+    } else if opt_sm_find_param_idx(f.blocks[h_idx].params, hdr.cmp_rhs) is .Some(_)
+        && vidx.const_i32s.lookup(hdr.cmp_lhs) is .Some(lim)
+    {
+        iv_val = hdr.cmp_rhs
+        limit_i32 = lim
+        eff_op = opt_sm_flip_cmp(eff_op) ?? return false
+    } else {
+        return false
+    }
+
+    let iv_pidx = opt_sm_find_param_idx(f.blocks[h_idx].params, iv_val) ?? return false
+    if !opt_sm_is_i32_proven(SsaTypedVal {
+        ty: f.blocks[h_idx].params[iv_pidx].ty,
+        prov: f.blocks[h_idx].params[iv_pidx].prov,
+        rc: f.blocks[h_idx].params[iv_pidx].rc,
+    }) {
+        return false
+    }
+
+    // All outside entry edges must supply the same ConstI32 start value.
+    if outside_preds.is_empty() { return false }
+    let start_opt: Option<i32> = .None
+    for p_idx in outside_preds {
+        let edges = opt_sm_term_edges_to(f.blocks[p_idx].term, h_id)
+        if edges.is_empty() { return false }
+        for eargs in edges {
+            if iv_pidx >= eargs.len() { return false }
+            let sv = opt_sm_resolve_const_i32(f, cfg, vidx, eargs[iv_pidx]) ?? return false
+            if start_opt is .Some(prev) {
+                if prev != sv { return false }
+            } else {
+                start_opt = .Some(sv)
+            }
+        }
+    }
+    let start_i32 = start_opt ?? return false
+
+    // Latch backedge must apply a constant non-zero i32 step to `iv_val`.
+    let latch_edges = opt_sm_term_edges_to(f.blocks[l_idx].term, h_id)
+    if latch_edges.is_empty() { return false }
+    let step_opt: Option<i64> = .None
+    for largs in latch_edges {
+        if iv_pidx >= largs.len() { return false }
+        let st = opt_sm_const_step(vidx, largs[iv_pidx], iv_val) ?? return false
+        if step_opt is .Some(prev) {
+            if prev != st { return false }
+        } else {
+            step_opt = .Some(st)
+        }
+    }
+    let step_i64 = step_opt ?? return false
+    if !opt_sm_check_bounded_trip(start_i32.to_i64(), limit_i32.to_i64(), step_i64, eff_op) {
+        return false
+    }
+
+    let need_preheader = !opt_sm_enclosing_has_check(f, loops, loop_idx)
+    if need_preheader {
+        if outside_preds.len() == 1u64
+            && cfg.norm_succs[outside_preds[0]].len() == 1u64
+            && cfg.exc_succs[outside_preds[0]].is_empty()
+            && f.blocks[outside_preds[0]].term is .Br { .. }
+        {
+            f.blocks[outside_preds[0]].insts.push(.CheckInterrupt)
+            stats.preheader_checks_inserted += 1u64
+        } else {
+            // Ensure no outside predecessor is an Invoke edge (cannot safely split).
+            for p_idx in outside_preds {
+                if f.blocks[p_idx].term is .Invoke { .. } { return false }
+            }
+            let guard_id = ssa_add_block(mut f, "sm.guard")
+            let h_params = f.blocks[h_idx].params.clone()
+            let g_args: Vec<u64> = []
+            for hp in h_params {
+                let gv = ssa_alloc_val(mut f)
+                f.blocks[guard_id].params.push(SsaBlockParam {
+                    val: gv,
+                    ty: hp.ty,
+                    prov: hp.prov,
+                    rc: hp.rc,
+                })
+                g_args.push(gv)
+            }
+            f.blocks[guard_id].insts.push(.CheckInterrupt)
+            f.blocks[guard_id].term = .Br { target: h_id, args: move g_args }
+            for p_idx in outside_preds {
+                f.blocks[p_idx].term = opt_sm_redirect_term(f.blocks[p_idx].term.clone(), h_id, guard_id, .None)
+            }
+            stats.preheader_checks_inserted += 1u64
+        }
+    }
+
+    // Remove CheckInterrupt from loop header H.
+    let new_insts: Vec<SsaInst> = []
+    let removed: u64 = 0u64
+    for inst in f.blocks[h_idx].insts {
+        if inst is .CheckInterrupt {
+            removed += 1u64
+        } else {
+            new_insts.push(inst.clone())
+        }
+    }
+    f.blocks[h_idx].insts = move new_insts
+    stats.loops_bounded_elided += 1u64
+    stats.checks_eliminated_from_inner += removed
+    true
+}
+
+priv fn opt_sm_try_case_b(
+    mut f: SsaFunc,
+    cfg: OptCfg,
+    lp: OptCfgLoop,
+    vidx: OptSmValIndex,
+    hdr: OptSmHeaderInfo,
+    outside_preds: Vec<u64>,
+    mut stats: OptLoopStripMineStats,
+) -> bool {
+    let h_idx = lp.header_idx
+    let h_id = f.blocks[h_idx].id
+    let l_idx = lp.latches[0]
+    if l_idx == h_idx || hdr.body_bb == h_id { return false }
+    if outside_preds.len() != 1u64 { return false }
+    let p_idx = outside_preds[0]
+
+    // Require header condition equivalent to `iv < limit` (with body on then edge).
+    let eff_op = if hdr.body_is_then {
+        hdr.cmp_op
+    } else {
+        opt_sm_invert_cmp(hdr.cmp_op) ?? return false
+    }
+    let iv_val: u64 = 0u64
+    let limit_val: u64 = 0u64
+    if opt_sm_find_param_idx(f.blocks[h_idx].params, hdr.cmp_lhs) is .Some(_) && eff_op == .Lt {
+        iv_val = hdr.cmp_lhs
+        limit_val = hdr.cmp_rhs
+    } else if opt_sm_find_param_idx(f.blocks[h_idx].params, hdr.cmp_rhs) is .Some(_) && eff_op == .Gt {
+        iv_val = hdr.cmp_rhs
+        limit_val = hdr.cmp_lhs
+    } else {
+        return false
+    }
+
+    let iv_pidx = opt_sm_find_param_idx(f.blocks[h_idx].params, iv_val) ?? return false
+    let iv_param = f.blocks[h_idx].params[iv_pidx]
+    if !opt_sm_is_i32_proven(SsaTypedVal { ty: iv_param.ty, prov: iv_param.prov, rc: iv_param.rc }) {
+        return false
+    }
+
+    let lim_tv = vidx.val_tv.lookup(limit_val) ?? return false
+    if !opt_sm_is_i32_proven(lim_tv) { return false }
+
+    // Header must contain only CheckInterrupt, pure operand-less constants, `cmp`,
+    // and an optional `TypeGuard(.IsTruthy)` wrapping `cmp`.
+    let kept_consts: Vec<SsaInst> = []
+    let removed_checks: u64 = 0u64
+    for i in 0..f.blocks[h_idx].insts.len() {
+        let inst = f.blocks[h_idx].insts[i]
+        if inst is .CheckInterrupt {
+            removed_checks += 1u64
+        } else if i == hdr.cmp_idx {
+            // Re-emitted as outer_cond in sm.outer.
+        } else if hdr.guard_idx is .Some(gi) && i == gi {
+            // Eliminated: outer_cond is already proven bool.
+        } else if opt_sm_inst_is_pure_const(inst) {
+            kept_consts.push(inst.clone())
+        } else {
+            return false
+        }
+    }
+    if removed_checks == 0u64 { return false }
+    if opt_sm_val_used_outside_header_term(f, h_idx, hdr.cond_val) { return false }
+    if hdr.guard_idx is .Some(_) {
+        // Ensure `cmp_val` is used only by the unwrapped header TypeGuard.
+        for bi in 0..f.blocks.len() {
+            let b = f.blocks[bi]
+            for ii in 0..b.insts.len() {
+                if bi == h_idx && hdr.guard_idx == .Some(ii) { continue }
+                let uses: Vec<u64> = []
+                ssa_inst_uses(b.insts[ii], mut uses)
+                for u in uses {
+                    if u == hdr.cmp_val { return false }
+                }
+            }
+            let tuses: Vec<u64> = []
+            ssa_term_uses(b.term, mut tuses)
+            for u in tuses {
+                if u == hdr.cmp_val { return false }
+            }
+        }
+    }
+
+    // `limit` must be loop-invariant: either a ConstI32 defined inside H (kept in sm.outer)
+    // or defined outside the loop and dominating preheader P.
+    let lim_def_bi = vidx.val_def_bb.lookup(limit_val) ?? return false
+    if lim_def_bi == h_idx {
+        if !(vidx.const_i32s.lookup(limit_val) is .Some(_)) { return false }
+    } else {
+        if lp.body_set.contains(lim_def_bi) { return false }
+        if !opt_cfg_dom_has(cfg, p_idx, lim_def_bi) { return false }
+    }
+
+    // All preheader edges to H must pass a proven non-negative i32 `iv_init`.
+    let pre_edges = opt_sm_term_edges_to(f.blocks[p_idx].term, h_id)
+    if pre_edges.is_empty() { return false }
+    for eargs in pre_edges {
+        if iv_pidx >= eargs.len() { return false }
+        if !opt_sm_val_is_nonneg_i32(f, cfg, vidx, eargs[iv_pidx]) { return false }
+    }
+
+    // Latch backedge must compute `iv_next = iv + 1` (i32 proven unboxed).
+    let latch_edges = opt_sm_term_edges_to(f.blocks[l_idx].term, h_id)
+    if latch_edges.is_empty() { return false }
+    for largs in latch_edges {
+        if iv_pidx >= largs.len() { return false }
+        let st = opt_sm_const_step(vidx, largs[iv_pidx], iv_val) ?? return false
+        if st != 1 { return false }
+    }
+
+    // If the loop body has early exits, reject if any block outside the loop
+    // directly references H's block params (values exiting early must flow via edge args).
+    if opt_sm_has_body_early_exit(f, cfg, lp) && opt_sm_outside_uses_any_param(f, lp, f.blocks[h_idx].params) {
+        return false
+    }
+
+    // Rewrite into 2-level strip-mined loop:
+    //   sm.outer (id = h_id, params = H.params):
+    //     CheckInterrupt; kept_consts; cond_o = iv < limit; CondBr cond_o, sm.chk, orig_exit
+    //   sm.chk:
+    //     c2048 = 2048; rem = limit - iv; has_full = rem > 2048; CondBr has_full, sm.cf, sm.cl
+    //   sm.cf:
+    //     ce_full = iv + 2048; Br sm.inner(outer_params..., ce_full)
+    //   sm.cl:
+    //     Br sm.inner(outer_params..., limit)
+    //   sm.inner (params = inner_params..., chunk_end):
+    //     cond_i = inner_iv < chunk_end; CondBr cond_i, body_bb(remapped(body_args)), sm.outer(inner_params...)
+    let orig_params = f.blocks[h_idx].params.clone()
+    let outer_param_vals: Vec<u64> = []
+    let inner_param_vals: Vec<u64> = []
+    let param_remap: Map<u64, u64> = Map.new()
+
+    let chk_id = ssa_add_block(mut f, "sm.chk")
+    let cf_id = ssa_add_block(mut f, "sm.cf")
+    let cl_id = ssa_add_block(mut f, "sm.cl")
+    let inner_id = ssa_add_block(mut f, "sm.inner")
+
+    for op in orig_params {
+        let np = ssa_alloc_val(mut f)
+        f.blocks[inner_id].params.push(SsaBlockParam {
+            val: np,
+            ty: op.ty,
+            prov: op.prov,
+            rc: op.rc,
+        })
+        outer_param_vals.push(op.val)
+        inner_param_vals.push(np)
+        param_remap.insert(op.val, np)
+    }
+    let chunk_end_val = ssa_alloc_val(mut f)
+    let i32_tv = SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed }
+    let bool_tv = SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed }
+    f.blocks[inner_id].params.push(SsaBlockParam {
+        val: chunk_end_val,
+        ty: .I32,
+        prov: .Proven,
+        rc: .Unboxed,
+    })
+
+    // sm.outer (reuses h_idx / h_id).
+    let outer_insts: Vec<SsaInst> = [.CheckInterrupt]
+    for ci in kept_consts {
+        outer_insts.push(ci.clone())
+    }
+    outer_insts.push(.BinOp {
+        dst: hdr.cmp_val,
+        op: .Lt,
+        lhs: iv_val,
+        rhs: limit_val,
+        tv: bool_tv,
+    })
+    f.blocks[h_idx].insts = move outer_insts
+    f.blocks[h_idx].term = .CondBr {
+        cond: hdr.cmp_val,
+        then_bb: chk_id,
+        then_args: [],
+        else_bb: hdr.exit_bb,
+        else_args: hdr.exit_args.clone(),
+    }
+
+    // sm.chk: overflow-free rem = limit - iv (guaranteed in [1, INT32_MAX]).
+    let c2048 = ssa_alloc_val(mut f)
+    let rem_val = ssa_alloc_val(mut f)
+    let has_full_val = ssa_alloc_val(mut f)
+    f.blocks[chk_id].insts.push(.ConstI32 { dst: c2048, val: OPT_STRIP_MINE_CHUNK })
+    f.blocks[chk_id].insts.push(.BinOp { dst: rem_val, op: .Sub, lhs: limit_val, rhs: iv_val, tv: i32_tv })
+    f.blocks[chk_id].insts.push(.BinOp { dst: has_full_val, op: .Gt, lhs: rem_val, rhs: c2048, tv: bool_tv })
+    f.blocks[chk_id].term = .CondBr {
+        cond: has_full_val,
+        then_bb: cf_id,
+        then_args: [],
+        else_bb: cl_id,
+        else_args: [],
+    }
+
+    // sm.cf: chunk_end = iv + 2048 (guaranteed < limit <= INT32_MAX).
+    let ce_full = ssa_alloc_val(mut f)
+    let cf_args = outer_param_vals.clone()
+    cf_args.push(ce_full)
+    f.blocks[cf_id].insts.push(.BinOp { dst: ce_full, op: .Add, lhs: iv_val, rhs: c2048, tv: i32_tv })
+    f.blocks[cf_id].term = .Br { target: inner_id, args: move cf_args }
+
+    // sm.cl: chunk_end = limit.
+    let cl_args = outer_param_vals.clone()
+    cl_args.push(limit_val)
+    f.blocks[cl_id].term = .Br { target: inner_id, args: move cl_args }
+
+    // sm.inner: NO CheckInterrupt.
+    let empty_narrow: Map<u64, u64> = Map.new()
+    let empty_bb: Map<u64, u64> = Map.new()
+    let inner_iv = inner_param_vals[iv_pidx]
+    let inner_cond = ssa_alloc_val(mut f)
+    let remapped_body_args = opt_map_vec(hdr.body_args, param_remap, empty_narrow)
+    f.blocks[inner_id].insts.push(.BinOp { dst: inner_cond, op: .Lt, lhs: inner_iv, rhs: chunk_end_val, tv: bool_tv })
+    f.blocks[inner_id].term = .CondBr {
+        cond: inner_cond,
+        then_bb: hdr.body_bb,
+        then_args: move remapped_body_args,
+        else_bb: h_id,
+        else_args: move inner_param_vals,
+    }
+
+    // Remap body block uses of H.params -> inner_params and redirect backedges to sm.inner.
+    for bi in lp.body_idxs {
+        if bi == h_idx { continue }
+        let old_insts = f.blocks[bi].insts.clone()
+        let new_insts: Vec<SsaInst> = []
+        for inst in old_insts {
+            let nd = ssa_inst_def(inst)
+            new_insts.push(opt_remap_inst(inst, param_remap, empty_narrow, nd, 0u64))
+        }
+        f.blocks[bi].insts = move new_insts
+        let remapped_term = opt_remap_term(f.blocks[bi].term.clone(), param_remap, empty_narrow, empty_bb, false)
+        f.blocks[bi].term = opt_sm_redirect_term(remapped_term, h_id, inner_id, .Some(chunk_end_val))
+    }
+
+    stats.loops_strip_mined += 1u64
+    stats.checks_eliminated_from_inner += removed_checks
+    true
+}
+
+priv fn opt_sm_func(mut f: SsaFunc, mut stats: OptLoopStripMineStats) {
+    if f.blocks.is_empty() { return }
+    let processed_headers: Set<u64> = Set.new()
+    let max_iters = f.blocks.len() + 1u64
+    let iter: u64 = 0u64
+    while iter < max_iters {
+        iter += 1u64
+        let cfg = opt_cfg_build(f)
+        let loops = opt_cfg_find_natural_loops(cfg)
+        if loops.is_empty() { return }
+        let vidx = opt_sm_index_func(f)
+        let changed = for li in 0..loops.len() {
+            let lp = loops[li]
+            let h_idx = lp.header_idx
+            let h_id = f.blocks[h_idx].id
+            if processed_headers.contains(h_id) { continue }
+            processed_headers.insert(h_id)
+
+            stats.loops_checked += 1u64
+            if h_idx == 0u64 || !lp.has_outside_entry || !lp.is_reducible || lp.latches.len() != 1u64 {
+                stats.skipped_shape += 1u64
+                continue
+            }
+            if !opt_sm_loop_is_innermost(loops, li) {
+                stats.skipped_nested += 1u64
+                continue
+            }
+            if !opt_sm_block_has_check(f.blocks[h_idx]) {
+                stats.skipped_shape += 1u64
+                continue
+            }
+
+            // Reject loops with exception edges, unwind targets, forbidden ops, or inner CheckInterrupts.
+            let bad_body = false
+            for bi in lp.body_idxs {
+                let b = f.blocks[bi]
+                if !cfg.exc_preds[bi].is_empty() || b.unwind_target is .Some(_) {
+                    bad_body = true
+                    break
+                }
+                if b.term is .Invoke { .. } | .Throw { .. } {
+                    bad_body = true
+                    break
+                }
+                for inst in b.insts {
+                    if opt_sm_inst_forbidden(inst) {
+                        bad_body = true
+                        break
+                    }
+                    if bi != h_idx && (inst is .CheckInterrupt) {
+                        bad_body = true
+                        break
+                    }
+                }
+                if bad_body { break }
+            }
+            if bad_body {
+                stats.skipped_effect += 1u64
+                continue
+            }
+
+            let hdr = match opt_sm_parse_header(f, cfg, lp, vidx) {
+                .Some(h) => h,
+                .None => {
+                    stats.skipped_shape += 1u64
+                    continue
+                },
+            }
+            let outside_preds = opt_sm_collect_outside_preds(cfg, lp)
+            if outside_preds.is_empty() {
+                stats.skipped_shape += 1u64
+                continue
+            }
+
+            // Try Case A (small statically bounded inner loop <= 2048 trips).
+            if opt_sm_try_case_a(mut f, cfg, loops, li, vidx, hdr, outside_preds, mut stats) {
+                break true
+            }
+            // Try Case B (general counted loop -> 2-level strip-mined chunk loop).
+            if opt_sm_try_case_b(mut f, cfg, lp, vidx, hdr, outside_preds, mut stats) {
+                break true
+            }
+            stats.skipped_iv += 1u64
+        } else {
+            false
+        }
+        if !changed { return }
+    }
+}
+
+/// Strip-mine or hoist `CheckInterrupt` out of innermost counted `i32` loops
+/// while preserving bounded `P2` preemption (`<= 2048` iterations).
+pub fn opt_loop_strip_mine_module(m: SsaModule) -> (SsaModule, OptLoopStripMineStats) {
+    let out = m.clone()
+    let stats = opt_loop_strip_mine_empty_stats()
+    for f in mut out.functions {
+        opt_sm_func(mut f, mut stats)
+    }
+    (move out, stats)
+}
