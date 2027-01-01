@@ -67958,6 +67958,32 @@ static inline bool js_aot_can_cache_add_prop(JSContext *ctx, JSObject *p, JSAtom
     return true;
 }
 
+static inline bool js_aot_ensure_global_shape_hashed(JSContext *ctx, JSObject *p) {
+    if (unlikely(!p || !p->shape))
+        return false;
+    if (likely(p->shape->is_hashed))
+        return true;
+    if (!JS_IsObject(ctx->global_obj) ||
+        p != JS_VALUE_GET_OBJ(ctx->global_obj) ||
+        JS_REF_COUNT(p->shape) != 1)
+        return false;
+    JSRuntime *rt = ctx->rt;
+    if (2 * (rt->shape_hash_count + 1) > rt->shape_hash_size) {
+        if (resize_shape_hash(rt, rt->shape_hash_bits + 1))
+            return false;
+    }
+    JSShape *sh = p->shape;
+    uint32_t h = shape_initial_hash(sh->proto);
+    const JSShapeProperty *props = get_shape_prop(sh);
+    for (int i = 0; i < sh->prop_count; i++) {
+        h = shape_hash(rt, h, props[i].atom, props[i].flags);
+    }
+    sh->hash = h;
+    sh->is_hashed = true;
+    js_shape_hash_link(rt, sh);
+    return true;
+}
+
 JSValue JS_AotIcGetLen(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const char *name, size_t name_len) {
     if (!ctx || !ctx->rt) return JS_UNDEFINED;
     if (JS_IsUninitialized(obj)) obj = ctx->global_obj;
@@ -68010,7 +68036,7 @@ JSValue JS_AotIcGetLen(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, cons
         bool exo_ok = !is_exo ||
             (js_aot_is_exotic_ic_class(p->class_id) &&
              js_aot_atom_is_safe_exotic_prop(ctx->rt, atom, p->class_id));
-        if (exo_ok && p->shape && p->shape->is_hashed) {
+        if (exo_ok && p->shape && (p->shape->is_hashed || js_aot_ensure_global_shape_hashed(ctx, p))) {
             uint16_t cur_ep = ctx->rt->aot_proto_epoch;
             bool cached = false;
             JSObject *h = p;
