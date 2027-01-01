@@ -1,0 +1,536 @@
+namespace jam_compiler
+
+// Stage 4A codec LLVM IR emitters:
+//   - SSA_INTR_JSON_STRINGIFY_SHAPE (0x1004B): proto_epoch-guarded inline shape serializer
+//   - SSA_INTR_REGEX_EXEC_STATIC    (0x1004C): proto_epoch-guarded static RegExp exec
+//   - SSA_INTR_REGEX_TEST_STATIC    (0x1004D): proto_epoch-guarded static RegExp test
+//   - SSA_INTR_STR_BUILDER_APPEND   (0x1004E): arena string-builder append (WTF-8 pair safe)
+//
+// Zero undefined external symbols (JAM1 relocation-free invariant): all host ops
+// dispatch through `%ctx->api` vtable slots. Binary-size hygiene: non-interpolating.
+
+priv fn ssa_ir_emit_raw_bytes_const(mut out: str, sym: str, bytes: [u8]) {
+    out.push("@")
+    out.push(sym)
+    out.push(" = private unnamed_addr constant [")
+    ssa_ir_push_u64(mut out, bytes.len())
+    out.push(" x i8] c\"")
+    for b in bytes {
+        out.push("\\")
+        out.push(ssa_ir_hex_nibble((b >> 4) & 0x0fu8))
+        out.push(ssa_ir_hex_nibble(b & 0x0fu8))
+    }
+    out.push("\"\n")
+}
+
+/// Emit immutable, relocation-free `.rodata` descriptor arrays for `OptCodecsPlan`.
+pub fn ssa_emit_codecs_rodata(mut out: str, plan: OptCodecsPlan) {
+    for jd in plan.json_shapes {
+        if !jd.encoded.is_empty() {
+            let sym = ".json_desc."
+            ssa_ir_push_u32(mut sym, jd.id)
+            ssa_ir_emit_raw_bytes_const(mut out, sym, jd.encoded)
+        }
+    }
+    for rx in plan.regexes {
+        if !rx.desc_bytes.is_empty() {
+            let sym = ".rx_desc."
+            ssa_ir_push_u32(mut sym, rx.id)
+            ssa_ir_emit_raw_bytes_const(mut out, sym, rx.desc_bytes)
+        }
+    }
+}
+
+priv fn ssa_codec_proto_guard(mut out: str, mut st: SsaEmitFnState, seq: u64, ok_lbl: str, fb_lbl: str) {
+    let seq_s = ssa_ir_u64_str(seq)
+    let ep_ptr = if !st.proto_epoch_ptr.is_empty() {
+        st.proto_epoch_ptr.clone()
+    } else {
+        ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_PROTO_EPOCH_PTR, "ptr", 8u32)
+    }
+    let chk_lbl = ssa_ir_lbl_seq("cd_ec_", seq)
+    let nn = ssa_icmp(mut out, mut st, "cd_en", "ne", "ptr", ep_ptr, "null")
+    let nn_e = ssa_expect_i1(mut out, mut st, "cd_ne", nn, true)
+    ssa_ir_cond_br(mut out, nn_e, chk_lbl, fb_lbl)
+    ssa_ir_label(mut out, chk_lbl); st.cur_lbl = chk_lbl
+    ssa_ir_tmpl_seq(mut out, "  %cd_ev_~ = load i16, ptr `\n  %cd_eo_~ = icmp eq i16 %cd_ev_~, 1\n  %cd_ee_~ = call i1 @llvm.expect.i1(i1 %cd_eo_~, i1 true)\n", seq_s, ep_ptr, "", "")
+    ssa_ir_cond_br(mut out, ssa_ir_lbl_seq("%cd_ee_", seq), ok_lbl, fb_lbl)
+}
+
+priv fn ssa_codec_find_const_i32(f: SsaFunc, target: u64) -> Option<i32> {
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .ConstI32 { dst, val } && dst == target {
+                return .Some(val)
+            }
+        }
+    }
+    .None
+}
+
+priv fn ssa_codec_find_const_str(f: SsaFunc, st: SsaEmitFnState, target: u64) -> Option<str> {
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .ConstStr { dst, str_id } && dst == target && str_id < st.strings.len() {
+                return .Some(st.strings[str_id].clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn ssa_codec_find_json_shape_id(f: SsaFunc, st: SsaEmitFnState, args: [u64]) -> Option<u64> {
+    if args.len() >= 3u64 {
+        let f0 = args[2]
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .FieldGet { dst, shape_id, .. } && dst == f0 {
+                    return .Some(shape_id)
+                }
+            }
+        }
+    }
+    if args.len() >= 2u64 {
+        if st.val_tv.lookup(args[1]) is .Some(otv) && otv.ty is .Shape { shape_id } {
+            return .Some(shape_id)
+        }
+    }
+    .None
+}
+
+priv fn ssa_codec_append_str(
+    mut out: str,
+    mut st: SsaEmitFnState,
+    acc_p: str,
+    acc_l: str,
+    add_p: str,
+    add_l: str,
+) -> (str, str) {
+    let arena = ssa_load_arena(mut out, mut st)
+    let (opp, olp) = ssa_emit_out_str_allocs(mut out, mut st)
+    let cfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_STR_CONCAT)
+    ssa_ir_call_arena_str_concat(mut out, cfn, arena, acc_p, acc_l, add_p, add_l, opp, olp)
+    let rp = ssa_ir_load(mut out, mut st, "cb_p", "ptr", opp)
+    let rl = ssa_ir_load(mut out, mut st, "cb_l", "i64", olp)
+    (rp, rl)
+}
+
+priv fn ssa_codec_append_wtf8(
+    mut out: str,
+    mut st: SsaEmitFnState,
+    acc_p: str,
+    acc_l: str,
+    add_p: str,
+    add_l: str,
+) -> (str, str) {
+    // Fast path avoids web_aot_op when neither boundary byte is 0xED (WTF-8 surrogate lead).
+    let seq = st.tmp_seq; st.tmp_seq += 1
+    let seq_s = ssa_ir_u64_str(seq)
+    let bchk_l = ssa_ir_lbl_seq("sb_bc_", seq)
+    let w8_l = ssa_ir_lbl_seq("sb_w8_", seq)
+    let cat_l = ssa_ir_lbl_seq("sb_ct_", seq)
+    let jn_l = ssa_ir_lbl_seq("sb_jn_", seq)
+    let a3 = ssa_icmp(mut out, mut st, "sb_a3", "uge", "i64", acc_l, "3")
+    let c3 = ssa_icmp(mut out, mut st, "sb_c3", "uge", "i64", add_l, "3")
+    let both3 = ssa_ir_and1(mut out, mut st, "sb_b3", a3, c3)
+    ssa_ir_cond_br(mut out, both3, bchk_l, cat_l)
+    ssa_ir_label(mut out, bchk_l); st.cur_lbl = bchk_l
+    let off = ssa_ir_bop(mut out, mut st, "sb_of", "sub i64", acc_l, "3")
+    let ap3 = ssa_ir_gep_off(mut out, mut st, "sb_ap", "i8", acc_p, off)
+    let ab = ssa_ir_load(mut out, mut st, "sb_ab", "i8", ap3)
+    let cb = ssa_ir_load(mut out, mut st, "sb_cb", "i8", add_p)
+    let aed = ssa_icmp(mut out, mut st, "sb_ae", "eq", "i8", ab, "-19")
+    let ced = ssa_icmp(mut out, mut st, "sb_ce", "eq", "i8", cb, "-19")
+    let may_m = ssa_ir_and1(mut out, mut st, "sb_mm", aed, ced)
+    ssa_ir_cond_br(mut out, may_m, w8_l, cat_l)
+    ssa_ir_label(mut out, w8_l); st.cur_lbl = w8_l
+    let (wpp, wlp) = ssa_emit_out_str_allocs(mut out, mut st)
+    let _rc = ssa_emit_call_web_aot_op(mut out, mut st, "sb_wr", "16", "0.0", acc_p, acc_l, add_p, add_l, "null", "0", wpp, wlp)
+    ssa_emit_exc_check(mut out, mut st)
+    let wp = ssa_ir_load(mut out, mut st, "sb_wp", "ptr", wpp)
+    let wl = ssa_ir_load(mut out, mut st, "sb_wl", "i64", wlp)
+    let w_end = st.cur_lbl.clone()
+    ssa_ir_br(mut out, jn_l)
+    ssa_ir_label(mut out, cat_l); st.cur_lbl = cat_l
+    let (cp, cl) = ssa_codec_append_str(mut out, mut st, acc_p, acc_l, add_p, add_l)
+    let c_end = st.cur_lbl.clone()
+    ssa_ir_br(mut out, jn_l)
+    ssa_ir_label(mut out, jn_l); st.cur_lbl = jn_l
+    let rp = ssa_ir_phi2_t(mut out, mut st, ssa_ir_lbl_seq("sb_rp", seq), "ptr", wp, w_end, cp, c_end)
+    let rl = ssa_ir_phi2_t(mut out, mut st, ssa_ir_lbl_seq("sb_rl", seq), "i64", wl, w_end, cl, c_end)
+    let _ = seq_s
+    (rp, rl)
+}
+
+priv fn ssa_codec_val_to_str_parts(mut out: str, mut st: SsaEmitFnState, val_id: u64) -> (str, str) {
+    let at = ssa_val_ty(st, val_id)
+    if at == "{ ptr, i64 }" {
+        return ssa_emit_extract_str_parts(mut out, mut st, val_id)
+    }
+    if at == "i1" {
+        let (tp, tl) = ssa_emit_extra_str_parts(st, "true")
+        let (fp, fl) = ssa_emit_extra_str_parts(st, "false")
+        let p = ssa_ir_sel(mut out, mut st, "cb_bp", ssa_ir_val_name(val_id), "ptr", tp, fp)
+        let l = ssa_ir_sel(mut out, mut st, "cb_bl", ssa_ir_val_name(val_id), "i64", tl, fl)
+        return (p, l)
+    }
+    if at == "i32" || at == "double" {
+        let arena = ssa_load_arena(mut out, mut st)
+        let (opp, olp) = ssa_emit_out_str_allocs(mut out, mut st)
+        if at == "i32" {
+            let v64 = ssa_ir_cvt(mut out, mut st, "cb_i", "sext i32", ssa_ir_val_name(val_id), "i64")
+            let ifn = ssa_load_api_fn(mut out, mut st, HOST_API_F_I64_TO_STR)
+            ssa_ir_call_ctx_fmt_out2(mut out, ifn, arena, "i64", v64, opp, olp)
+        } else {
+            let ffn = ssa_load_api_fn(mut out, mut st, HOST_API_F_F64_TO_STR)
+            ssa_ir_call_ctx_fmt_out2(mut out, ffn, arena, "double", ssa_ir_val_name(val_id), opp, olp)
+        }
+        return (ssa_ir_load(mut out, mut st, "cb_sp", "ptr", opp), ssa_ir_load(mut out, mut st, "cb_sl", "i64", olp))
+    }
+    ssa_emit_str_arg_parts(mut out, mut st, val_id)
+}
+
+priv fn ssa_codec_json_val_parts(mut out: str, mut st: SsaEmitFnState, val_id: u64) -> Option<(str, str)> {
+    let at = ssa_val_ty(st, val_id)
+    if at == "i1" {
+        let (tp, tl) = ssa_emit_extra_str_parts(st, "true")
+        let (fp, fl) = ssa_emit_extra_str_parts(st, "false")
+        let p = ssa_ir_sel(mut out, mut st, "jb_p", ssa_ir_val_name(val_id), "ptr", tp, fp)
+        let l = ssa_ir_sel(mut out, mut st, "jb_l", ssa_ir_val_name(val_id), "i64", tl, fl)
+        return .Some((p, l))
+    }
+    if at == "i32" {
+        let arena = ssa_load_arena(mut out, mut st)
+        let (opp, olp) = ssa_emit_out_str_allocs(mut out, mut st)
+        let v64 = ssa_ir_cvt(mut out, mut st, "ji_i", "sext i32", ssa_ir_val_name(val_id), "i64")
+        let ifn = ssa_load_api_fn(mut out, mut st, HOST_API_F_I64_TO_STR)
+        ssa_ir_call_ctx_fmt_out2(mut out, ifn, arena, "i64", v64, opp, olp)
+        return .Some((ssa_ir_load(mut out, mut st, "ji_p", "ptr", opp), ssa_ir_load(mut out, mut st, "ji_l", "i64", olp)))
+    }
+    if at == "double" {
+        // Exact ECMA-262 JSON.stringify(number): NaN/±Infinity -> "null", ±0.0 -> "0".
+        let seq = st.tmp_seq; st.tmp_seq += 1
+        let fin_l = ssa_ir_lbl_seq("jf_fn_", seq)
+        let nz_l = ssa_ir_lbl_seq("jf_nz_", seq)
+        let nf_l = ssa_ir_lbl_seq("jf_nf_", seq)
+        let z_l = ssa_ir_lbl_seq("jf_z_", seq)
+        let jn_l = ssa_ir_lbl_seq("jf_jn_", seq)
+        let fv = ssa_ir_val_name(val_id)
+        let bits = ssa_ir_cvt(mut out, mut st, "jf_b", "bitcast double", fv, "i64")
+        let exp = ssa_ir_bop(mut out, mut st, "jf_ex", "and i64", bits, "9218868437227405312")
+        let is_fin = ssa_icmp(mut out, mut st, "jf_ok", "ne", "i64", exp, "9218868437227405312")
+        ssa_ir_cond_br(mut out, is_fin, fin_l, nf_l)
+        ssa_ir_label(mut out, nf_l); st.cur_lbl = nf_l.clone()
+        let (np, nl) = ssa_emit_extra_str_parts(st, "null")
+        ssa_ir_br(mut out, jn_l)
+        ssa_ir_label(mut out, fin_l); st.cur_lbl = fin_l
+        let is_z = ssa_ir_bop(mut out, mut st, "jf_iz", "fcmp oeq double", fv, "0.0")
+        ssa_ir_cond_br(mut out, is_z, z_l, nz_l)
+        ssa_ir_label(mut out, z_l); st.cur_lbl = z_l.clone()
+        let (zp, zl) = ssa_emit_extra_str_parts(st, "0")
+        ssa_ir_br(mut out, jn_l)
+        ssa_ir_label(mut out, nz_l); st.cur_lbl = nz_l
+        let arena = ssa_load_arena(mut out, mut st)
+        let (opp, olp) = ssa_emit_out_str_allocs(mut out, mut st)
+        let ffn = ssa_load_api_fn(mut out, mut st, HOST_API_F_F64_TO_STR)
+        ssa_ir_call_ctx_fmt_out2(mut out, ffn, arena, "double", fv, opp, olp)
+        let fp = ssa_ir_load(mut out, mut st, "jf_p", "ptr", opp)
+        let fl = ssa_ir_load(mut out, mut st, "jf_l", "i64", olp)
+        let nz_end = st.cur_lbl.clone()
+        ssa_ir_br(mut out, jn_l)
+        ssa_ir_label(mut out, jn_l); st.cur_lbl = jn_l
+        let rp = ssa_next_tmp(mut st, "jf_rp")
+        ssa_ir_assign_t(mut out, rp, "phi ptr [ ")
+        out.push(np); out.push(", %"); out.push(nf_l); out.push(" ], [ ")
+        out.push(zp); out.push(", %"); out.push(z_l); out.push(" ], [ ")
+        out.push(fp); out.push(", %"); out.push(nz_end); out.push(" ]\n")
+        let rl = ssa_next_tmp(mut st, "jf_rl")
+        ssa_ir_assign_t(mut out, rl, "phi i64 [ ")
+        out.push(nl); out.push(", %"); out.push(nf_l); out.push(" ], [ ")
+        out.push(zl); out.push(", %"); out.push(z_l); out.push(" ], [ ")
+        out.push(fl); out.push(", %"); out.push(nz_end); out.push(" ]\n")
+        return .Some((rp, rl))
+    }
+    if at == "{ ptr, i64 }" {
+        let (ip, il) = ssa_emit_extract_str_parts(mut out, mut st, val_id)
+        let (opp, olp) = ssa_emit_str_out_call_1(mut out, mut st, HOST_API_F_JSON_ESCAPE_STR, true, ip, il)
+        return .Some((ssa_ir_load(mut out, mut st, "js_p", "ptr", opp), ssa_ir_load(mut out, mut st, "js_l", "i64", olp)))
+    }
+    .None
+}
+
+priv fn ssa_codec_json_fallback(mut out: str, mut st: SsaEmitFnState, obj_id: u64, shape_opt: Option<u64>) -> str {
+    let obj_i64 = if ssa_val_ty(st, obj_id) == "ptr" {
+        if shape_opt is .Some(sid) {
+            ssa_emit_arena_obj_materialize(mut out, mut st, ssa_ir_val_name(obj_id), sid)
+        } else {
+            ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(obj_id), "ptr")
+        }
+    } else {
+        ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(obj_id), ssa_val_ty(st, obj_id))
+    }
+    let j_obj = ssa_emit_global_get_name(mut out, mut st, "JSON")
+    let (mp, ml) = ssa_emit_extra_str_parts(st, "stringify")
+    let argv_p = ssa_ir_alloca_align(mut out, mut st, "jfb_a", "i64, align 8")
+    ssa_ir_store(mut out, "i64", obj_i64, argv_p)
+    let hfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_IC_CALL_METHOD)
+    let sid = ssa_emit_alloc_ic_site(mut st)
+    let r = ssa_emit_ic_call_site_raw(mut out, mut st, "jfb_r", hfn, sid, j_obj, mp, ml, 1u64, argv_p)
+    ssa_emit_exc_check(mut out, mut st)
+    r
+}
+
+priv fn ssa_codec_json_field_key(st: SsaEmitFnState, shape_id: u64, fi: u64) -> Option<(str, str)> {
+    if shape_id >= st.shapes.len() || fi >= st.shapes[shape_id].fields.len() { return .None }
+    let nid = st.shapes[shape_id].fields[fi].name_id
+    if nid >= st.strings.len() { return .None }
+    let kl = opt_codecs_escape_json_key(st.strings[nid]) ?? { return .None }
+    kl.push(":")
+    if st.extra_str_idx.lookup(kl) is .Some(idx) {
+        return .Some((ssa_ir_lbl_seq("@.str.", idx), ssa_ir_u64_str(kl.len())))
+    }
+    .None
+}
+
+priv fn ssa_emit_codec_json_stringify(
+    mut out: str,
+    mut st: SsaEmitFnState,
+    f: SsaFunc,
+    dst: u64,
+    args: [u64],
+    dst_ty: str,
+) {
+    if args.len() < 2u64 {
+        ssa_emit_assign_from(mut out, mut st, dst, dst_ty, ssa_llvm_zero(dst_ty))
+        return
+    }
+    let shape_opt = ssa_codec_find_json_shape_id(f, st, args)
+    let can_fast = false
+    if shape_opt is .Some(sid) && sid < st.shapes.len() {
+        let sh = st.shapes[sid]
+        let nfields = sh.fields.len()
+        if args.len() == 2u64 + nfields {
+            let all_ok = true
+            for fi in 0..nfields {
+                let fd = sh.fields[fi]
+                let fty = ssa_val_ty(st, args[2u64 + fi])
+                let static_ty = fty == "i1" || fty == "i32" || fty == "double" || fty == "{ ptr, i64 }"
+                if fd.kind_tag > 3u8 || !static_ty || ssa_codec_json_field_key(st, sid, fi) is .None {
+                    all_ok = false
+                    break
+                }
+            }
+            if all_ok { can_fast = true }
+        }
+    }
+    let seq = st.tmp_seq; st.tmp_seq += 1
+    let ok_l = ssa_ir_lbl_seq("js_ok_", seq)
+    let fb_l = ssa_ir_lbl_seq("js_fb_", seq)
+    let jn_l = ssa_ir_lbl_seq("js_jn_", seq)
+    if !can_fast {
+        let raw = ssa_codec_json_fallback(mut out, mut st, args[1], shape_opt)
+        let c = ssa_emit_coerce(mut out, mut st, raw, "i64", dst_ty)
+        ssa_emit_assign_from(mut out, mut st, dst, dst_ty, c)
+        return
+    }
+    ssa_codec_proto_guard(mut out, mut st, seq, ok_l, fb_l)
+    ssa_ir_label(mut out, ok_l); st.cur_lbl = ok_l
+    let sid = shape_opt ?? 0u64
+    let nfields = st.shapes[sid].fields.len()
+    let (lp, ll) = ssa_emit_extra_str_parts(st, "{")
+    let (rp, rl) = ssa_emit_extra_str_parts(st, "}")
+    let (cm_p, cm_l) = ssa_emit_extra_str_parts(st, ",")
+    let acc_p = lp
+    let acc_l = ll
+    for fi in 0..nfields {
+        if fi > 0u64 {
+            let (np, nl) = ssa_codec_append_str(mut out, mut st, acc_p, acc_l, cm_p, cm_l)
+            acc_p = np; acc_l = nl
+        }
+        if ssa_codec_json_field_key(st, sid, fi) is .Some((kp, kl)) {
+            let (np, nl) = ssa_codec_append_str(mut out, mut st, acc_p, acc_l, kp, kl)
+            acc_p = np; acc_l = nl
+        }
+        if ssa_codec_json_val_parts(mut out, mut st, args[2u64 + fi]) is .Some((vp, vl)) {
+            let (np, nl) = ssa_codec_append_str(mut out, mut st, acc_p, acc_l, vp, vl)
+            acc_p = np; acc_l = nl
+        }
+    }
+    let (fp, fl) = ssa_codec_append_str(mut out, mut st, acc_p, acc_l, rp, rl)
+    let packed = ssa_ir_insert_str(mut out, mut st, "js_pk", fp, fl)
+    let fast_v = ssa_emit_coerce(mut out, mut st, packed, "{ ptr, i64 }", dst_ty)
+    let fast_end = st.cur_lbl.clone()
+    ssa_ir_br(mut out, jn_l)
+    ssa_ir_label(mut out, fb_l); st.cur_lbl = fb_l
+    let fb_raw = ssa_codec_json_fallback(mut out, mut st, args[1], shape_opt)
+    let fb_v = ssa_emit_coerce(mut out, mut st, fb_raw, "i64", dst_ty)
+    let fb_end = st.cur_lbl.clone()
+    ssa_ir_br(mut out, jn_l)
+    ssa_ir_label(mut out, jn_l); st.cur_lbl = jn_l
+    ssa_ir_phi2_dst(mut out, dst, dst_ty, fast_v, fast_end, fb_v, fb_end)
+}
+
+priv fn ssa_codec_regex_flags_bits(flags: str) -> u32 {
+    let bits: u32 = 0u32
+    for i in 0..flags.len() {
+        let b = flags.byte(i)
+        if b == 105u8 { bits |= CODEC_RX_FLAG_I }
+        else if b == 109u8 { bits |= CODEC_RX_FLAG_M }
+        else if b == 115u8 { bits |= CODEC_RX_FLAG_S }
+        else if b == 103u8 { bits |= CODEC_RX_FLAG_G }
+    }
+    bits
+}
+
+priv fn ssa_codec_regex_fallback(
+    mut out: str,
+    mut st: SsaEmitFnState,
+    is_test: bool,
+    pat_v: u64,
+    flg_v: u64,
+    text_v: u64,
+) -> str {
+    let ctor_v = ssa_emit_global_get_name(mut out, mut st, "RegExp")
+    let cargs = ssa_ir_alloca_align(mut out, mut st, "rxf_c", "[2 x i64], align 8")
+    let pb = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(pat_v), ssa_val_ty(st, pat_v))
+    let fb = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(flg_v), ssa_val_ty(st, flg_v))
+    let tb = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(text_v), ssa_val_ty(st, text_v))
+    ssa_emit_store_slot(mut out, mut st, cargs, 0u64, "i64", pb)
+    ssa_emit_store_slot(mut out, mut st, cargs, 1u64, "i64", fb)
+    let rx_obj = ssa_emit_rt_op(mut out, mut st, 9u32, ctor_v, ssa_valrep_undef(st.rep), "2", cargs)
+    ssa_emit_exc_check(mut out, mut st)
+    let margs = ssa_ir_alloca_align(mut out, mut st, "rxf_m", "i64, align 8")
+    ssa_ir_store(mut out, "i64", tb, margs)
+    let (mp, ml) = ssa_emit_extra_str_parts(st, if is_test { "test" } else { "exec" })
+    let hfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_IC_CALL_METHOD)
+    let sid = ssa_emit_alloc_ic_site(mut st)
+    let r = ssa_emit_ic_call_site_raw(mut out, mut st, "rxf_r", hfn, sid, rx_obj, mp, ml, 1u64, margs)
+    ssa_emit_exc_check(mut out, mut st)
+    r
+}
+
+priv fn ssa_emit_codec_regex_static(
+    mut out: str,
+    mut st: SsaEmitFnState,
+    f: SsaFunc,
+    dst: u64,
+    is_test: bool,
+    args: [u64],
+    dst_ty: str,
+    codecs_plan: Option<OptCodecsPlan>,
+) {
+    if args.len() < 2u64 {
+        ssa_emit_assign_from(mut out, mut st, dst, dst_ty, ssa_llvm_zero(dst_ty))
+        return
+    }
+    let flags_bits: u32 = 0u32
+    let has_pf = args.len() >= 4u64
+    if has_pf {
+        if ssa_codec_find_const_str(f, st, args[3]) is .Some(fl) {
+            flags_bits = ssa_codec_regex_flags_bits(fl)
+        }
+    } else if codecs_plan is .Some(plan) {
+        if ssa_codec_find_const_i32(f, args[0]) is .Some(did) && did >= 0 && did.to_u64() < plan.regexes.len() {
+            flags_bits = plan.regexes[did.to_u64()].flags_bits
+        }
+    }
+    let seq = st.tmp_seq; st.tmp_seq += 1
+    let ok_l = ssa_ir_lbl_seq("rx_ok_", seq)
+    let cl_l = ssa_ir_lbl_seq("rx_cl_", seq)
+    let run_l = ssa_ir_lbl_seq("rx_rn_", seq)
+    let fb_l = ssa_ir_lbl_seq("rx_fb_", seq)
+    let jn_l = ssa_ir_lbl_seq("rx_jn_", seq)
+    ssa_codec_proto_guard(mut out, mut st, seq, ok_l, fb_l)
+    ssa_ir_label(mut out, ok_l); st.cur_lbl = ok_l
+    let (tp, tl) = ssa_emit_str_arg_parts(mut out, mut st, args[1])
+    let (pp, pl) = if has_pf {
+        ssa_emit_str_arg_parts(mut out, mut st, args[2])
+    } else {
+        ("null", "0")
+    }
+    let (opp, olp) = ssa_emit_out_str_allocs(mut out, mut st)
+    let fstr = ssa_ir_fmt_f64(flags_bits.to_u64().to_f64())
+    let rc = ssa_emit_call_web_aot_op(mut out, mut st, "rx_rc", "20", fstr, tp, tl, pp, pl, "null", "0", opp, olp)
+    let err = ssa_icmp(mut out, mut st, "rx_er", "slt", "i32", rc, "0")
+    let err_e = ssa_expect_i1(mut out, mut st, "rx_ee", err, false)
+    ssa_ir_cond_br(mut out, err_e, cl_l, run_l)
+    ssa_ir_label(mut out, cl_l); st.cur_lbl = cl_l
+    // Clear any Blood regex limit/syntax RangeError before delegating to QuickJS RegExp.
+    ssa_emit_clear_exc(mut out, mut st)
+    ssa_ir_br(mut out, fb_l)
+    ssa_ir_label(mut out, run_l); st.cur_lbl = run_l
+    let fast_v: str = if is_test {
+        let hit = ssa_icmp(mut out, mut st, "rx_ht", "ne", "i32", rc, "0")
+        ssa_emit_coerce(mut out, mut st, hit, "i1", dst_ty)
+    } else {
+        // Zero-alloc null fast path on non-match; build exact ECMA-262 match array on hit.
+        let miss_l = ssa_ir_lbl_seq("rx_ms_", seq)
+        let is_zero = ssa_icmp(mut out, mut st, "rx_mz", "eq", "i32", rc, "0")
+        ssa_ir_cond_br(mut out, is_zero, miss_l, fb_l)
+        ssa_ir_label(mut out, miss_l); st.cur_lbl = miss_l
+        let nv = if dst_ty == "i64" { ssa_valrep_null(st.rep) } else { ssa_llvm_zero(dst_ty) }
+        nv
+    }
+    let fast_end = st.cur_lbl.clone()
+    ssa_ir_br(mut out, jn_l)
+    ssa_ir_label(mut out, fb_l); st.cur_lbl = fb_l
+    let fb_v: str = if has_pf {
+        let raw = ssa_codec_regex_fallback(mut out, mut st, is_test, args[2], args[3], args[1])
+        ssa_emit_coerce(mut out, mut st, raw, "i64", dst_ty)
+    } else {
+        ssa_llvm_zero(dst_ty)
+    }
+    let fb_end = st.cur_lbl.clone()
+    ssa_ir_br(mut out, jn_l)
+    ssa_ir_label(mut out, jn_l); st.cur_lbl = jn_l
+    ssa_ir_phi2_dst(mut out, dst, dst_ty, fast_v, fast_end, fb_v, fb_end)
+}
+
+priv fn ssa_emit_codec_str_builder_append(
+    mut out: str,
+    mut st: SsaEmitFnState,
+    dst: u64,
+    args: [u64],
+    dst_ty: str,
+) {
+    if args.is_empty() {
+        let (ep, el) = ssa_emit_extra_str_parts(st, "")
+        let packed = ssa_ir_insert_str(mut out, mut st, "sb_0", ep, el)
+        let c = ssa_emit_coerce(mut out, mut st, packed, "{ ptr, i64 }", dst_ty)
+        ssa_emit_assign_from(mut out, mut st, dst, dst_ty, c)
+        return
+    }
+    let (acc_p, acc_l) = ssa_codec_val_to_str_parts(mut out, mut st, args[0])
+    for i in 1u64..args.len() {
+        let (cp, cl) = ssa_codec_val_to_str_parts(mut out, mut st, args[i])
+        let (np, nl) = ssa_codec_append_wtf8(mut out, mut st, acc_p, acc_l, cp, cl)
+        acc_p = np; acc_l = nl
+    }
+    let packed = ssa_ir_insert_str(mut out, mut st, "sb_s", acc_p, acc_l)
+    let c = ssa_emit_coerce(mut out, mut st, packed, "{ ptr, i64 }", dst_ty)
+    ssa_emit_assign_from(mut out, mut st, dst, dst_ty, c)
+}
+
+/// Dispatch Stage 4A codec intrinsics (`0x1004B..=0x1004E`).
+pub fn ssa_emit_codec_intr(
+    mut out: str,
+    mut st: SsaEmitFnState,
+    f: SsaFunc,
+    dst: u64,
+    intrinsic_id: u32,
+    args: [u64],
+    tv: SsaTypedVal,
+    dst_ty: str,
+    codecs_plan: Option<OptCodecsPlan> = .None,
+) {
+    let _ = tv
+    if intrinsic_id == SSA_INTR_JSON_STRINGIFY_SHAPE {
+        ssa_emit_codec_json_stringify(mut out, mut st, f, dst, args, dst_ty)
+    } else if intrinsic_id == SSA_INTR_REGEX_EXEC_STATIC {
+        ssa_emit_codec_regex_static(mut out, mut st, f, dst, false, args, dst_ty, codecs_plan)
+    } else if intrinsic_id == SSA_INTR_REGEX_TEST_STATIC {
+        ssa_emit_codec_regex_static(mut out, mut st, f, dst, true, args, dst_ty, codecs_plan)
+    } else {
+        ssa_emit_codec_str_builder_append(mut out, mut st, dst, args, dst_ty)
+    }
+}

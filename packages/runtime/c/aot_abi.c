@@ -1107,3 +1107,5 @@ _Static_assert(sizeof(JamSchedEvent) == 56u, "JamSchedEvent size drift");
 _Static_assert(sizeof(JamFrameEntry) == 32u, "JamFrameEntry size drift");
 _Static_assert(sizeof(JamQjsThunkEntry) == 24u, "JamQjsThunkEntry size drift");
 _Static_assert(sizeof(JamWorkerDescriptor) == 104u && offsetof(JamWorkerDescriptor, ic_site_count) == 76u && offsetof(JamWorkerDescriptor, shape_table) == 80u && offsetof(JamWorkerDescriptor, shape_count) == 88u && offsetof(JamWorkerDescriptor, module_init_fn) == 96u, "JamWorkerDescriptor v5 drift");
+_Static_assert(offsetof(JamArena, head) == 0u && offsetof(JamArena, current) == 8u && offsetof(JamArena, total_used) == 40u, "JamArena layout drift");
+_Static_assert(offsetof(JamArenaChunk, next) == 0u && offsetof(JamArenaChunk, capacity) == 8u && offsetof(JamArenaChunk, used) == 16u && offsetof(JamArenaChunk, data) == 32u, "JamArenaChunk layout drift");

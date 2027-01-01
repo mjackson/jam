@@ -1,7 +1,7 @@
 namespace jam_compiler
 
-// Topological SCC Pass Manager & Optimization Pipeline (Task 3.8).
-// Orchestrates all 9 pure `SsaModule -> SsaModule` specialization passes with
+// Topological SCC Pass Manager & Optimization Pipeline (Task 3.8 + Stage 4A).
+// Orchestrates all 11 pure `SsaModule -> SsaModule` specialization passes with
 // `--disable-pass=<name>` toggles, optional per-pass `verify_ssa_module()` gates,
 // and clean `--opt=none` (opt_level == 0) bypass for differential testing.
 
@@ -20,7 +20,9 @@ pub struct OptPipelineStats {
     pub mem2reg: OptMem2RegStats = opt_mem2reg_empty_stats()
     pub inline: OptInlineStats
     pub shapes: OptShapesStats
+    pub sra: OptSraStats = opt_sra_empty_stats()
     pub collections: OptCollectionsStats
+    pub codecs: OptCodecsStats = opt_codecs_empty_stats()
     pub loop_version: OptLvStats
     pub unbox: OptUnboxStats
     pub tail_call: OptTailCallStats = OptTailCallStats {}
@@ -34,7 +36,9 @@ pub fn opt_pipeline_pass_names() -> Vec<str> {
         "mem2reg",
         "inline",
         "shapes",
+        "sra",
         "collections",
+        "codecs",
         "loop_version",
         "unbox",
         "tail_call",
@@ -52,7 +56,9 @@ pub fn opt_pipeline_empty_stats() -> OptPipelineStats {
         mem2reg: opt_mem2reg_empty_stats(),
         inline: OptInlineStats {},
         shapes: opt_shapes_empty_stats(),
+        sra: opt_sra_empty_stats(),
         collections: OptCollectionsStats {},
+        codecs: opt_codecs_empty_stats(),
         loop_version: OptLvStats {
             loops_detected: 0u64,
             loops_versioned: 0u64,
@@ -174,9 +180,25 @@ pub fn opt_run_pipeline(
         }
     }
 
+    // 2b. Tier-1 scalar replacement of strictly non-escaping fixed-shape objects.
+    if !opt_pass_is_disabled(cfg, "sra") && !cur.shapes.is_empty() {
+        let (next, srst) = opt_sra_module(cur, esc_db)
+        if opt_pipeline_verify(next, cfg, "sra", mut stats) {
+            stats.sra = srst
+            stats.passes_run.push("sra")
+            cur = move next
+            if srst.objects_scalarized > 0u64 {
+                sum_db = ipa_build_summaries(cur)
+                esc_db = ipa_analyze_escape(cur)
+            }
+        }
+    }
+
     // 3. Typed collections, strings, JSON & WinterCG Web API intrinsic lowering.
+    let need_cat = !opt_pass_is_disabled(cfg, "collections") || !opt_pass_is_disabled(cfg, "codecs")
+    let cat_opt: Option<IntrinsicCatalog> = if need_cat { .Some(build_intrinsic_catalog()) } else { .None }
     if !opt_pass_is_disabled(cfg, "collections") {
-        let cat = build_intrinsic_catalog()
+        let cat = cat_opt ?? build_intrinsic_catalog()
         let (next, cst) = opt_collections_module(cur, cat, esc_db)
         if opt_pipeline_verify(next, cfg, "collections", mut stats) {
             stats.collections = cst
@@ -188,8 +210,26 @@ pub fn opt_run_pipeline(
                 cst.string_json_ops_specialized > 0u64 ||
                 cst.map_set_ops_specialized > 0u64 ||
                 cst.typed_array_ops_specialized > 0u64 ||
-                cst.web_intrinsics_lowered > 0u64
+                cst.web_intrinsics_lowered > 0u64 ||
+                cst.objects_tiered_arena > 0u64 ||
+                cst.for_of_loops_eliminated > 0u64
             if changed {
+                sum_db = ipa_build_summaries(cur)
+                esc_db = ipa_analyze_escape(cur)
+            }
+        }
+    }
+
+    // 3b. Shape-specialized JSON.stringify, static RegExp descriptors, and string-builder fusion.
+    if !opt_pass_is_disabled(cfg, "codecs") {
+        let cat = cat_opt ?? build_intrinsic_catalog()
+        let (next, cplan) = opt_codecs_module_with_plan(cur, cat)
+        opt_pipeline_attach_regex_strs(mut next, cplan)
+        if opt_pipeline_verify(next, cfg, "codecs", mut stats) {
+            stats.codecs = cplan.stats
+            stats.passes_run.push("codecs")
+            cur = move next
+            if cplan.stats.json_specialized > 0u64 || cplan.stats.regex_compiled > 0u64 || cplan.stats.str_chains_fused > 0u64 {
                 sum_db = ipa_build_summaries(cur)
                 esc_db = ipa_analyze_escape(cur)
             }
@@ -260,4 +300,64 @@ pub fn opt_run_pipeline(
     }
 
     (move cur, move sum_db, move esc_db, move stats)
+}
+
+/// Attach interned `(pattern, flags)` `ConstStr` args to `SSA_INTR_REGEX_{EXEC,TEST}_STATIC`
+/// so emission stays self-contained even when callers pass only `SsaModule` (without `OptCodecsPlan`).
+priv fn opt_pipeline_attach_regex_strs(mut m: SsaModule, plan: OptCodecsPlan) {
+    if plan.regexes.is_empty() { return }
+    let pat_ids: Vec<u64> = []
+    let flg_ids: Vec<u64> = []
+    for rx in plan.regexes {
+        pat_ids.push(ssa_intern_string(mut m, rx.pattern))
+        flg_ids.push(ssa_intern_string(mut m, rx.flags_str))
+    }
+    for fi in 0..m.functions.len() {
+        let f = m.functions[fi].clone()
+        let const_i32s: Map<u64, i32> = Map.new()
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .ConstI32 { dst, val } {
+                    const_i32s.insert(dst, val)
+                }
+            }
+        }
+        let touched = false
+        for bi in 0..f.blocks.len() {
+            let blk_touched = false
+            let new_insts: Vec<SsaInst> = []
+            for inst in f.blocks[bi].insts {
+                if inst is .IntrinsicCall { dst, intrinsic_id, args, tv }
+                    && (intrinsic_id == SSA_INTR_REGEX_EXEC_STATIC || intrinsic_id == SSA_INTR_REGEX_TEST_STATIC)
+                    && args.len() == 2u64
+                {
+                    if const_i32s.lookup(args[0]) is .Some(did) && did >= 0 && did.to_u64() < pat_ids.len() {
+                        let di = did.to_u64()
+                        let pv = ssa_alloc_val(mut f)
+                        let fv = ssa_alloc_val(mut f)
+                        new_insts.push(.ConstStr { dst: pv, str_id: pat_ids[di] })
+                        new_insts.push(.ConstStr { dst: fv, str_id: flg_ids[di] })
+                        new_insts.push(.IntrinsicCall {
+                            dst,
+                            intrinsic_id,
+                            args: [args[0], args[1], pv, fv],
+                            tv,
+                        })
+                        blk_touched = true
+                        touched = true
+                    } else {
+                        new_insts.push(inst.clone())
+                    }
+                } else {
+                    new_insts.push(inst.clone())
+                }
+            }
+            if blk_touched {
+                f.blocks[bi].insts = move new_insts
+            }
+        }
+        if touched {
+            m.functions[fi] = move f
+        }
+    }
 }
