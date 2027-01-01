@@ -526,6 +526,9 @@
   ): bigint {
     const cns = civilNsFromParts(y, m, d, h, min, s, ms, us, ns);
     if (hasZ) return checkEpochNs(cns);
+    if (hasOffset && (offsetOpt === "prefer" || offsetOpt === "reject") && cns < MIN_EPOCH_NS) {
+      throw new _RangeError("ZonedDateTime out of range");
+    }
     if (hasOffset && offsetOpt !== "ignore") {
       const cand = cns - offNs;
       if (offsetOpt === "use") return checkEpochNs(cand);
