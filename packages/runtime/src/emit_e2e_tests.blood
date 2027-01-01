@@ -942,3 +942,142 @@ test "emit_e2e: multi-file pure AOT edge_gateway matches QuickJS over loopback T
         assert e2e_buf_find(cap_a, "GET /up HTTP/1.1\r\n")
     }
 }
+
+test "emit_e2e: req_handles reclaims non-LIFO dups mid-request and enforces memory budget" {
+    provide { QjsRuntime, JamArenaApi, AotRtBridge } {
+        let rt = QjsRuntime.runtime_new(16 * 1024 * 1024)
+        assert !rt.is_null()
+        let qctx = QjsRuntime.context_new(rt)
+        assert !qctx.is_null()
+        let arena = JamArenaApi.create(std.ffi.CSize.from_u64(65536), std.ffi.CSize.from_u64(4 * 1024 * 1024))
+        assert !arena.is_null()
+
+        for _ in 0..3 {
+            let req = QjsRuntime.test_req_new(arena, qctx)
+            assert !req.is_null()
+            let orig = QjsRuntime.bridge_eval_val(req, "({ tag: 'alive' })")
+            let h0 = QjsRuntime.active_handle_count(qctx)
+
+            // Non-LIFO dup followed by another tracked allocation is reclaimed immediately.
+            let d1 = AotRtBridge.jsval_dup(req, orig)
+            let _inter = QjsRuntime.bridge_eval_val(req, "'inter'")
+            assert QjsRuntime.active_handle_count(qctx) == h0 + 2
+            AotRtBridge.jsval_free(req, d1)
+            assert QjsRuntime.active_handle_count(qctx) == h0 + 1
+            // Double-free of already removed dup is a safe no-op.
+            AotRtBridge.jsval_free(req, d1)
+            assert QjsRuntime.active_handle_count(qctx) == h0 + 1
+
+            // Dup pushed more than 64 entries back is safely deferred to request-end release.
+            let old_d = AotRtBridge.jsval_dup(req, orig)
+            let h_old = QjsRuntime.active_handle_count(qctx)
+            for _ in 0..70 {
+                let _ = QjsRuntime.bridge_eval_val(req, "'pad'")
+            }
+            let h_padded = QjsRuntime.active_handle_count(qctx)
+            assert h_padded == h_old + 70
+            AotRtBridge.jsval_free(req, old_d)
+            assert QjsRuntime.active_handle_count(qctx) == h_padded
+
+            // 300k interleaved dup/free cycles reclaim mid-request without growing req_handles.
+            let h_loop = QjsRuntime.active_handle_count(qctx)
+            for _ in 0..300000 {
+                let t = AotRtBridge.jsval_dup(req, orig)
+                AotRtBridge.jsval_free(req, t)
+            }
+            assert QjsRuntime.active_handle_count(qctx) == h_loop
+            assert QjsRuntime.oom_hit(qctx) == 0
+
+            // Dynamic growth past the old 262144 hard cap succeeds when within memory budget.
+            let h_pre_grow = QjsRuntime.active_handle_count(qctx)
+            for _ in 0..270000 {
+                let _ = AotRtBridge.jsval_dup(req, orig)
+            }
+            assert QjsRuntime.active_handle_count(qctx) == h_pre_grow + 270000
+            assert QjsRuntime.oom_hit(qctx) == 0
+
+            QjsRuntime.test_req_free(req)
+            QjsRuntime.release_request_handles(qctx)
+            assert QjsRuntime.active_handle_count(qctx) == 0
+            JamArenaApi.reset(arena)
+        }
+
+        JamArenaApi.destroy(arena)
+        QjsRuntime.context_free(qctx)
+        QjsRuntime.runtime_free(rt)
+
+        // Tight 2 MiB budget rejects runaway handle-table growth with OOM (507).
+        let rt2 = QjsRuntime.runtime_new(2 * 1024 * 1024)
+        assert !rt2.is_null()
+        let qctx2 = QjsRuntime.context_new(rt2)
+        assert !qctx2.is_null()
+        let arena2 = JamArenaApi.create(std.ffi.CSize.from_u64(65536), std.ffi.CSize.from_u64(1024 * 1024))
+        assert !arena2.is_null()
+        let req2 = QjsRuntime.test_req_new(arena2, qctx2)
+        assert !req2.is_null()
+        let seed = QjsRuntime.bridge_eval_val(req2, "({ k: 1 })")
+        let i: i32 = 0
+        while i < 300000 && QjsRuntime.oom_hit(qctx2) == 0 {
+            let _ = AotRtBridge.jsval_dup(req2, seed)
+            i += 1
+        }
+        assert QjsRuntime.oom_hit(qctx2) == 1
+        QjsRuntime.test_req_free(req2)
+        QjsRuntime.release_request_handles(qctx2)
+        assert QjsRuntime.active_handle_count(qctx2) == 0
+        JamArenaApi.destroy(arena2)
+        QjsRuntime.context_free(qctx2)
+        QjsRuntime.runtime_free(rt2)
+    }
+}
+
+test "emit_e2e: 300k loop worker serves 200 across warm requests and tight max_memory returns 507" {
+    provide { JamRuntimeApi, QjsRuntime, std.sys.Host } {
+        let src = r#"export default {
+  async fetch(req: Request): Promise<Response> {
+    if (req.url === "/oom") {
+      const keep: Uint8Array[] = [];
+      for (let i = 0; i < 64; i++) keep.push(new Uint8Array(262144));
+      return new Response("nope");
+    }
+    let s = 0;
+    for (let i = 0; i < 300000; i++) {
+      const k = i & 15;
+      const pair = [k, k + 1];
+      s += pair[0];
+    }
+    return new Response("" + s, { status: 200 });
+  }
+};
+"#
+        let out_path = get_unique_temp_path("test_emit_req_handles_300k", "jam")
+        let pbytes: [u8] = out_path
+        let built_opt: Option<BuildResult> = try { .Some(compile_worker_source("/loop300k.ts", src, out_path, false)?) } catch {
+            BuildError { .. } => .None,
+        }
+        let built = built_opt ?? { worker_unlink(pbytes); assert false; return }
+        assert built.mode == "aot"
+
+        let zygote = zygote_start()
+        assert !zygote.is_null()
+        let w = spawn_verified_worker(zygote, pbytes)
+        assert !w.is_null()
+        assert worker_set_limits(w, 0, 65536, 8192) == 0
+        for seq in 1u32..4u32 {
+            let r = dispatch_worker_request(mut w, seq, "GET", "/loop", "") ?? WorkerResponse { status: 0, body: "" }
+            assert r.body == "2250000"
+            assert r.status == 200
+        }
+        worker_close(mut w)
+
+        let w_oom = spawn_verified_worker(zygote, pbytes)
+        assert !w_oom.is_null()
+        assert worker_set_limits(w_oom, 0, 1024, 512) == 0
+        let r_oom = dispatch_worker_request_with_deadline(mut w_oom, 1, "GET", "/oom", "", 5000, 10000)
+        assert r_oom.rc == 0 && r_oom.status == 507
+        worker_close(mut w_oom)
+
+        zygote_stop(mut zygote)
+        worker_unlink(pbytes)
+    }
+}

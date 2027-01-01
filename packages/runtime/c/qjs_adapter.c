@@ -22,7 +22,8 @@ struct JamQjsRuntime {
 #define JAM_QJS_MAX_TIMERS          4096u
 #define JAM_QJS_MAX_TIMER_ARGS      64
 #define JAM_QJS_MAX_REJECTION_EVENTS 256u
-#define JAM_QJS_MAX_REQ_HANDLES     262144u
+#define JAM_QJS_MAX_REQ_HANDLES     4194304u
+#define JAM_QJS_FREE_SCAN_WINDOW    64u
 #define JAM_QJS_MAX_QUEUED_LOGS     128u
 #define JAM_QJS_LOG_MAX_MSG         4096u
 #define JAM_QJS_MAX_FETCH_CMDS      128u
@@ -210,6 +211,8 @@ static void set_req_oom_err(JamQjsContext *qctx, const char *msg, size_t len) {
 #endif
 _Static_assert(sizeof(JSValue) == 8u, "JSValue must be 8 bytes under JS_NAN_BOXING_64");
 
+static int jam_qjs_over_limit(JamQjsRuntime *w, size_t add);
+
 static uint64_t track_jsval(JamQjsContext *qctx, JSValue v) {
     if (!JS_VALUE_HAS_REF_COUNT(v)) return (uint64_t)v;
     if (!qctx) return (uint64_t)JS_UNDEFINED;
@@ -223,6 +226,11 @@ static uint64_t track_jsval(JamQjsContext *qctx, JSValue v) {
         }
         size_t next_cap = qctx->req_handle_cap == 0 ? 64u : qctx->req_handle_cap * 2u;
         if (next_cap > JAM_QJS_MAX_REQ_HANDLES) next_cap = JAM_QJS_MAX_REQ_HANDLES;
+        if (next_cap > SIZE_MAX / sizeof(JSValue) || jam_qjs_over_limit(qctx->rt_wrap, next_cap * sizeof(JSValue))) {
+            set_req_oom_err(qctx, kOomMsg, sizeof(kOomMsg) - 1u);
+            JS_FreeValue(qctx->ctx, v);
+            return (uint64_t)JS_UNDEFINED;
+        }
         JSValue *grown = (JSValue *)realloc(qctx->req_handles, next_cap * sizeof(JSValue));
         if (!grown) {
             set_req_oom_err(qctx, kOomMsg, sizeof(kOomMsg) - 1u);
@@ -2756,10 +2764,19 @@ uint64_t jam_qjs_bridge_aot_jsval_dup(JamRequestCtx *req, uint64_t val) {
 void jam_qjs_bridge_aot_jsval_free(JamRequestCtx *req, uint64_t val) {
     if (!req || !req->qjs_ctx || !req->qjs_ctx->ctx || val == JAM_DEOPT_SENTINEL || !JS_VALUE_HAS_REF_COUNT((JSValue)val) || (((JSValue)val & 1ULL) != 0ULL)) return;
     JamQjsContext *q = req->qjs_ctx;
-    if (q->req_handle_count > 0 && q->req_handles[q->req_handle_count - 1u] == ((JSValue)val | 1ULL)) {
-        JS_FreeValue(q->ctx, q->req_handles[--q->req_handle_count] & ~1ULL);
-        q->req_handles[q->req_handle_count] = JS_UNDEFINED;
-        q->req_handle_active--;
+    size_t n = q->req_handle_count;
+    size_t lo = n > JAM_QJS_FREE_SCAN_WINDOW ? (n - JAM_QJS_FREE_SCAN_WINDOW) : 0u;
+    JSValue target = (JSValue)val | 1ULL;
+    for (size_t i = n; i > lo; ) {
+        if (q->req_handles[--i] == target) {
+            JSValue owned = q->req_handles[i] & ~1ULL;
+            size_t last = --q->req_handle_count;
+            q->req_handles[i] = q->req_handles[last];
+            q->req_handles[last] = JS_UNDEFINED;
+            q->req_handle_active--;
+            JS_FreeValue(q->ctx, owned);
+            return;
+        }
     }
 }
 uint64_t jam_qjs_bridge_aot_js_binop(JamRequestCtx *req, uint32_t op, uint64_t lhs, uint64_t rhs) { return (!req || !req->qjs_ctx || !req->qjs_ctx->ctx) ? JAM_DEOPT_SENTINEL : aot_ret(req, JS_AotBinOp(req->qjs_ctx->ctx, op, lookup_jsval(req->qjs_ctx, lhs), lookup_jsval(req->qjs_ctx, rhs))); }
