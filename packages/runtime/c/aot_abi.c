@@ -1063,11 +1063,16 @@ static inline const void *arena_untag_checked(uint64_t val, uint32_t expected_ta
 
 static uint64_t host_arena_obj_new(JamRequestCtx *ctx, uint32_t shape_id, uint32_t init_cap, uint32_t class_tag, uint64_t proto_val) {
     if (!ctx || !ctx->arena || init_cap > 1048576u) return 0u;
+    uint64_t pinned_proto = proto_val;
+    if (proto_val != 0u) {
+        pinned_proto = jam_qjs_pin_arena_val(ctx, proto_val);
+        if (pinned_proto == JAM_DEOPT_SENTINEL && proto_val != JAM_DEOPT_SENTINEL) return 0u;
+    }
     uint64_t c = (uint64_t)(uintptr_t)ctx;
-    uint64_t r = jam_web_aot_arena_obj_new(c, shape_id, init_cap, class_tag, proto_val);
+    uint64_t r = jam_web_aot_arena_obj_new(c, shape_id, init_cap, class_tag, pinned_proto);
     if (r != 0u) return r;
     size_t need = sizeof(JamArenaObj) + (size_t)init_cap * (sizeof(JamArenaPropKey) + sizeof(uint64_t)) + 24u;
-    return jam_arena_ensure_room(ctx->arena, need) ? jam_web_aot_arena_obj_new(c, shape_id, init_cap, class_tag, proto_val) : 0u;
+    return jam_arena_ensure_room(ctx->arena, need) ? jam_web_aot_arena_obj_new(c, shape_id, init_cap, class_tag, pinned_proto) : 0u;
 }
 
 static uint64_t host_arena_obj_get_str(JamRequestCtx *ctx, uint64_t obj_val, const uint8_t *key_ptr, uint32_t key_len, uint32_t key_hash) {

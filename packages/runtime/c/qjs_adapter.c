@@ -287,7 +287,9 @@ static inline int is_jam_arena_val(uint64_t v) {
 }
 
 static inline void *jam_arena_val_ptr(uint64_t v) {
-    return (void *)(uintptr_t)(v & 0x0000FFFFFFFFFFFFULL);
+    uintptr_t p = (uintptr_t)(v & 0x0000FFFFFFFFFFFFULL);
+    if ((p & 7u) != 0u) return NULL;
+    return (void *)p;
 }
 
 static JSValue aot_closure_trampoline(JSContext *c, JSValueConst tv, int ac, JSValueConst *av, int m, void *op);
@@ -482,8 +484,8 @@ static JSValue materialize_arena_val_rec(JamQjsContext *q, uint64_t handle, uint
         if (o->keys_ptr && o->vals_ptr && o->prop_len > 0u) {
             for (uint32_t i = 0u; i < o->prop_len; i++) {
                 const JamArenaPropKey *k = &o->keys_ptr[i];
-                if (!k->name_ptr) continue;
-                JSAtom atom = JS_NewAtomLen(c, (const char *)k->name_ptr, (size_t)k->name_len);
+                if (!k->name_ptr && k->name_len > 0u) continue;
+                JSAtom atom = JS_NewAtomLen(c, k->name_ptr ? (const char *)k->name_ptr : "", (size_t)k->name_len);
                 if (atom == JS_ATOM_NULL) { clear_exc(c); continue; }
                 JSValue pv = materialize_arena_val_rec(q, o->vals_ptr[i], depth + 1u);
                 if (JS_DefinePropertyValue(c, obj, atom, JS_DupValue(c, pv), JS_PROP_C_W_E) < 0) clear_exc(c);
@@ -3395,7 +3397,7 @@ uint64_t jam_qjs_bridge_aot_ic_get(JamRequestCtx *req, uint32_t site_id, uint64_
         if (hit) return v;
     } else if (tag == JAM_TAG_ARENA_ARR && name && name_len == 6u && memcmp(name, "length", 6u) == 0) {
         const JamArenaArr *a = (const JamArenaArr *)jam_arena_val_ptr(obj);
-        if (a && a->qjs_mat == 0u) return (uint64_t)JS_MKVAL(JS_TAG_INT, (int32_t)a->len);
+        if (a && a->qjs_mat == 0u && a->len <= (uint32_t)INT32_MAX) return (uint64_t)JS_MKVAL(JS_TAG_INT, (int32_t)a->len);
     } else if (tag == JAM_TAG_ARENA_STR && name && name_len == 6u && memcmp(name, "length", 6u) == 0) {
         const JamArenaStr *s = (const JamArenaStr *)jam_arena_val_ptr(obj);
         if (s) return (uint64_t)JS_MKVAL(JS_TAG_INT, (int32_t)(s->utf16_flags & 0x7FFFFFFFu));
@@ -4074,6 +4076,24 @@ int32_t jam_qjs_test_arena_host_api_and_bridges(JamRequestCtx *req) {
     (void)jam_qjs_bridge_aot_ic_set(req, 0u, proto_o, (const uint8_t *)"inh", 3u, (uint64_t)JS_MKVAL(JS_TAG_INT, 88));
     if (jam_qjs_bridge_aot_ic_set(req, 0u, o2, (const uint8_t *)"__proto__", 9u, proto_o) < 0) return 57;
     if (jam_qjs_bridge_aot_ic_get(req, 0u, o2, (const uint8_t *)"inh", 3u) != (uint64_t)JS_MKVAL(JS_TAG_INT, 88)) return 58;
+
+    /* 6. proto_val pinning survives op 37u pop, and "" key survives materialization. */
+    uint64_t pmark = jam_qjs_bridge_aot_rt_op(req, 36u, 0u, 0u, 0u, NULL);
+    JSValue rc_proto = JS_NewObject(c);
+    (void)JS_SetPropertyStr(c, rc_proto, "pv", JS_NewInt32(c, 321));
+    uint64_t rc_proto_h = track_jsval(q, rc_proto);
+    uint64_t o_proto = api->arena_obj_new(req, 0xFFFFFFFFu, 0u, 0u, rc_proto_h);
+    (void)jam_qjs_bridge_aot_rt_op(req, 37u, pmark, 0u, 0u, NULL);
+    if (jam_qjs_bridge_aot_ic_get(req, 0u, o_proto, (const uint8_t *)"pv", 2u) != (uint64_t)JS_MKVAL(JS_TAG_INT, 321)) return 59;
+
+    uint64_t o_empty = api->arena_obj_new(req, 0xFFFFFFFFu, 0u, 0u, 0u);
+    if (jam_qjs_bridge_aot_ic_set(req, 0u, o_empty, (const uint8_t *)"", 0u, (uint64_t)JS_MKVAL(JS_TAG_INT, 654)) < 0) return 60;
+    JSValue js_empty = lookup_jsval(q, o_empty);
+    JSValue j_ev = JS_GetPropertyStr(c, js_empty, "");
+    int32_t j_evi = -1;
+    int ok_ev = (JS_ToInt32(c, &j_evi, j_ev) == 0 && j_evi == 654);
+    JS_FreeValue(c, j_ev);
+    if (!ok_ev) return 61;
 
     return 0;
 }
