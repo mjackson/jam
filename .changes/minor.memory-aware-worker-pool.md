@@ -1,1 +1,0 @@
-Added automatic worker pool sizing on Linux with cgroup v2. `jam serve` uses kernel memory stalls and reclaim activity to decide when to retire idle workers, keeps workers warm through brief rises in memory use, and gradually restores capacity as pressure eases. Tenants with one worker now bypass the pool scan.

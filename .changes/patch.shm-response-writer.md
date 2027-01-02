@@ -1,1 +1,0 @@
-Improved Linux throughput for small HTTP replies by letting the host writer send successive responses completed over shared memory. Jam keeps isolated replies on the host thread. Each worker continues to handle one request at a time.

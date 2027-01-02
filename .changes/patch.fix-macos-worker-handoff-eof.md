@@ -1,1 +1,0 @@
-Fixed intermittent `502 Bad Gateway` errors during worker startups on macOS in `jam serve`. The host now keeps each worker's IPC socket peer descriptor open across `SCM_RIGHTS` handoff until the zygote or worker confirms receipt, preventing the macOS kernel from prematurely disconnecting newly spawned workers under concurrent socket closes.
