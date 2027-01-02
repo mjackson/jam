@@ -1,1 +1,0 @@
-Add native AOT lowering for String depth methods (trimStart, trimEnd, substring, charCodeAt, charAt, lastIndexOf, padStart, padEnd, replace, replaceAll, search, and positional startsWith, endsWith, includes, indexOf) and a validated ASCII RegExp subset backed by a pure-Blood backtracking NFA engine and the generic web_aot_op host ABI slot.

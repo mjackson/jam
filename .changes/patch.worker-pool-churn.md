@@ -1,1 +1,0 @@
-Reduced repeated cold starts in `jam serve` when requests cycle through more tenants than the worker pool can hold. Idle workers that have handled only one request since replacing another worker are more likely to be retired first.

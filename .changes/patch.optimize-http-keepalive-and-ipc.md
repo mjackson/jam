@@ -1,1 +1,0 @@
-Improved HTTP/1.1 keep-alive throughput, tail latency, memory usage, and worker IPC performance in `jam serve` through zero-allocation request parsing and routing, batched worker IPC writes, single-pass response formatting, and amortized worker timer syscalls.
