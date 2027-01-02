@@ -13,6 +13,9 @@
 | SSRF / DNS rebinding via outbound `fetch()` | Pure-Blood IPv4/IPv6 classifier, pinned-IP TCP connects, and per-hop redirect re-validation in the host proxy (`allow_private_ips: false` by default) | Request rejected (`TypeError: fetch failed`) |
 | Credential leakage via outbound auth headers | `outbound.inject_headers` applies in the host process on HTTPS origins only; `Authorization`, `Proxy-Authorization`, `Cookie`, and injected headers are stripped on cross-origin redirects | Secrets never enter worker memory |
 | Process spawning (`fork`, `execve`, `clone`) | Blocked by worker isolation and Linux `seccomp-bpf` allowlist | Denied by kernel |
+| Dynamic code injection (`eval`, `new Function`, `with`) | Strict closed-world ESM dialect enforcement in the compiler | Build fails before emitting `.jam` |
+| Prototype pollution of built-in intrinsics | Standard built-in prototypes and `Math`/`JSON` frozen at startup (`Object.setPrototypeOf` on built-ins rejected) | Throws `TypeError` at runtime |
+| Cross-request mutable global state leakage | Mutable module slots and dirty startup fields (e.g. `RegExp.lastIndex`) reset to post-init snapshot between requests alongside `O(1)` `JamArena` teardown | Requests always observe clean post-init state |
 | Infinite loop or stalled handler | CPU and wall-clock timeouts plus hard host watchdog | HTTP `408` (`JamTimeoutError`) |
 | Runaway per-request allocation | Bounded per-request memory arena (default `8 MB`) + QuickJS heap limits | HTTP `507` (`JamMemoryLimitError`) |
 | Oversized HTTP response body | Hard `4 MB` IPC response body cap | HTTP `507` (`JamMemoryLimitError`) |

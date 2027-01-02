@@ -229,6 +229,14 @@ export default {
 };
 ```
 
+## Worker Dialect, Frozen Built-ins, and Ephemeral Request State
+
+Jam runs workers under a strict, closed-world edge-worker JavaScript model designed for fast ahead-of-time compilation, strong isolation, and predictable `O(1)` per-request memory cleanup:
+
+- **Strict closed-world ESM only:** `eval`, `new Function`, and `with` are disallowed and rejected at build time.
+- **Frozen built-in prototypes at startup:** Standard built-in prototypes and intrinsic namespaces (`Object.prototype`, `Array.prototype`, `String.prototype`, `Number.prototype`, `Boolean.prototype`, `Function.prototype`, `TypedArray.prototype`, `DataView.prototype`, `Map.prototype`, `Set.prototype`, `Promise.prototype`, `RegExp.prototype`, `Error.prototype`, `Math`, and `JSON`) are frozen before user requests execute. Attempts to monkey-patch standard intrinsics or call `Object.setPrototypeOf` on built-ins throw a `TypeError`.
+- **Immutable startup heap & ephemeral request state:** Module initialization (for example `const app = new Hono()`, Zod schemas, lookup tables, and compiled regexes) runs once at startup into an immutable, Copy-on-Write-shared post-init heap. All request-time allocations live in a per-request bump arena (`JamArena`) reset in `O(1)` when the request and `ctx.waitUntil()` complete. Between requests, mutable module bindings and dirty startup fields (such as `RegExp.lastIndex`) are reset to their post-init snapshot. Do not rely on mutable globals persisting across requests — use `caches` or external storage instead.
+
 ## Typed `async`/`await` for Pure AOT
 
 Single-file TypeScript workers that use straightforward typed logic compile straight to native machine code via LLVM (`mode=aot`), with zero QuickJS runtime overhead. Here is [`examples/aot-compute/worker.ts`](../examples/aot-compute/worker.ts):
@@ -268,7 +276,7 @@ When a worker stays within typed AOT-supported TypeScript, `jam` compiles it dir
 - `new URL(input, base?)`, `u.pathname`, `u.search`, `u.searchParams.get(key) ?? fallback`, `btoa()`, `atob()`, `Number()`, `String()`, `req.method`, `req.url`, `req.headers.get(name)` / `.has(name)`, `req.body`, `await req.text()` / `.json()` / `.arrayBuffer()` (`req.bodyUsed`), outbound `await fetch(url, init?)` (with `res.status`, `res.ok`, `res.headers.get()`, `await res.text()`, `await res.json()`), and multi-header `new Response(body, { status, headers })`,
 - static `.json` object/array imports, `import * as ns from "./mod"`, and `export default <ident>` / `{ fetch: fn }` entry forms in multi-file pure-AOT bundles.
 
-Every TypeScript, TSX, JavaScript, JSX, ESM, CommonJS, and JSON worker compiles natively to `mode=aot` through Jam's single whole-program AOT compiler pipeline, with zero subset bailouts. Strong TypeScript types, `interface` shapes, closed-world discriminated unions, sealed classes, and typed arrays let the compiler specialize arithmetic, property loads, closure calls, collections, and async frames to unboxed native code. Dynamic JavaScript features and built-in Web APIs execute seamlessly through the same compiled image backed by non-patching inline caches and the QuickJS-NG object runtime. Use `jam build <worker.ts> --explain-aot` to inspect static property access, unboxing, and devirtualization ratios alongside per-site fallback hints.
+Every TypeScript, TSX, JavaScript, JSX, ESM, CommonJS, and JSON worker compiles natively to `mode=aot` through Jam's single whole-program AOT compiler pipeline, with zero subset bailouts. Strong TypeScript types, `interface` shapes, closed-world discriminated unions, sealed classes, and typed arrays let the compiler specialize arithmetic, property loads, closure calls, collections, and async frames to unboxed native code. Dynamic JavaScript features run on the per-request `JamArena` runtime with inline caches, using QuickJS-NG only as a cold interop layer for unported built-ins. Use `jam build <worker.ts> --explain-aot` to inspect static property access, unboxing, and devirtualization ratios alongside per-site fallback hints.
 
 You can also inspect [`examples/multi-file/`](../examples/multi-file/) and [`tools/aot_conformance/workers/edge_gateway/`](../tools/aot_conformance/workers/edge_gateway/) (which combines static JSON config, `Authorization` header lookup, `crypto.subtle.digest("SHA-256", ...)`, `await req.json()`, outbound `await fetch()`, and multi-header responses — all in pure `mode=aot`).
 
