@@ -56,6 +56,7 @@ priv struct OptHsIndex {
     arena_vals: Set<u64>
     local_ptr_loads: Set<u64>
     arena_taint: Set<u64>
+    imm_ta_vals: Set<u64>
 }
 
 priv fn opt_hs_is_unboxed_scalar(tv: SsaTypedVal) -> bool {
@@ -190,7 +191,562 @@ priv fn opt_hs_is_qjs_excluded_intr(intrinsic_id: u32) -> bool {
         || intrinsic_id == SSA_INTR_ARENA_REWIND
 }
 
-priv fn opt_hs_index_func(f: SsaFunc) -> OptHsIndex {
+priv fn opt_hs_is_ta_tv(tv: SsaTypedVal) -> bool {
+    if tv.prov != .Proven {
+        return false
+    }
+    match tv.ty {
+        .WebObj { kind } => match kind {
+            .Uint8Array | .Int8Array | .Uint16Array | .Int16Array
+            | .Int32Array | .Uint32Array | .Float32Array | .Float64Array => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn opt_hs_find_fn_idx(m: SsaModule, fn_id: u64) -> Option<u64> {
+    for i in 0..m.functions.len() {
+        if m.functions[i].id == fn_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn opt_hs_init_fn_ids(m: SsaModule) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    for id in m.module_init_fn_ids {
+        if seen.insert(id) { out.push(id) }
+    }
+    if m.module_init_fn_id is .Some(mid) {
+        if seen.insert(mid) { out.push(mid) }
+    }
+    move out
+}
+
+priv fn opt_hs_mark_inst_escapes(inst: SsaInst, mut esc: Set<u64>) {
+    let uses: Vec<u64> = []
+    ssa_inst_uses(inst, mut uses)
+    for u in uses { esc.insert(u) }
+}
+
+/// Collect `(fn_id -> Set<capture_param_idx>)` for capture parameters proven across
+/// all `MakeClosure`, `CallDirect`, and `Invoke` sites (including `ModuleSet`/`ModuleGet`
+/// promoted immutable cells) to hold a single-assigned, non-escaping `TypedArray` cell
+/// (`Uint8Array..Float64Array`, excluding `BigInt64/BigUint64`).
+priv fn opt_hs_collect_imm_ta_caps(m: SsaModule) -> Map<u64, Map<u64, bool>> {
+    let fn_ta_caps: Map<u64, Map<u64, bool>> = Map.new()
+    let poisoned_fn_pidx: Map<u64, Set<u64>> = Map.new()
+    let init_ids = opt_hs_init_fn_ids(m)
+    if init_ids.is_empty() { return move fn_ta_caps }
+    let init_id_set: Set<u64> = Set.new()
+    for iid in init_ids { init_id_set.insert(iid) }
+
+    let mod_set_counts: Map<u64, u64> = Map.new()
+    let poisoned_bids: Set<u64> = Set.new()
+    let mod_clean_bids: Map<u64, bool> = Map.new()
+    let bid_slot_key: Map<u64, u64> = Map.new()
+    let poisoned_slot_keys: Set<u64> = Set.new()
+    let fn_pidx_slot_keys: Map<u64, Vec<(u64, u64)>> = Map.new()
+
+    for init_id in init_ids {
+        let init_fi = opt_hs_find_fn_idx(m, init_id) ?? { continue }
+        let f = m.functions[init_fi]
+        let ta_vals: Set<u64> = Set.new()
+        let copy_src: Map<u64, u64> = Map.new()
+        let cell_new_vals: Set<u64> = Set.new()
+        let cell_init_ta: Set<u64> = Set.new()
+        let slot_cell_count: Map<u64, u64> = Map.new()
+        let slot_poison: Set<u64> = Set.new()
+        let val_to_slot: Map<u64, u64> = Map.new()
+        let slot_sets: Map<u64, u64> = Map.new()
+        let slot_rhs: Map<u64, u64> = Map.new()
+        let mod_bid_slots: Map<u64, Vec<u64>> = Map.new()
+
+        for b in f.blocks {
+            for inst in b.insts {
+                if ssa_inst_def(inst) is .Some(d) {
+                    if opt_hs_is_ta_tv(ssa_inst_typed_val(inst)) {
+                        ta_vals.insert(d)
+                    }
+                }
+                match inst {
+                    .Narrow { dst, src, .. } | .RcDup { dst, src } => {
+                        copy_src.insert(dst, src)
+                    },
+                    .CellNew { dst, init, .. } => {
+                        cell_new_vals.insert(dst)
+                        if ta_vals.contains(init) { cell_init_ta.insert(dst) }
+                    },
+                    .StoreLocal { slot, src } => {
+                        if cell_new_vals.contains(src) {
+                            let c = (slot_cell_count.lookup(slot) ?? 0u64) + 1u64
+                            slot_cell_count.insert(slot, c)
+                            if c > 1u64 { slot_poison.insert(slot) }
+                            val_to_slot.insert(src, slot)
+                        } else {
+                            slot_poison.insert(slot)
+                        }
+                    },
+                    .LoadLocal { dst, slot, .. } => {
+                        if (slot_cell_count.lookup(slot) ?? 0u64) == 1u64 {
+                            val_to_slot.insert(dst, slot)
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        // Propagate TA provenance through Narrow / RcDup chains.
+        let ta_chg = true
+        while ta_chg {
+            ta_chg = false
+            for dst in copy_src.keys() {
+                if !ta_vals.contains(dst) {
+                    let s = copy_src.lookup(dst) ?? 0u64
+                    if ta_vals.contains(s) {
+                        ta_vals.insert(dst)
+                        ta_chg = true
+                    }
+                }
+            }
+        }
+        // Check escapes and CellSet/ModuleSet uses.
+        let slot_has_init_ta: Set<u64> = Set.new()
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .CellNew { dst, .. } => {
+                        if cell_init_ta.contains(dst) {
+                            if val_to_slot.lookup(dst) is .Some(s) { slot_has_init_ta.insert(s) }
+                        }
+                    },
+                    .MakeClosure { .. } | .LoadLocal { .. } => {},
+                    .StoreLocal { slot, src } => {
+                        if !cell_new_vals.contains(src) {
+                            if val_to_slot.lookup(src) is .Some(s) { slot_poison.insert(s); slot_poison.insert(slot) }
+                        }
+                    },
+                    .CellSet { cell, val } => {
+                        if val_to_slot.lookup(cell) is .Some(slot) {
+                            slot_sets.insert(slot, (slot_sets.lookup(slot) ?? 0u64) + 1u64)
+                            slot_rhs.insert(slot, val)
+                        }
+                    },
+                    .ModuleSet { binding_id, val } => {
+                        let cnt = mod_set_counts.lookup(binding_id) ?? 0u64
+                        mod_set_counts.insert(binding_id, cnt + 1u64)
+                        if cnt > 0u64 { poisoned_bids.insert(binding_id) }
+                        if val_to_slot.lookup(val) is .Some(slot) {
+                            let bs = mod_bid_slots.lookup(binding_id) ?? []
+                            bs.push(slot)
+                            mod_bid_slots.insert(binding_id, move bs)
+                        } else {
+                            poisoned_bids.insert(binding_id)
+                        }
+                    },
+                    _ => {
+                        let esc: Set<u64> = Set.new()
+                        opt_hs_mark_inst_escapes(inst, mut esc)
+                        for cv in val_to_slot.keys() {
+                            if esc.contains(cv) {
+                                slot_poison.insert(val_to_slot.lookup(cv) ?? 0u64)
+                            }
+                        }
+                    },
+                }
+            }
+            let tuses: Vec<u64> = []
+            ssa_term_uses(b.term, mut tuses)
+            for u in tuses {
+                if val_to_slot.lookup(u) is .Some(s) { slot_poison.insert(s) }
+            }
+        }
+        let clean_slots: Set<u64> = Set.new()
+        for slot in slot_cell_count.keys() {
+            if slot_poison.contains(slot) { continue }
+            if (slot_cell_count.lookup(slot) ?? 0u64) != 1u64 { continue }
+            let nsets = slot_sets.lookup(slot) ?? 0u64
+            let ok = if nsets == 1u64 {
+                match slot_rhs.lookup(slot) {
+                    .Some(rhs) => ta_vals.contains(rhs),
+                    .None => false,
+                }
+            } else if nsets == 0u64 {
+                slot_has_init_ta.contains(slot)
+            } else {
+                false
+            }
+            if ok { clean_slots.insert(slot) }
+        }
+        for bid in mod_bid_slots.keys() {
+            if poisoned_bids.contains(bid) || (mod_set_counts.lookup(bid) ?? 0u64) != 1u64 { continue }
+            let bs = mod_bid_slots.lookup(bid) ?? []
+            if bs.len() != 1u64 {
+                poisoned_bids.insert(bid)
+                continue
+            }
+            if clean_slots.contains(bs[0]) {
+                mod_clean_bids.insert(bid, true)
+                bid_slot_key.insert(bid, (init_id << 32u64) | (bs[0] & 0xFFFFFFFFu64))
+            }
+        }
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .MakeClosure { fn_id, captures, .. } {
+                    let tfi = opt_hs_find_fn_idx(m, fn_id) ?? { continue }
+                    let tf = m.functions[tfi]
+                    if tf.blocks.is_empty() || captures.len() > tf.blocks[0].params.len() { continue }
+                    let cap_base = tf.blocks[0].params.len() - captures.len()
+                    for ci in 0..captures.len() {
+                        let pidx = cap_base + ci
+                        let is_clean = match val_to_slot.lookup(captures[ci]) {
+                            .Some(slot) => clean_slots.contains(slot),
+                            .None => false,
+                        }
+                        let fset = fn_ta_caps.lookup(fn_id) ?? Map.new()
+                        let pf = poisoned_fn_pidx.lookup(fn_id) ?? Set.new()
+                        if is_clean && !pf.contains(pidx) {
+                            fset.insert(pidx, true)
+                            if val_to_slot.lookup(captures[ci]) is .Some(slot) {
+                                let sk = (init_id << 32u64) | (slot & 0xFFFFFFFFu64)
+                                let plist = fn_pidx_slot_keys.lookup(fn_id) ?? []
+                                plist.push((pidx, sk))
+                                fn_pidx_slot_keys.insert(fn_id, move plist)
+                            }
+                        } else {
+                            pf.insert(pidx)
+                            fset.remove(pidx)
+                        }
+                        poisoned_fn_pidx.insert(fn_id, move pf)
+                        fn_ta_caps.insert(fn_id, move fset)
+                    }
+                }
+            }
+        }
+    }
+
+    // Poison any promoted binding written outside init.
+    for fi in 0..m.functions.len() {
+        let f = m.functions[fi]
+        if !init_id_set.contains(f.id) {
+            for b in f.blocks {
+                for inst in b.insts {
+                    if inst is .ModuleSet { binding_id, .. } {
+                        poisoned_bids.insert(binding_id)
+                    }
+                }
+            }
+        }
+    }
+    let drop_bids: Vec<u64> = []
+    for bid in mod_clean_bids.keys() {
+        if poisoned_bids.contains(bid) {
+            if bid_slot_key.lookup(bid) is .Some(sk) { poisoned_slot_keys.insert(sk) }
+            drop_bids.push(bid)
+        }
+    }
+    for bid in drop_bids { mod_clean_bids.remove(bid) }
+
+    // Propagate clean promoted ModuleGet bindings into CallDirect/Invoke capture args.
+    if !mod_clean_bids.is_empty() {
+        for fi in 0..m.functions.len() {
+            let f = m.functions[fi]
+            let mg_bid: Map<u64, u64> = Map.new()
+            for b in f.blocks {
+                for inst in b.insts {
+                    if inst is .ModuleGet { dst, binding_id, .. } {
+                        if mod_clean_bids.lookup(binding_id) is .Some(_) {
+                            mg_bid.insert(dst, binding_id)
+                        }
+                    }
+                }
+            }
+            if mg_bid.is_empty() { continue }
+            for b in f.blocks {
+                for inst in b.insts {
+                    match inst {
+                        .ModuleGet { .. } => {},
+                        .CallDirect { fn_id, args, .. } => {
+                            let tfi = opt_hs_find_fn_idx(m, fn_id)
+                            let cap_base: Option<u64> = match tfi {
+                                .Some(idx) => {
+                                    let tf = m.functions[idx]
+                                    if !tf.blocks.is_empty() && args.len() == tf.blocks[0].params.len() && tf.capture_count <= tf.blocks[0].params.len() {
+                                        Option.Some(tf.blocks[0].params.len() - tf.capture_count)
+                                    } else {
+                                        .None
+                                    }
+                                },
+                                .None => .None,
+                            }
+                            for ai in 0..args.len() {
+                                if mg_bid.lookup(args[ai]) is .Some(bid) {
+                                    match cap_base {
+                                        .Some(cb) if ai >= cb => {
+                                            let fset = fn_ta_caps.lookup(fn_id) ?? Map.new()
+                                            let pf = poisoned_fn_pidx.lookup(fn_id) ?? Set.new()
+                                            if !pf.contains(ai) {
+                                                fset.insert(ai, true)
+                                                if bid_slot_key.lookup(bid) is .Some(sk) {
+                                                    let plist = fn_pidx_slot_keys.lookup(fn_id) ?? []
+                                                    plist.push((ai, sk))
+                                                    fn_pidx_slot_keys.insert(fn_id, move plist)
+                                                }
+                                            }
+                                            fn_ta_caps.insert(fn_id, move fset)
+                                        },
+                                        _ => {
+                                            poisoned_bids.insert(bid)
+                                            if bid_slot_key.lookup(bid) is .Some(sk) { poisoned_slot_keys.insert(sk) }
+                                        },
+                                    }
+                                }
+                            }
+                        },
+                        other => {
+                            let esc: Set<u64> = Set.new()
+                            opt_hs_mark_inst_escapes(other, mut esc)
+                            for mv in mg_bid.keys() {
+                                if esc.contains(mv) {
+                                    let bid = mg_bid.lookup(mv) ?? 0u64
+                                    poisoned_bids.insert(bid)
+                                    if bid_slot_key.lookup(bid) is .Some(sk) { poisoned_slot_keys.insert(sk) }
+                                }
+                            }
+                        },
+                    }
+                }
+                match b.term {
+                    .Invoke { fn_id, args, normal_args, unwind_args, .. } => {
+                        let tfi = opt_hs_find_fn_idx(m, fn_id)
+                        let cap_base: Option<u64> = match tfi {
+                            .Some(idx) => {
+                                let tf = m.functions[idx]
+                                if !tf.blocks.is_empty() && args.len() == tf.blocks[0].params.len() && tf.capture_count <= tf.blocks[0].params.len() {
+                                    Option.Some(tf.blocks[0].params.len() - tf.capture_count)
+                                } else {
+                                    .None
+                                }
+                            },
+                            .None => .None,
+                        }
+                        for ai in 0..args.len() {
+                            if mg_bid.lookup(args[ai]) is .Some(bid) {
+                                match cap_base {
+                                    .Some(cb) if ai >= cb => {
+                                        let fset = fn_ta_caps.lookup(fn_id) ?? Map.new()
+                                        let pf = poisoned_fn_pidx.lookup(fn_id) ?? Set.new()
+                                        if !pf.contains(ai) {
+                                            fset.insert(ai, true)
+                                            if bid_slot_key.lookup(bid) is .Some(sk) {
+                                                let plist = fn_pidx_slot_keys.lookup(fn_id) ?? []
+                                                plist.push((ai, sk))
+                                                fn_pidx_slot_keys.insert(fn_id, move plist)
+                                            }
+                                        }
+                                        fn_ta_caps.insert(fn_id, move fset)
+                                    },
+                                    _ => {
+                                        poisoned_bids.insert(bid)
+                                        if bid_slot_key.lookup(bid) is .Some(sk) { poisoned_slot_keys.insert(sk) }
+                                    },
+                                }
+                            }
+                        }
+                        for u in normal_args {
+                            if mg_bid.lookup(u) is .Some(bid) {
+                                poisoned_bids.insert(bid)
+                                if bid_slot_key.lookup(bid) is .Some(sk) { poisoned_slot_keys.insert(sk) }
+                            }
+                        }
+                        for u in unwind_args {
+                            if mg_bid.lookup(u) is .Some(bid) {
+                                poisoned_bids.insert(bid)
+                                if bid_slot_key.lookup(bid) is .Some(sk) { poisoned_slot_keys.insert(sk) }
+                            }
+                        }
+                    },
+                    other => {
+                        let tuses: Vec<u64> = []
+                        ssa_term_uses(other, mut tuses)
+                        for u in tuses {
+                            if mg_bid.lookup(u) is .Some(bid) {
+                                poisoned_bids.insert(bid)
+                                if bid_slot_key.lookup(bid) is .Some(sk) { poisoned_slot_keys.insert(sk) }
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    // Reject any (fn_id, pidx) where any CallDirect/Invoke passes a non-clean-TA arg,
+    // or whose backing slot key was poisoned.
+    for fi in 0..m.functions.len() {
+        let f = m.functions[fi]
+        let mg_ok: Set<u64> = Set.new()
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .ModuleGet { dst, binding_id, .. } {
+                    if mod_clean_bids.lookup(binding_id) is .Some(_) && !poisoned_bids.contains(binding_id) {
+                        mg_ok.insert(dst)
+                    }
+                }
+            }
+        }
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .CallDirect { fn_id, args, .. } {
+                    if fn_ta_caps.lookup(fn_id) is .Some(fset) {
+                        let tfi = opt_hs_find_fn_idx(m, fn_id)
+                        let valid_sig = match tfi {
+                            .Some(idx) => !m.functions[idx].blocks.is_empty() && args.len() == m.functions[idx].blocks[0].params.len(),
+                            .None => false,
+                        }
+                        let pf = poisoned_fn_pidx.lookup(fn_id) ?? Set.new()
+                        if !valid_sig {
+                            for pidx in fset.keys() { pf.insert(pidx) }
+                            fset = Map.new()
+                        } else {
+                            let drop_ps: Vec<u64> = []
+                            for pidx in fset.keys() {
+                                if !mg_ok.contains(args[pidx]) {
+                                    pf.insert(pidx)
+                                    drop_ps.push(pidx)
+                                }
+                            }
+                            for dp in drop_ps { fset.remove(dp) }
+                        }
+                        poisoned_fn_pidx.insert(fn_id, move pf)
+                        fn_ta_caps.insert(fn_id, move fset)
+                    }
+                }
+            }
+            if b.term is .Invoke { fn_id, args, .. } {
+                if fn_ta_caps.lookup(fn_id) is .Some(fset) {
+                    let tfi = opt_hs_find_fn_idx(m, fn_id)
+                    let valid_sig = match tfi {
+                        .Some(idx) => !m.functions[idx].blocks.is_empty() && args.len() == m.functions[idx].blocks[0].params.len(),
+                        .None => false,
+                    }
+                    let pf = poisoned_fn_pidx.lookup(fn_id) ?? Set.new()
+                    if !valid_sig {
+                        for pidx in fset.keys() { pf.insert(pidx) }
+                        fset = Map.new()
+                    } else {
+                        let drop_ps: Vec<u64> = []
+                        for pidx in fset.keys() {
+                            if !mg_ok.contains(args[pidx]) {
+                                pf.insert(pidx)
+                                drop_ps.push(pidx)
+                            }
+                        }
+                        for dp in drop_ps { fset.remove(dp) }
+                    }
+                    poisoned_fn_pidx.insert(fn_id, move pf)
+                    fn_ta_caps.insert(fn_id, move fset)
+                }
+            }
+        }
+    }
+
+    // Remove any (fn_id, pidx) backed by a poisoned slot key, or mutated/escaped in the callee.
+    for fn_id in fn_ta_caps.keys() {
+        let fset = fn_ta_caps.lookup(fn_id) ?? { continue }
+        let pf = poisoned_fn_pidx.lookup(fn_id) ?? Set.new()
+        if fn_pidx_slot_keys.lookup(fn_id) is .Some(plist) {
+            for (pidx, sk) in plist {
+                if poisoned_slot_keys.contains(sk) {
+                    pf.insert(pidx)
+                    fset.remove(pidx)
+                }
+            }
+        }
+        let tfi = opt_hs_find_fn_idx(m, fn_id) ?? { continue }
+        let tf = m.functions[tfi]
+        if tf.blocks.is_empty() { continue }
+        let cell_vals: Map<u64, u64> = Map.new()
+        let cell_slots: Map<u64, u64> = Map.new()
+        let slot_writes: Map<u64, u64> = Map.new()
+        for pidx in fset.keys() {
+            if pidx < tf.blocks[0].params.len() {
+                cell_vals.insert(tf.blocks[0].params[pidx].val, pidx)
+            }
+        }
+        for b in tf.blocks {
+            for inst in b.insts {
+                if inst is .StoreLocal { slot, src } {
+                    slot_writes.insert(slot, (slot_writes.lookup(slot) ?? 0u64) + 1u64)
+                    if cell_vals.lookup(src) is .Some(pidx) {
+                        if cell_slots.lookup(slot) is .Some(prev) {
+                            pf.insert(prev); fset.remove(prev)
+                            pf.insert(pidx); fset.remove(pidx)
+                        } else {
+                            cell_slots.insert(slot, pidx)
+                        }
+                    } else if cell_slots.lookup(slot) is .Some(prev) {
+                        pf.insert(prev); fset.remove(prev)
+                        cell_slots.remove(slot)
+                    }
+                }
+            }
+        }
+        let drop_slots: Vec<u64> = []
+        for slot in cell_slots.keys() {
+            if (slot_writes.lookup(slot) ?? 0u64) != 1u64 {
+                if cell_slots.lookup(slot) is .Some(pidx) {
+                    pf.insert(pidx); fset.remove(pidx)
+                }
+                drop_slots.push(slot)
+            }
+        }
+        for ds in drop_slots { cell_slots.remove(ds) }
+        for b in tf.blocks {
+            for inst in b.insts {
+                if inst is .LoadLocal { dst, slot, .. } {
+                    if cell_slots.lookup(slot) is .Some(pidx) {
+                        cell_vals.insert(dst, pidx)
+                    }
+                }
+            }
+        }
+        for b in tf.blocks {
+            for inst in b.insts {
+                match inst {
+                    .StoreLocal { .. } | .LoadLocal { .. } | .CellGet { .. } => {},
+                    .CellSet { cell, val } => {
+                        if cell_vals.lookup(cell) is .Some(pidx) { pf.insert(pidx); fset.remove(pidx) }
+                        if cell_vals.lookup(val) is .Some(pidx) { pf.insert(pidx); fset.remove(pidx) }
+                    },
+                    other => {
+                        let esc: Set<u64> = Set.new()
+                        opt_hs_mark_inst_escapes(other, mut esc)
+                        for cv in cell_vals.keys() {
+                            if esc.contains(cv) {
+                                if cell_vals.lookup(cv) is .Some(pidx) {
+                                    pf.insert(pidx); fset.remove(pidx)
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+            let tuses: Vec<u64> = []
+            ssa_term_uses(b.term, mut tuses)
+            for u in tuses {
+                if cell_vals.lookup(u) is .Some(pidx) {
+                    pf.insert(pidx); fset.remove(pidx)
+                }
+            }
+        }
+        fn_ta_caps.insert(fn_id, move fset)
+    }
+    move fn_ta_caps
+}
+
+priv fn opt_hs_index_func(f: SsaFunc, ta_cap_pidxs: Map<u64, bool>) -> OptHsIndex {
     let val_tv: Map<u64, SsaTypedVal> = Map.new()
     let val_def_bb: Map<u64, u64> = Map.new()
     let qjs_cells: Set<u64> = Set.new()
@@ -199,6 +755,37 @@ priv fn opt_hs_index_func(f: SsaFunc) -> OptHsIndex {
     let local_ptr_loads: Set<u64> = Set.new()
     let arena_taint: Set<u64> = Set.new()
     let tainted_locals: Set<u64> = Set.new()
+    let ta_cell_vals: Set<u64> = Set.new()
+    let ta_cell_slots: Set<u64> = Set.new()
+    let imm_ta_vals: Set<u64> = Set.new()
+    if !ta_cap_pidxs.is_empty() && !f.blocks.is_empty() {
+        for pidx in ta_cap_pidxs.keys() {
+            if pidx < f.blocks[0].params.len() {
+                ta_cell_vals.insert(f.blocks[0].params[pidx].val)
+            }
+        }
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .StoreLocal { slot, src } && ta_cell_vals.contains(src) {
+                    ta_cell_slots.insert(slot)
+                }
+            }
+        }
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .LoadLocal { dst, slot, .. } && ta_cell_slots.contains(slot) {
+                    ta_cell_vals.insert(dst)
+                }
+            }
+        }
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .CellGet { dst, cell, .. } && ta_cell_vals.contains(cell) {
+                    imm_ta_vals.insert(dst)
+                }
+            }
+        }
+    }
 
     for bi in 0..f.blocks.len() {
         let b = f.blocks[bi]
@@ -409,6 +996,14 @@ priv fn opt_hs_index_func(f: SsaFunc) -> OptHsIndex {
         arena_vals: move arena_vals,
         local_ptr_loads: move local_ptr_loads,
         arena_taint: move arena_taint,
+        imm_ta_vals: move imm_ta_vals,
+    }
+}
+
+priv fn opt_hs_is_num_key(val_tv: Map<u64, SsaTypedVal>, v: u64) -> bool {
+    match val_tv.lookup(v) {
+        .Some(tv) => tv.prov == .Proven && tv.rc == .Unboxed && (tv.ty == .I32 || tv.ty == .F64),
+        .None => false,
     }
 }
 
@@ -462,6 +1057,7 @@ priv fn opt_hs_is_pure_scalar_cat_intr(cat: IntrinsicCatalog, intrinsic_id: u32)
 priv fn opt_hs_inst_may_alloc_qjs(
     inst: SsaInst,
     val_tv: Map<u64, SsaTypedVal>,
+    imm_ta_vals: Set<u64>,
     qjs_arrays: Set<u64>,
     cat: IntrinsicCatalog,
 ) -> bool {
@@ -484,15 +1080,15 @@ priv fn opt_hs_inst_may_alloc_qjs(
         | .IterNext { .. }
         | .RcDup { .. } => true,
         .IcCallMethod { tv, .. } => !opt_hs_is_unboxed_scalar(tv),
-        .IcGetElem { obj, tv, .. } => {
-            if opt_hs_is_ta_val(val_tv, obj) && opt_hs_is_unboxed_scalar(tv) {
+        .IcGetElem { obj, key, tv, .. } => {
+            if (opt_hs_is_ta_val(val_tv, obj) || imm_ta_vals.contains(obj)) && (opt_hs_is_unboxed_scalar(tv) || opt_hs_is_num_key(val_tv, key)) {
                 false
             } else {
                 !(opt_hs_is_unboxed_scalar(tv) || opt_hs_is_ptr_tv(tv))
             }
         },
-        .IcSetElem { obj, val, .. } => {
-            if opt_hs_is_ta_val(val_tv, obj) && opt_hs_val_is_scalar(val_tv, val) {
+        .IcSetElem { obj, key, val, .. } => {
+            if (opt_hs_is_ta_val(val_tv, obj) || imm_ta_vals.contains(obj)) && opt_hs_is_num_key(val_tv, key) && opt_hs_val_is_scalar(val_tv, val) {
                 false
             } else {
                 !opt_hs_val_is_scalar(val_tv, val)
@@ -673,7 +1269,7 @@ priv fn opt_hs_check_loop(
     for bi in lp.body_idxs {
         let b = f.blocks[bi]
         for inst in b.insts {
-            if opt_hs_inst_may_alloc_qjs(inst, idx.val_tv, idx.qjs_arrays, cat) {
+            if opt_hs_inst_may_alloc_qjs(inst, idx.val_tv, idx.imm_ta_vals, idx.qjs_arrays, cat) {
                 has_qjs_alloc = true
             }
             if opt_hs_inst_may_alloc_arena(inst, idx.qjs_arrays) {
@@ -1280,7 +1876,7 @@ priv fn opt_hs_wrap_loop(
     }
 }
 
-priv fn opt_handle_scope_func(f: SsaFunc, cat: IntrinsicCatalog, mut stats: OptHandleScopeStats) -> (SsaFunc, bool) {
+priv fn opt_handle_scope_func(f: SsaFunc, cat: IntrinsicCatalog, ta_cap_pidxs: Map<u64, bool>, mut stats: OptHandleScopeStats) -> (SsaFunc, bool) {
     if f.is_async || f.is_generator || f.name == "__jam_mod_init" || f.blocks.is_empty() {
         return (f.clone(), false)
     }
@@ -1318,7 +1914,7 @@ priv fn opt_handle_scope_func(f: SsaFunc, cat: IntrinsicCatalog, mut stats: OptH
                 if !want_qjs && !want_arena {
                     continue
                 }
-                let idx = opt_hs_index_func(cur)
+                let idx = opt_hs_index_func(cur, ta_cap_pidxs)
                 let (do_qjs, keep_phi_idxs, do_arena) = opt_hs_check_loop(cur, cfg, lp, idx, cat, qjs_wrapped_ids, want_qjs, want_arena, mut stats)
                 if do_qjs || do_arena {
                     let body_ids: Vec<u64> = []
@@ -1345,9 +1941,11 @@ priv fn opt_handle_scope_func(f: SsaFunc, cat: IntrinsicCatalog, mut stats: OptH
 pub fn opt_handle_scope_module(m: SsaModule) -> (SsaModule, OptHandleScopeStats) {
     let stats = opt_handle_scope_empty_stats()
     let cat = build_intrinsic_catalog()
+    let fn_ta_caps = opt_hs_collect_imm_ta_caps(m)
     let out = m.clone()
     for fi in 0..out.functions.len() {
-        let (next_f, changed) = opt_handle_scope_func(out.functions[fi], cat, mut stats)
+        let ta_pidxs = fn_ta_caps.lookup(out.functions[fi].id) ?? Map.new()
+        let (next_f, changed) = opt_handle_scope_func(out.functions[fi], cat, ta_pidxs, mut stats)
         if changed {
             out.functions[fi] = move next_f
         }

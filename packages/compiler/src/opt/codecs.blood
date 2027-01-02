@@ -3462,12 +3462,18 @@ priv fn c_rx_collect_cell_regex_caps(
     if !c_rx_all_inits_safe(m, init_ids, symbol_safe) {
         return (move fn_caps, move single_fn_g)
     }
+    let init_id_set: Set<u64> = Set.new()
+    for iid in init_ids { init_id_set.insert(iid) }
+    let mod_set_counts: Map<u64, u64> = Map.new()
+    let poisoned_bids: Set<u64> = Set.new()
+    let mod_bid_did: Map<u64, u32> = Map.new()
 
     for init_id in init_ids {
         let init_fi = c_rx_find_fn_idx(m, init_id) ?? { continue }
         let f = m.functions[init_fi]
         let (str_consts, globals, _) = c_collect_consts_and_globals(m, f)
         let slot_did: Map<u64, u32> = Map.new()
+        let mod_bid_slots: Map<u64, Vec<u64>> = Map.new()
 
         let local_re_pf: Map<u64, (str, str)> = Map.new()
         let cell_new_vals: Set<u64> = Set.new()
@@ -3552,6 +3558,23 @@ priv fn c_rx_collect_cell_regex_caps(
                             if local_re_pf.lookup(cv) is .Some(_) { poisoned_re_vals.insert(cv) }
                         }
                     },
+                    .ModuleSet { binding_id, val } => {
+                        let cnt = mod_set_counts.lookup(binding_id) ?? 0u64
+                        mod_set_counts.insert(binding_id, cnt + 1u64)
+                        if cnt > 0u64 {
+                            poisoned_bids.insert(binding_id)
+                        }
+                        if val_to_slot.lookup(val) is .Some(slot) {
+                            let bs = mod_bid_slots.lookup(binding_id) ?? []
+                            bs.push(slot)
+                            mod_bid_slots.insert(binding_id, move bs)
+                        } else {
+                            poisoned_bids.insert(binding_id)
+                        }
+                        if local_re_pf.lookup(val) is .Some(_) {
+                            poisoned_re_vals.insert(val)
+                        }
+                    },
                     .CellGet { cell, .. } => {
                         if val_to_slot.lookup(cell) is .Some(s) { slot_poison.insert(s) }
                     },
@@ -3594,6 +3617,20 @@ priv fn c_rx_collect_cell_regex_caps(
                     plan.regexes.push(move desc)
                     plan.stats.regex_compiled += 1u64
                 }
+            }
+        }
+        // Record clean module bindings promoted from regex cell slots (ModuleSet -> ModuleGet -> CallDirect).
+        for bid in mod_bid_slots.keys() {
+            if poisoned_bids.contains(bid) || (mod_set_counts.lookup(bid) ?? 0u64) != 1u64 {
+                continue
+            }
+            let bs = mod_bid_slots.lookup(bid) ?? []
+            if bs.len() != 1u64 {
+                poisoned_bids.insert(bid)
+                continue
+            }
+            if slot_did.lookup(bs[0]) is .Some(did) {
+                mod_bid_did.insert(bid, did)
             }
         }
         // Propagate clean regex cell slots into MakeClosure captures; poison any (fn_id, pidx)
@@ -3642,6 +3679,267 @@ priv fn c_rx_collect_cell_regex_caps(
                         poisoned_fn_pidx.insert(fn_id, move pf)
                         fn_caps.insert(fn_id, move fmap)
                     }
+                }
+            }
+        }
+    }
+
+    // Propagate clean promoted ModuleSet/ModuleGet regex cells into CallDirect/Invoke capture args,
+    // and poison any binding mutated outside init, escaping a ModuleGet, or conflicting at a call site.
+    for fi in 0..m.functions.len() {
+        let f = m.functions[fi]
+        let is_init = init_id_set.contains(f.id)
+        if !is_init {
+            for b in f.blocks {
+                for inst in b.insts {
+                    if inst is .ModuleSet { binding_id, .. } {
+                        poisoned_bids.insert(binding_id)
+                        if mod_bid_did.lookup(binding_id) is .Some(did) {
+                            poisoned_dids.insert(did)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let drop_bids: Vec<u64> = []
+    for bid in mod_bid_did.keys() {
+        if poisoned_bids.contains(bid) {
+            if mod_bid_did.lookup(bid) is .Some(did) {
+                poisoned_dids.insert(did)
+            }
+            drop_bids.push(bid)
+        }
+    }
+    for bid in drop_bids {
+        mod_bid_did.remove(bid)
+    }
+    if !mod_bid_did.is_empty() {
+        for fi in 0..m.functions.len() {
+            let f = m.functions[fi]
+            let mg_dst_info: Map<u64, (u64, u32)> = Map.new()
+            for b in f.blocks {
+                for inst in b.insts {
+                    if inst is .ModuleGet { dst, binding_id, .. } {
+                        if mod_bid_did.lookup(binding_id) is .Some(did) {
+                            if !poisoned_dids.contains(did) {
+                                mg_dst_info.insert(dst, (binding_id, did))
+                            }
+                        }
+                    }
+                }
+            }
+            if mg_dst_info.is_empty() { continue }
+            for b in f.blocks {
+                for inst in b.insts {
+                    match inst {
+                        .ModuleGet { .. } => {},
+                        .CallDirect { fn_id, args, .. } => {
+                            let tfi = c_rx_find_fn_idx(m, fn_id)
+                            let tf_cap_base: Option<u64> = match tfi {
+                                .Some(idx) => {
+                                    let tf = m.functions[idx]
+                                    if !tf.blocks.is_empty() && args.len() == tf.blocks[0].params.len() && tf.capture_count <= tf.blocks[0].params.len() {
+                                        .Some(tf.blocks[0].params.len() - tf.capture_count)
+                                    } else {
+                                        .None
+                                    }
+                                },
+                                .None => .None,
+                            }
+                            for ai in 0..args.len() {
+                                if mg_dst_info.lookup(args[ai]) is .Some((bid, did)) {
+                                    match tf_cap_base {
+                                        .Some(cb) if ai >= cb => {
+                                            let fmap = fn_caps.lookup(fn_id) ?? Map.new()
+                                            let pf = poisoned_fn_pidx.lookup(fn_id) ?? Set.new()
+                                            if pf.contains(ai) {
+                                                poisoned_dids.insert(did)
+                                            } else if fmap.lookup(ai) is .Some(prev_did) {
+                                                if prev_did != did {
+                                                    pf.insert(ai)
+                                                    fmap.remove(ai)
+                                                    poisoned_dids.insert(prev_did)
+                                                    poisoned_dids.insert(did)
+                                                }
+                                            } else {
+                                                fmap.insert(ai, did)
+                                                let uf = did_use_fns.lookup(did) ?? Set.new()
+                                                uf.insert(fn_id)
+                                                did_use_fns.insert(did, move uf)
+                                            }
+                                            poisoned_fn_pidx.insert(fn_id, move pf)
+                                            fn_caps.insert(fn_id, move fmap)
+                                        },
+                                        _ => {
+                                            poisoned_bids.insert(bid)
+                                            poisoned_dids.insert(did)
+                                        },
+                                    }
+                                }
+                            }
+                        },
+                        other => {
+                            let uses: Vec<u64> = []
+                            ssa_inst_uses(other, mut uses)
+                            for u in uses {
+                                if mg_dst_info.lookup(u) is .Some((bid, did)) {
+                                    poisoned_bids.insert(bid)
+                                    poisoned_dids.insert(did)
+                                }
+                            }
+                        },
+                    }
+                }
+                match b.term {
+                    .Invoke { fn_id, args, normal_args, unwind_args, .. } => {
+                        let tfi = c_rx_find_fn_idx(m, fn_id)
+                        let tf_cap_base: Option<u64> = match tfi {
+                            .Some(idx) => {
+                                let tf = m.functions[idx]
+                                if !tf.blocks.is_empty() && args.len() == tf.blocks[0].params.len() && tf.capture_count <= tf.blocks[0].params.len() {
+                                    .Some(tf.blocks[0].params.len() - tf.capture_count)
+                                } else {
+                                    .None
+                                }
+                            },
+                            .None => .None,
+                        }
+                        for ai in 0..args.len() {
+                            if mg_dst_info.lookup(args[ai]) is .Some((bid, did)) {
+                                match tf_cap_base {
+                                    .Some(cb) if ai >= cb => {
+                                        let fmap = fn_caps.lookup(fn_id) ?? Map.new()
+                                        let pf = poisoned_fn_pidx.lookup(fn_id) ?? Set.new()
+                                        if pf.contains(ai) {
+                                            poisoned_dids.insert(did)
+                                        } else if fmap.lookup(ai) is .Some(prev_did) {
+                                            if prev_did != did {
+                                                pf.insert(ai)
+                                                fmap.remove(ai)
+                                                poisoned_dids.insert(prev_did)
+                                                poisoned_dids.insert(did)
+                                            }
+                                        } else {
+                                            fmap.insert(ai, did)
+                                            let uf = did_use_fns.lookup(did) ?? Set.new()
+                                            uf.insert(fn_id)
+                                            did_use_fns.insert(did, move uf)
+                                        }
+                                        poisoned_fn_pidx.insert(fn_id, move pf)
+                                        fn_caps.insert(fn_id, move fmap)
+                                    },
+                                    _ => {
+                                        poisoned_bids.insert(bid)
+                                        poisoned_dids.insert(did)
+                                    },
+                                }
+                            }
+                        }
+                        for u in normal_args {
+                            if mg_dst_info.lookup(u) is .Some((bid, did)) {
+                                poisoned_bids.insert(bid)
+                                poisoned_dids.insert(did)
+                            }
+                        }
+                        for u in unwind_args {
+                            if mg_dst_info.lookup(u) is .Some((bid, did)) {
+                                poisoned_bids.insert(bid)
+                                poisoned_dids.insert(did)
+                            }
+                        }
+                    },
+                    other => {
+                        let tuses: Vec<u64> = []
+                        ssa_term_uses(other, mut tuses)
+                        for u in tuses {
+                            if mg_dst_info.lookup(u) is .Some((bid, did)) {
+                                poisoned_bids.insert(bid)
+                                poisoned_dids.insert(did)
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+    // Check every CallDirect/Invoke targeting a function in `fn_caps` so any call site
+    // passing a different or unknown value into a regex capture param poisons that param.
+    for fi in 0..m.functions.len() {
+        let f = m.functions[fi]
+        let mg_did: Map<u64, u32> = Map.new()
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .ModuleGet { dst, binding_id, .. } {
+                    if mod_bid_did.lookup(binding_id) is .Some(did) {
+                        if !poisoned_bids.contains(binding_id) && !poisoned_dids.contains(did) {
+                            mg_did.insert(dst, did)
+                        }
+                    }
+                }
+            }
+        }
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .CallDirect { fn_id, args, .. } {
+                    if fn_caps.lookup(fn_id) is .Some(fmap) {
+                        let pf = poisoned_fn_pidx.lookup(fn_id) ?? Set.new()
+                        let tfi = c_rx_find_fn_idx(m, fn_id)
+                        let valid_sig = match tfi {
+                            .Some(idx) => !m.functions[idx].blocks.is_empty() && args.len() == m.functions[idx].blocks[0].params.len(),
+                            .None => false,
+                        }
+                        if !valid_sig {
+                            for pidx in fmap.keys() {
+                                poisoned_dids.insert(fmap.lookup(pidx) ?? 0u32)
+                                pf.insert(pidx)
+                            }
+                            fmap = Map.new()
+                        } else {
+                            let drop_ps: Vec<u64> = []
+                            for pidx in fmap.keys() {
+                                let expect_did = fmap.lookup(pidx) ?? 0u32
+                                if mg_did.lookup(args[pidx]) != .Some(expect_did) {
+                                    poisoned_dids.insert(expect_did)
+                                    pf.insert(pidx)
+                                    drop_ps.push(pidx)
+                                }
+                            }
+                            for dp in drop_ps { fmap.remove(dp) }
+                        }
+                        poisoned_fn_pidx.insert(fn_id, move pf)
+                        fn_caps.insert(fn_id, move fmap)
+                    }
+                }
+            }
+            if b.term is .Invoke { fn_id, args, .. } {
+                if fn_caps.lookup(fn_id) is .Some(fmap) {
+                    let pf = poisoned_fn_pidx.lookup(fn_id) ?? Set.new()
+                    let tfi = c_rx_find_fn_idx(m, fn_id)
+                    let valid_sig = match tfi {
+                        .Some(idx) => !m.functions[idx].blocks.is_empty() && args.len() == m.functions[idx].blocks[0].params.len(),
+                        .None => false,
+                    }
+                    if !valid_sig {
+                        for pidx in fmap.keys() {
+                            poisoned_dids.insert(fmap.lookup(pidx) ?? 0u32)
+                            pf.insert(pidx)
+                        }
+                        fmap = Map.new()
+                    } else {
+                        let drop_ps: Vec<u64> = []
+                        for pidx in fmap.keys() {
+                            let expect_did = fmap.lookup(pidx) ?? 0u32
+                            if mg_did.lookup(args[pidx]) != .Some(expect_did) {
+                                poisoned_dids.insert(expect_did)
+                                pf.insert(pidx)
+                                drop_ps.push(pidx)
+                            }
+                        }
+                        for dp in drop_ps { fmap.remove(dp) }
+                    }
+                    poisoned_fn_pidx.insert(fn_id, move pf)
+                    fn_caps.insert(fn_id, move fmap)
                 }
             }
         }
