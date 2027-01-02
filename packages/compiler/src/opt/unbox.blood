@@ -1624,16 +1624,19 @@ priv fn opt_unbox_peel_box_edge_args(
     move out_a
 }
 
-/// Check if every use of `dst` is a non-escaping numeric/bitwise/comparison consumer
-/// suitable for directly unboxing a TypedArray `IcGetElem` or `Math.imul(i32, i32)`.
+/// Check if every use of `dst` (optionally peeling a single `guard: .None` Hinted `Narrow`
+/// on `Float64Array`/`Float32Array` reads) is a non-escaping numeric/bitwise/comparison
+/// consumer suitable for directly unboxing a TypedArray `IcGetElem` or `Math.imul(i32, i32)`.
 priv fn opt_unbox_ta_get_unboxed_ty(
+    m: SsaModule,
     f: SsaFunc,
     dst: u64,
     obj_tv: SsaTypedVal,
     key_tv: SsaTypedVal,
     in_loop: bool,
+    pinned: Set<u64>,
     val_tv: Map<u64, SsaTypedVal>,
-) -> Option<SsaType> {
+) -> Option<(SsaType, Vec<(u64, u64, u64)>)> {
     if obj_tv.prov != .Proven { return .None }
     // Canonical numeric keys bypass TypedArray/Object prototype lookup (ECMA-262 §10.4.5.4).
     if key_tv.prov != .Proven || !opt_unbox_is_numeric(key_tv.ty) { return .None }
@@ -1643,52 +1646,76 @@ priv fn opt_unbox_ta_get_unboxed_ty(
         _ => return .None,
     }
     if is_fp && !in_loop { return .None }
-    let saw_use = false
-    for b in f.blocks {
-        for inst in b.insts {
-            let uses: Vec<u64> = []
-            ssa_inst_uses(inst, mut uses)
-            let hits = for u in uses {
-                if u == dst { break true }
-            } else { false }
-            if !hits { continue }
-            saw_use = true
-            let ok = match inst {
-                .BinOp { op, lhs, rhs, .. } => {
-                    if is_fp {
-                        if op is .Sub | .Mul | .Div | .Mod | .Lt | .Le | .Gt | .Ge {
-                            true
-                        } else if op == .Add {
-                            let other = if lhs == dst { rhs } else { lhs }
-                            if lhs == rhs {
+    let fold_narrows: Vec<(u64, u64, u64)> = []
+    let work: Vec<u64> = [dst]
+    let seen: Set<u64> = Set.new()
+    seen.insert(dst)
+    let saw_consumer = false
+    let wi: u64 = 0u64
+    while wi < work.len() {
+        let cur = work[wi]
+        wi += 1u64
+        for bi in 0..f.blocks.len() {
+            let b = f.blocks[bi]
+            for ii in 0..b.insts.len() {
+                let inst = b.insts[ii]
+                let uses: Vec<u64> = []
+                ssa_inst_uses(inst, mut uses)
+                let hits = for u in uses {
+                    if u == cur { break true }
+                } else { false }
+                if !hits { continue }
+                if is_fp {
+                    if inst is .Narrow { dst: nd, src: nsrc, guard: .None, tv: ntv } {
+                        if nsrc == cur && ntv.ty == .F64 && ntv.prov == .Hinted && !pinned.contains(nd) {
+                            let new_tv = opt_unbox_unboxed_tv(.F64)
+                            if !opt_unbox_narrow_fold_safe(m, f, nd, new_tv) { return .None }
+                            if seen.insert(nd) {
+                                fold_narrows.push((bi, ii, nd))
+                                work.push(nd)
+                            }
+                            continue
+                        }
+                    }
+                }
+                saw_consumer = true
+                let ok = match inst {
+                    .BinOp { op, lhs, rhs, .. } => {
+                        if is_fp {
+                            if op is .Sub | .Mul | .Div | .Mod | .Lt | .Le | .Gt | .Ge {
                                 true
-                            } else {
-                                match val_tv.lookup(other) {
-                                    .Some(otv) => opt_unbox_is_proven_unboxed(otv) && opt_unbox_is_numeric(otv.ty),
-                                    .None => false,
+                            } else if op == .Add {
+                                let other = if lhs == cur { rhs } else { lhs }
+                                if lhs == rhs {
+                                    true
+                                } else {
+                                    match val_tv.lookup(other) {
+                                        .Some(otv) => opt_unbox_is_proven_unboxed(otv) && opt_unbox_is_numeric(otv.ty),
+                                        .None => false,
+                                    }
                                 }
+                            } else {
+                                false
                             }
                         } else {
-                            false
+                            opt_unbox_is_bitwise_op(op)
                         }
-                    } else {
-                        opt_unbox_is_bitwise_op(op)
-                    }
-                },
-                .UnaryOp { op, .. } => {
-                    if is_fp { op is .Neg | .Pos } else { op == .BitNot }
-                },
-                _ => false,
+                    },
+                    .UnaryOp { op, .. } => {
+                        if is_fp { op is .Neg | .Pos } else { op == .BitNot }
+                    },
+                    _ => false,
+                }
+                if !ok { return .None }
             }
-            if !ok { return .None }
-        }
-        let tuses: Vec<u64> = []
-        ssa_term_uses(b.term, mut tuses)
-        for u in tuses {
-            if u == dst { return .None }
+            let tuses: Vec<u64> = []
+            ssa_term_uses(b.term, mut tuses)
+            for u in tuses {
+                if u == cur { return .None }
+            }
         }
     }
-    if saw_use { .Some(cand_ty) } else { .None }
+    if saw_consumer { .Some((cand_ty, move fold_narrows)) } else { .None }
 }
 
 priv fn opt_unbox_imul_all_uses_numeric(f: SsaFunc, dst: u64, val_tv: Map<u64, SsaTypedVal>, cat: IntrinsicCatalog) -> bool {
@@ -2092,6 +2119,8 @@ priv fn opt_unbox_narrow_strided_accumulators(
     let narrowed_any = false
 
     // Pass 1: single bounded loop accumulators `acc = init; loop { ... acc += K; }`.
+    // Also records bounds for already-`i32.P.U` accumulators so later passes
+    // (e.g. `snap1b`/`snap2b`) still feed `acc_bounds` into bounded index narrowing.
     for li in 0..loops.len() {
         let (trips, then_bi) = loop_trips.lookup(li) ?? continue
         let lp = loops[li]
@@ -2099,8 +2128,9 @@ priv fn opt_unbox_narrow_strided_accumulators(
         let h_id = f.blocks[h_idx].id
         for pi in 0..f.blocks[h_idx].params.len() {
             let acc_p = f.blocks[h_idx].params[pi]
-            if acc_p.prov != .Proven || acc_p.rc != .Unboxed || acc_p.ty != .F64 { continue }
-            if pinned.contains(acc_p.val) { continue }
+            if acc_p.prov != .Proven || acc_p.rc != .Unboxed || !(acc_p.ty is .F64 | .I32) { continue }
+            let already_i32 = acc_p.ty == .I32
+            if !already_i32 && pinned.contains(acc_p.val) { continue }
             let ok = true
             let saw_out = false
             let saw_back = false
@@ -2139,7 +2169,8 @@ priv fn opt_unbox_narrow_strided_accumulators(
                         if !lp.body_set.contains(ibi) { ok = false; break }
                         match f.blocks[ibi].insts[iii] {
                             .BinOp { op: .Add, lhs, rhs, tv, .. } => {
-                                if lhs != acc_p.val || tv.prov != .Proven || tv.rc != .Unboxed || tv.ty != .F64 {
+                                let ty_ok = if already_i32 { tv.ty == .I32 } else { tv.ty == .F64 }
+                                if lhs != acc_p.val || tv.prov != .Proven || tv.rc != .Unboxed || !ty_ok {
                                     ok = false
                                 } else {
                                     match const_i32.lookup(rhs) {
@@ -2163,9 +2194,13 @@ priv fn opt_unbox_narrow_strided_accumulators(
             }
             if !ok || !saw_out || !saw_back { continue }
             let iv_v = inc_val ?? continue
-            if pinned.contains(iv_v) { continue }
+            if !already_i32 && pinned.contains(iv_v) { continue }
             let max_val = max_init + (trips + 1i64) * step_k
             if max_val > 2147483647i64 - step_k { continue }
+            if already_i32 {
+                acc_bounds.insert(acc_p.val, (then_bi, max_val))
+                continue
+            }
             let tmp_lat: Map<u64, u8> = Map.new()
             tmp_lat.insert(acc_p.val, OPT_UNBOX_LAT_I32)
             tmp_lat.insert(iv_v, OPT_UNBOX_LAT_I32)
@@ -2225,8 +2260,9 @@ priv fn opt_unbox_narrow_strided_accumulators(
 
         for pi_in in 0..f.blocks[h_in].params.len() {
             let acc_in_p = f.blocks[h_in].params[pi_in]
-            if acc_in_p.prov != .Proven || acc_in_p.rc != .Unboxed || acc_in_p.ty != .F64 { continue }
-            if pinned.contains(acc_in_p.val) { continue }
+            if acc_in_p.prov != .Proven || acc_in_p.rc != .Unboxed || !(acc_in_p.ty is .F64 | .I32) { continue }
+            let already_i32 = acc_in_p.ty == .I32
+            if !already_i32 && pinned.contains(acc_in_p.val) { continue }
 
             // Check outside edges of acc_in all carry the same header param acc_out of h_out.
             let acc_out_opt: Option<u64> = .None
@@ -2263,7 +2299,8 @@ priv fn opt_unbox_narrow_strided_accumulators(
                         if !lp_in.body_set.contains(ibi) { ok_in = false; break }
                         match f.blocks[ibi].insts[iii] {
                             .BinOp { op: .Add, lhs, rhs, tv, .. } => {
-                                if lhs != acc_in_p.val || tv.prov != .Proven || tv.rc != .Unboxed || tv.ty != .F64 {
+                                let ty_ok = if already_i32 { tv.ty == .I32 } else { tv.ty == .F64 }
+                                if lhs != acc_in_p.val || tv.prov != .Proven || tv.rc != .Unboxed || !ty_ok {
                                     ok_in = false
                                 } else {
                                     match const_i32.lookup(rhs) {
@@ -2288,7 +2325,7 @@ priv fn opt_unbox_narrow_strided_accumulators(
             if !ok_in || !saw_out_in || !saw_back_in { continue }
             let acc_out_v = acc_out_opt ?? continue
             let iv_v = inc_val ?? continue
-            if pinned.contains(acc_out_v) || pinned.contains(iv_v) { continue }
+            if !already_i32 && (pinned.contains(acc_out_v) || pinned.contains(iv_v)) { continue }
 
             // Find acc_out_v in h_out params.
             let pi_out_opt: Option<u64> = .None
@@ -2300,7 +2337,8 @@ priv fn opt_unbox_narrow_strided_accumulators(
             }
             let pi_out = pi_out_opt ?? continue
             let acc_out_p = f.blocks[h_out].params[pi_out]
-            if acc_out_p.prov != .Proven || acc_out_p.rc != .Unboxed || acc_out_p.ty != .F64 { continue }
+            let out_ty_ok = if already_i32 { acc_out_p.ty == .I32 } else { acc_out_p.ty == .F64 }
+            if acc_out_p.prov != .Proven || acc_out_p.rc != .Unboxed || !out_ty_ok { continue }
 
             // Check outside edges of acc_out are non-negative ConstI32, and all backedges are acc_in or acc_out.
             let ok_out = true
@@ -2342,6 +2380,11 @@ priv fn opt_unbox_narrow_strided_accumulators(
             if !ok_out || !saw_out_o || !saw_back_o { continue }
             let max_total = max_init + t_out * t_in * step_k + step_k
             if max_total > 2147483647i64 - step_k { continue }
+            if already_i32 {
+                acc_bounds.insert(acc_out_v, (then_out, max_total))
+                acc_bounds.insert(acc_in_p.val, (then_in, max_total))
+                continue
+            }
 
             let tmp_lat: Map<u64, u8> = Map.new()
             tmp_lat.insert(acc_out_v, OPT_UNBOX_LAT_I32)
@@ -3468,12 +3511,38 @@ priv fn opt_unbox_proven_func(m: SsaModule, mut f: SsaFunc, mut stats: OptUnboxS
                         if pinned.contains(dst) || opt_unbox_is_proven_unboxed(tv) { continue }
                         let otv = val_tv.lookup(obj) ?? continue
                         let ktv = val_tv.lookup(key) ?? continue
-                        if opt_unbox_ta_get_unboxed_ty(f, dst, otv, ktv, loop_blocks.contains(bi), val_tv) is .Some(rty) {
+                        if opt_unbox_ta_get_unboxed_ty(m, f, dst, otv, ktv, loop_blocks.contains(bi), pinned, val_tv) is .Some((rty, fold_narrows)) {
                             if rty == .F64 && no_widen.contains(dst) { continue }
                             let new_tv = opt_unbox_unboxed_tv(rty)
                             if opt_unbox_val_change_safe(m, f, dst, new_tv) {
                                 f.blocks[bi].insts[ii] = .IcGetElem { dst, site_id, obj, key, tv: new_tv }
                                 val_tv.insert(dst, new_tv)
+                                if !fold_narrows.is_empty() {
+                                    let subst: Map<u64, u64> = Map.new()
+                                    let drop_locs: Set<(u64, u64)> = Set.new()
+                                    for fn_ent in fold_narrows {
+                                        let (nbi, nii, nd) = fn_ent
+                                        subst.insert(nd, dst)
+                                        drop_locs.insert((nbi, nii))
+                                        val_tv.remove(nd)
+                                    }
+                                    let empty_narrow: Map<u64, u64> = Map.new()
+                                    let empty_bb: Map<u64, u64> = Map.new()
+                                    for rbi in 0..f.blocks.len() {
+                                        let new_insts: Vec<SsaInst> = []
+                                        for rii in 0..f.blocks[rbi].insts.len() {
+                                            if drop_locs.contains((rbi, rii)) { continue }
+                                            let rinst = f.blocks[rbi].insts[rii].clone()
+                                            let rd = ssa_inst_def(rinst)
+                                            new_insts.push(opt_remap_inst(rinst, subst, empty_narrow, rd, 0u64))
+                                        }
+                                        f.blocks[rbi].insts = move new_insts
+                                        f.blocks[rbi].term = opt_remap_term(f.blocks[rbi].term.clone(), subst, empty_narrow, empty_bb, false)
+                                    }
+                                    stats.unboxed_ops += 1u64
+                                    changed = true
+                                    break
+                                }
                                 stats.unboxed_ops += 1u64
                                 changed = true
                             }
@@ -3562,21 +3631,47 @@ priv fn opt_unbox_proven_func(m: SsaModule, mut f: SsaFunc, mut stats: OptUnboxS
                     },
                     .IntrinsicCall { dst, intrinsic_id, args, tv } => {
                         if pinned.contains(dst) || opt_unbox_is_proven_unboxed(tv) { continue }
-                        if args.len() != 2u64 { continue }
                         let desc = intrinsic_by_id(cat, IntrinsicId { id: intrinsic_id }) ?? continue
-                        if desc.receiver == "Math" && desc.is_static && desc.method == "imul" {
-                            let t0 = val_tv.lookup(args[0]) ?? continue
-                            let t1 = val_tv.lookup(args[1]) ?? continue
-                            if t0.prov != .Dynamic && opt_unbox_is_numeric(t0.ty)
-                                && t1.prov != .Dynamic && opt_unbox_is_numeric(t1.ty)
-                                && opt_unbox_imul_all_uses_numeric(f, dst, val_tv, cat)
-                            {
-                                let new_tv = opt_unbox_unboxed_tv(.I32)
-                                if opt_unbox_val_change_safe(m, f, dst, new_tv) {
-                                    f.blocks[bi].insts[ii] = .IntrinsicCall { dst, intrinsic_id, args: args.clone(), tv: new_tv }
-                                    val_tv.insert(dst, new_tv)
-                                    stats.unboxed_ops += 1u64
-                                    changed = true
+                        if desc.receiver == "Math" && desc.is_static {
+                            if desc.method == "imul" && args.len() == 2u64 {
+                                let t0 = val_tv.lookup(args[0]) ?? continue
+                                let t1 = val_tv.lookup(args[1]) ?? continue
+                                if t0.prov != .Dynamic && opt_unbox_is_numeric(t0.ty)
+                                    && t1.prov != .Dynamic && opt_unbox_is_numeric(t1.ty)
+                                    && opt_unbox_imul_all_uses_numeric(f, dst, val_tv, cat)
+                                {
+                                    let new_tv = opt_unbox_unboxed_tv(.I32)
+                                    if opt_unbox_val_change_safe(m, f, dst, new_tv) {
+                                        f.blocks[bi].insts[ii] = .IntrinsicCall { dst, intrinsic_id, args: args.clone(), tv: new_tv }
+                                        val_tv.insert(dst, new_tv)
+                                        stats.unboxed_ops += 1u64
+                                        changed = true
+                                    }
+                                }
+                            } else if tv.prov == .Proven && tv.ty == .F64 && (
+                                ((desc.method == "sqrt" || desc.method == "floor" || desc.method == "ceil"
+                                    || desc.method == "trunc" || desc.method == "round" || desc.method == "abs")
+                                    && args.len() == 1u64)
+                                || ((desc.method == "min" || desc.method == "max") && args.len() == 2u64)
+                            ) {
+                                let all_unboxed_num = for a in args {
+                                    match val_tv.lookup(a) {
+                                        .Some(atv) => {
+                                            if !(opt_unbox_is_proven_unboxed(atv) && opt_unbox_is_numeric(atv.ty)) {
+                                                break false
+                                            }
+                                        },
+                                        .None => break false,
+                                    }
+                                } else { true }
+                                if all_unboxed_num {
+                                    let new_tv = opt_unbox_unboxed_tv(.F64)
+                                    if opt_unbox_val_change_safe(m, f, dst, new_tv) {
+                                        f.blocks[bi].insts[ii] = .IntrinsicCall { dst, intrinsic_id, args: args.clone(), tv: new_tv }
+                                        val_tv.insert(dst, new_tv)
+                                        stats.unboxed_ops += 1u64
+                                        changed = true
+                                    }
                                 }
                             }
                         }
@@ -3930,8 +4025,23 @@ priv fn opt_unbox_merge_tv_for_guard(orig_tv: SsaTypedVal) -> SsaTypedVal {
     SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
 }
 
+priv fn opt_unbox_merge_tv_for_binop_guard(m: SsaModule, f: SsaFunc, dst: u64, op: SsaBinOp, orig_tv: SsaTypedVal) -> SsaTypedVal {
+    // In ECMA-262, relational and equality comparisons always yield a boolean (or throw
+    // without reaching merge_bb). Preserving unboxed `bool.P.U` eliminates boxing on the
+    // hot path and eliminates the 6-way `guard.is_truthy` switch + `rt_op 23` at the merge.
+    if op is .Lt | .Le | .Gt | .Ge | .StrictEq | .StrictNe | .Eq | .Ne {
+        let bool_tv = opt_unbox_unboxed_tv(.Bool)
+        if opt_unbox_can_use_merge_tv(m, f, dst, bool_tv) {
+            return bool_tv
+        }
+    }
+    opt_unbox_merge_tv_for_guard(orig_tv)
+}
+
 priv fn opt_unbox_cold_tv_for_merge(merge_tv: SsaTypedVal) -> SsaTypedVal {
-    let _ = merge_tv
+    if merge_tv.prov == .Proven && merge_tv.rc == .Unboxed && merge_tv.ty == .Bool {
+        return merge_tv
+    }
     SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
 }
 
@@ -3948,7 +4058,7 @@ priv fn opt_unbox_split_for_binop_guard(
     plan: OptUnboxBinGuardPlan,
     mut stats: OptUnboxStats,
 ) -> Option<u64> {
-    let merge_tv = opt_unbox_merge_tv_for_guard(orig_tv)
+    let merge_tv = opt_unbox_merge_tv_for_binop_guard(m, f, dst, op, orig_tv)
     if !opt_unbox_can_use_merge_tv(m, f, dst, merge_tv) {
         return .None
     }
@@ -6421,6 +6531,11 @@ pub fn opt_unbox_module(m: SsaModule, sum_db: SummaryDb) -> (SsaModule, OptUnbox
         }
     }
 
+    let cat = build_intrinsic_catalog()
+    // 1c. Recover pure Math.* intrinsics before speculative guards so `Math.sqrt`/`Math.floor`/
+    //     etc. feed unboxed `f64.P.U`/`i32.P.U` directly instead of splitting downstream chains.
+    opt_unbox_recover_math_intrinsics(mut out, cat)
+
     // 2. Speculative cold guards for TypedArray/FieldGet numeric chains and Hinted scalars.
     let snap2 = out.clone()
     for fi in 0..out.functions.len() {
@@ -6440,8 +6555,7 @@ pub fn opt_unbox_module(m: SsaModule, sum_db: SummaryDb) -> (SsaModule, OptUnbox
     opt_unbox_dual_entrypoints(mut out, sum_db, mut stats)
     opt_unbox_hinted_dual_entrypoints(mut out, mut stats)
 
-    // 3b. Post-unbox Math.* intrinsic recovery (exact ECMA-262 + proto_epoch guard).
-    let cat = build_intrinsic_catalog()
+    // 3b. Post-unbox Math.* intrinsic recovery (catches calls exposed by steps 2/3).
     opt_unbox_recover_math_intrinsics(mut out, cat)
 
     // 4. Explicit BoxJsVal insertion at remaining escaping/dynamic boundaries.
