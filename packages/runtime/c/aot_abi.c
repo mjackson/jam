@@ -26,6 +26,11 @@ struct JamArena {
     size_t max_bytes;       /* offset 40 */
     size_t total_capacity;  /* offset 48 */
     int32_t oom_hit;        /* offset 56 */
+    int32_t dyn_mark_escaped; /* offset 60: 1 if young->old escape or unwind occurred */
+    uint8_t *dyn_mark_ptr;    /* offset 64: bump ptr snapshot when dynamic mark active */
+    JamArenaChunk *dyn_mark_chunk; /* offset 72: chunk snapshot when dynamic mark active */
+    uint32_t dyn_mark_depth;  /* offset 80: active mark nesting (1 = active rewind owner) */
+    uint32_t dyn_mark_pad;    /* offset 84: tail alignment padding */
 };
 
 static size_t align_up(size_t value, size_t align) {
@@ -226,6 +231,77 @@ void jam_arena_reset(JamArena *arena) {
     arena->cur = arena->head->data;
     arena->end = arena->head->data + arena->head->capacity;
     arena->oom_hit = 0;
+    arena->dyn_mark_escaped = 0;
+    arena->dyn_mark_ptr = NULL;
+    arena->dyn_mark_chunk = NULL;
+    arena->dyn_mark_depth = 0u;
+    arena->dyn_mark_pad = 0u;
+}
+
+int32_t jam_arena_is_live_ptr(const JamArena *arena, const void *ptr) {
+    if (!arena || !ptr || !arena->head) {
+        return 0;
+    }
+    uintptr_t p = (uintptr_t)ptr;
+    for (const JamArenaChunk *w = arena->head; w != NULL; w = w->next) {
+        uintptr_t ws = (uintptr_t)w->data;
+        uintptr_t we = (w == arena->current) ? (uintptr_t)arena->cur : (ws + w->used);
+        if (p >= ws && p < we) {
+            return 1;
+        }
+        if (w == arena->current) {
+            break;
+        }
+    }
+    return 0;
+}
+
+int32_t jam_arena_is_young_ptr(const JamArena *arena, const void *ptr) {
+    if (!arena || !ptr || arena->dyn_mark_depth != 1u || !arena->dyn_mark_chunk || !arena->dyn_mark_ptr) {
+        return 0;
+    }
+    uintptr_t p = (uintptr_t)ptr;
+    uintptr_t mp = (uintptr_t)arena->dyn_mark_ptr;
+    if (arena->current == arena->dyn_mark_chunk) {
+        uintptr_t cur = (uintptr_t)arena->cur;
+        return (p >= mp && p < cur) ? 1 : 0;
+    }
+    const JamArenaChunk *mc = arena->dyn_mark_chunk;
+    uintptr_t mc_end = (uintptr_t)(mc->data + mc->capacity);
+    if (p >= mp && p < mc_end) {
+        return 1;
+    }
+    for (const JamArenaChunk *w = mc->next; w != NULL; w = w->next) {
+        uintptr_t ws = (uintptr_t)w->data;
+        uintptr_t we = ws + (w == arena->current ? (size_t)(arena->cur - w->data) : w->used);
+        if (p >= ws && p < we) {
+            return 1;
+        }
+        if (w == arena->current) {
+            break;
+        }
+    }
+    return 0;
+}
+
+void jam_arena_dyn_mark_escape(JamArena *arena) {
+    if (arena && arena->dyn_mark_depth == 1u) {
+        arena->dyn_mark_escaped = 1;
+    }
+}
+
+void jam_arena_dyn_mark_escape_if_young(JamArena *arena, uint64_t val) {
+    if (!arena || arena->dyn_mark_depth != 1u) {
+        return;
+    }
+    uint32_t tag = (uint32_t)(val >> 48);
+    if ((tag - JAM_TAG_ARENA_FIRST) > 6u) {
+        return;
+    }
+    const void *ptr = (const void *)(uintptr_t)(val & 0x0000FFFFFFFFFFFFULL);
+    if (jam_arena_is_young_ptr(arena, ptr)) {
+        arena->dyn_mark_escaped = 1;
+    }
 }
 
 size_t jam_arena_used(const JamArena *arena) {
@@ -371,6 +447,7 @@ static void host_shadow_pop(JamRequestCtx *ctx) {
 
 static void host_throw_error(JamRequestCtx *ctx, const uint8_t *msg_ptr, uint64_t msg_len) {
     if (!ctx || ctx->has_exception || ctx->is_timeout) return;
+    jam_arena_dyn_mark_escape(ctx->arena);
     char tmp[512];
     uint64_t eff_len = msg_ptr ? msg_len : 0u;
     size_t n = eff_len < sizeof(tmp) - 1 ? (size_t)eff_len : sizeof(tmp) - 1;
@@ -383,6 +460,7 @@ static void host_throw_timeout(JamRequestCtx *ctx) {
     if (!ctx) {
         return;
     }
+    jam_arena_dyn_mark_escape(ctx->arena);
     ctx->is_timeout = 1;
     ctx->has_exception = 1;
     ctx->has_pending = 0;
@@ -1448,5 +1526,5 @@ _Static_assert(sizeof(JamSchedEvent) == 56u, "JamSchedEvent size drift");
 _Static_assert(sizeof(JamFrameEntry) == 32u, "JamFrameEntry size drift");
 _Static_assert(sizeof(JamQjsThunkEntry) == 24u, "JamQjsThunkEntry size drift");
 _Static_assert(sizeof(JamWorkerDescriptor) == 104u && offsetof(JamWorkerDescriptor, ic_site_count) == 76u && offsetof(JamWorkerDescriptor, shape_table) == 80u && offsetof(JamWorkerDescriptor, shape_count) == 88u && offsetof(JamWorkerDescriptor, module_init_fn) == 96u, "JamWorkerDescriptor v5 drift");
-_Static_assert(offsetof(JamArena, cur) == 0u && offsetof(JamArena, end) == 8u && offsetof(JamArena, head) == 16u && offsetof(JamArena, current) == 24u && offsetof(JamArena, oom_hit) == 56u, "JamArena layout drift");
+_Static_assert(sizeof(JamArena) == 88u && offsetof(JamArena, cur) == 0u && offsetof(JamArena, end) == 8u && offsetof(JamArena, head) == 16u && offsetof(JamArena, current) == 24u && offsetof(JamArena, oom_hit) == 56u && offsetof(JamArena, dyn_mark_escaped) == 60u && offsetof(JamArena, dyn_mark_ptr) == 64u && offsetof(JamArena, dyn_mark_chunk) == 72u && offsetof(JamArena, dyn_mark_depth) == 80u && offsetof(JamArena, dyn_mark_pad) == 84u, "JamArena layout drift");
 _Static_assert(offsetof(JamArenaChunk, next) == 0u && offsetof(JamArenaChunk, capacity) == 8u && offsetof(JamArenaChunk, used) == 16u && offsetof(JamArenaChunk, data) == 32u, "JamArenaChunk layout drift");

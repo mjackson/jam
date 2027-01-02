@@ -28,6 +28,10 @@ priv const ARENA_OFF_CUR: u64 = 0u64
 priv const ARENA_OFF_END: u64 = 8u64
 priv const ARENA_OFF_CURRENT: u64 = 24u64
 priv const ARENA_OFF_OOM_HIT: u64 = 56u64
+priv const ARENA_OFF_DYN_ESCAPED: u64 = 60u64
+priv const ARENA_OFF_DYN_MARK_PTR: u64 = 64u64
+priv const ARENA_OFF_DYN_MARK_CHUNK: u64 = 72u64
+priv const ARENA_OFF_DYN_MARK_DEPTH: u64 = 80u64
 
 // JamArenaChunk field offsets (packages/runtime/c/aot_abi.c)
 priv const CHUNK_OFF_NEXT: u64 = 0u64
@@ -171,6 +175,63 @@ priv fn arena_untag_ptr(val: u64, expected_tag: u64) -> u64 {
     let p = val & JAM_PTR_MASK
     if p == 0u64 || (p & 7u64) != 0u64 { return 0u64 }
     p
+}
+
+// Dynamic write-barrier helpers (active strictly when `dyn_mark_depth == 1`).
+priv fn dyn_is_young_ptr(arena: u64, ptr: u64) -> bool needs { std.Unsafe } {
+    if ptr == 0u64 { return false }
+    let mp = raw_read_u64(arena + ARENA_OFF_DYN_MARK_PTR)
+    let mc = raw_read_u64(arena + ARENA_OFF_DYN_MARK_CHUNK)
+    if mp == 0u64 || mc == 0u64 { return false }
+    let cur_c = raw_read_u64(arena + ARENA_OFF_CURRENT)
+    let cur_p = raw_read_u64(arena + ARENA_OFF_CUR)
+    if cur_c == mc {
+        return ptr >= mp && ptr < cur_p
+    }
+    let mc_cap = raw_read_u64(mc + CHUNK_OFF_CAP)
+    let mc_data = mc + CHUNK_OFF_DATA
+    if mc_data <= std.u64.MAX - mc_cap && ptr >= mp && ptr < mc_data + mc_cap {
+        return true
+    }
+    let w = raw_read_u64(mc + CHUNK_OFF_NEXT)
+    while w != 0u64 {
+        let wd = w + CHUNK_OFF_DATA
+        let wused = if w == cur_c {
+            if cur_p >= wd { cur_p - wd } else { 0u64 }
+        } else {
+            raw_read_u64(w + CHUNK_OFF_USED)
+        }
+        if wd <= std.u64.MAX - wused && ptr >= wd && ptr < wd + wused {
+            return true
+        }
+        if w == cur_c { break }
+        w = raw_read_u64(w + CHUNK_OFF_NEXT)
+    }
+    false
+}
+
+priv fn dyn_is_young_val(arena: u64, val: u64) -> bool needs { std.Unsafe } {
+    let tag = val >> 48
+    if tag < JAM_TAG_ARENA_FIRST || tag > JAM_TAG_ARENA_CELL { return false }
+    dyn_is_young_ptr(arena, val & JAM_PTR_MASK)
+}
+
+priv fn dyn_wb_store_val(ctx: u64, dst_ptr: u64, val: u64) needs { std.Unsafe } {
+    if ctx == 0u64 { return }
+    let arena = raw_read_u64(ctx + REQ_OFF_ARENA)
+    if arena == 0u64 || raw_read_u32(arena + ARENA_OFF_DYN_MARK_DEPTH) != 1u32 { return }
+    if !dyn_is_young_ptr(arena, dst_ptr) && dyn_is_young_val(arena, val) {
+        raw_write_i32(arena + ARENA_OFF_DYN_ESCAPED, 1)
+    }
+}
+
+priv fn dyn_wb_mut_old(ctx: u64, dst_ptr: u64) needs { std.Unsafe } {
+    if ctx == 0u64 { return }
+    let arena = raw_read_u64(ctx + REQ_OFF_ARENA)
+    if arena == 0u64 || raw_read_u32(arena + ARENA_OFF_DYN_MARK_DEPTH) != 1u32 { return }
+    if !dyn_is_young_ptr(arena, dst_ptr) {
+        raw_write_i32(arena + ARENA_OFF_DYN_ESCAPED, 1)
+    }
 }
 
 priv fn arena_clamp_idx(idx: i64, len: i64) -> i64 {
@@ -448,9 +509,12 @@ pub fn jam_aot_arena_obj_set_str(ctx: u64, obj_val: u64, key_ptr: u64, key_len: 
         let idx = obj_find_key_idx_obj(obj, keys_ptr, prop_len, key_ptr, key_len, key_hash)
         if idx >= 0 {
             if vals_ptr == 0u64 { return -1 }
+            dyn_wb_store_val(ctx, obj, val)
             raw_write_u64(vals_ptr + idx.to_u64() * 8u64, val)
             return 0
         }
+        dyn_wb_mut_old(ctx, obj)
+        dyn_wb_store_val(ctx, obj, val)
         if prop_len >= ARENA_OBJ_MAX_PROPS { return -1 }
         let prop_cap = raw_read_u32(obj + OBJ_OFF_PROP_CAP)
         let new_len = prop_len + 1u32
@@ -593,6 +657,7 @@ pub fn jam_aot_arena_obj_delete_str(ctx: u64, obj_val: u64, key_ptr: u64, key_le
         let idx = obj_find_key_idx_obj(obj, keys_ptr, prop_len, key_ptr, key_len, key_hash)
         if idx < 0 { return 0 }
         let vals_ptr = raw_read_u64(obj + OBJ_OFF_VALS_PTR)
+        dyn_wb_mut_old(ctx, obj)
         let pos = idx.to_u32()
         let last = prop_len - 1u32
         while pos < last {
@@ -642,6 +707,7 @@ pub fn jam_aot_arena_arr_push(ctx: u64, arr_val: u64, val: u64) -> u32 {
         let cap = raw_read_u32(arr + ARR_OFF_CAP)
         let data = raw_read_u64(arr + ARR_OFF_DATA)
         if len == cap {
+            dyn_wb_mut_old(ctx, arr)
             let grown64 = if cap == 0u32 {
                 ARENA_ARR_INIT_GROW.to_u64()
             } else {
@@ -658,6 +724,7 @@ pub fn jam_aot_arena_arr_push(ctx: u64, arr_val: u64, val: u64) -> u32 {
             raw_write_u64(arr + ARR_OFF_DATA, ndata)
             raw_write_u32(arr + ARR_OFF_CAP, grown64.to_u32())
         }
+        dyn_wb_store_val(ctx, arr, val)
         raw_write_u64(data + len.to_u64() * 8u64, val)
         let new_len = len + 1u32
         raw_write_u32(arr + ARR_OFF_LEN, new_len)
@@ -702,9 +769,12 @@ pub fn jam_aot_arena_arr_set(ctx: u64, arr_val: u64, idx: u32, val: u64) -> i32 
         let len = raw_read_u32(arr + ARR_OFF_LEN)
         let data = raw_read_u64(arr + ARR_OFF_DATA)
         if idx < len {
+            dyn_wb_store_val(ctx, arr, val)
             raw_write_u64(data + idx.to_u64() * 8u64, val)
             return 0
         }
+        dyn_wb_mut_old(ctx, arr)
+        dyn_wb_store_val(ctx, arr, val)
         let need64 = idx.to_u64() + 1u64
         let cap = raw_read_u32(arr + ARR_OFF_CAP)
         if need64 > cap.to_u64() {
@@ -1082,6 +1152,7 @@ pub fn jam_aot_arena_arr_spread(ctx: u64, dst_val: u64, src_val: u64) -> u32 {
         let dst_cap = raw_read_u32(dst + ARR_OFF_CAP)
         let dst_data = raw_read_u64(dst + ARR_OFF_DATA)
         if new_len64 > dst_cap.to_u64() {
+            dyn_wb_mut_old(ctx, dst)
             let grown64 = if dst_cap == 0u32 { ARENA_ARR_INIT_GROW.to_u64() } else { dst_cap.to_u64() }
             while grown64 < new_len64 {
                 let d = grown64 * 2u64
@@ -1103,6 +1174,19 @@ pub fn jam_aot_arena_arr_spread(ctx: u64, dst_val: u64, src_val: u64) -> u32 {
             raw_write_u32(dst + ARR_OFF_CAP, grown64.to_u32())
         } else if dst_data == 0u64 {
             return 0xFFFFFFFFu32
+        }
+        if ctx != 0u64 {
+            let arena = raw_read_u64(ctx + REQ_OFF_ARENA)
+            if arena != 0u64 && raw_read_u32(arena + ARENA_OFF_DYN_MARK_DEPTH) == 1u32 && !dyn_is_young_ptr(arena, dst) {
+                let si: u32 = 0u32
+                while si < src_len {
+                    if dyn_is_young_val(arena, raw_read_u64(src_data + si.to_u64() * 8u64)) {
+                        raw_write_i32(arena + ARENA_OFF_DYN_ESCAPED, 1)
+                        break
+                    }
+                    si += 1u32
+                }
+            }
         }
         raw_copy_bytes(dst_data + dst_len.to_u64() * 8u64, src_data, src_len.to_u64() * 8u64)
         let new_len = new_len64.to_u32()

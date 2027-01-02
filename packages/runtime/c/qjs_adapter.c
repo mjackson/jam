@@ -620,6 +620,7 @@ static JSValue materialize_arena_val_rec(JamQjsContext *q, uint64_t handle, uint
             /* Preserve internal JamArenaCell capture boxes verbatim so live mutable
              * closures invoked from QuickJS still read/write the shared cell. */
             if ((uint32_t)(raw_caps[i] >> 48) == JAM_TAG_ARENA_CELL) {
+                if (q->active_req) jam_arena_dyn_mark_escape_if_young(q->active_req->arena, raw_caps[i]);
                 JS_AotClosureSetCap(c, fn, i, (JSValue)raw_caps[i]);
             } else {
                 JSValue cv = materialize_arena_val_rec(q, raw_caps[i], depth + 1u);
@@ -3465,6 +3466,7 @@ static void aot_capture_exc(JamRequestCtx *req) {
     JamQjsContext *q = req->qjs_ctx; JSValue e = JS_GetException(q->ctx);
     if ((!JS_IsNull(e) && !JS_IsUndefined(e)) || JS_IsUndefined(q->pending_aot_exc)) { JS_FreeValue(q->ctx, q->pending_aot_exc); q->pending_aot_exc = e; req->exc_msg_ptr = NULL; req->exc_msg_len = 0u; } else { JS_FreeValue(q->ctx, e); }
     req->has_exception = 1;
+    jam_arena_dyn_mark_escape(req->arena);
 }
 static uint64_t aot_ret(JamRequestCtx *req, JSValue v) { if (JS_IsException(v)) { aot_capture_exc(req); return (uint64_t)JS_UNDEFINED; } return track_jsval(req->qjs_ctx, v); }
 static inline JSAotIcSlot *aot_slot(JamRequestCtx *req, uint32_t id) { return (req->ic_table && id < req->ic_site_count) ? (JSAotIcSlot *)&req->ic_table[id] : NULL; }
@@ -3817,11 +3819,12 @@ void jam_qjs_restore_post_init(JamQjsContext *q) {
 uint64_t jam_qjs_bridge_aot_rt_op(JamRequestCtx *req, uint32_t op, uint64_t a0, uint64_t a1, uint32_t argc, const uint64_t *argv) {
     if (!req || !req->qjs_ctx || !req->qjs_ctx->ctx) return JAM_DEOPT_SENTINEL;
     JamQjsContext *q = req->qjs_ctx; JSContext *c = q->ctx;
-    if (op == 16u) { JS_FreeValue(c, q->pending_aot_exc); q->pending_aot_exc = JS_DupValue(c, lookup_jsval(q, a0)); req->exc_msg_ptr = NULL; req->exc_msg_len = 0u; req->has_exception = 1; return (uint64_t)JS_UNDEFINED; }
-    if (op == 17u) { JSValue e = q->pending_aot_exc; q->pending_aot_exc = JS_UNDEFINED; req->has_exception = 0; req->exc_msg_ptr = NULL; req->exc_msg_len = 0u; return track_jsval(q, e); }
+    if (op == 16u) { jam_arena_dyn_mark_escape(req->arena); JS_FreeValue(c, q->pending_aot_exc); q->pending_aot_exc = JS_DupValue(c, lookup_jsval(q, a0)); req->exc_msg_ptr = NULL; req->exc_msg_len = 0u; req->has_exception = 1; return (uint64_t)JS_UNDEFINED; }
+    if (op == 17u) { jam_arena_dyn_mark_escape(req->arena); JSValue e = q->pending_aot_exc; q->pending_aot_exc = JS_UNDEFINED; req->has_exception = 0; req->exc_msg_ptr = NULL; req->exc_msg_len = 0u; return track_jsval(q, e); }
     if (op == 18u) { uint32_t idx = (uint32_t)a0; return idx < q->mod_cell_len ? (uint64_t)q->mod_cell_vals[idx] : (uint64_t)JS_UNDEFINED; }
     if (op == 19u) {
         uint32_t idx = (uint32_t)a0;
+        jam_arena_dyn_mark_escape_if_young(req->arena, a1);
         if (mod_cell_ensure(q, idx) != 0) return JAM_DEOPT_SENTINEL;
         if (req) req->mod_cell_vals = (uint64_t *)q->mod_cell_vals;
         JSValue nv = lookup_jsval(q, a1), old = q->mod_cell_vals[idx];
@@ -3840,11 +3843,21 @@ uint64_t jam_qjs_bridge_aot_rt_op(JamRequestCtx *req, uint32_t op, uint64_t a0, 
         }
         return a1;
     }
-    if (op == 20u) { JS_FreeValue(c, q->entry_obj); q->entry_obj = JS_DupValue(c, lookup_jsval(q, a0)); return a0; }
+    if (op == 20u) { jam_arena_dyn_mark_escape_if_young(req->arena, a0); JS_FreeValue(c, q->entry_obj); q->entry_obj = JS_DupValue(c, lookup_jsval(q, a0)); return a0; }
     if (op == 36u) {
         if (q->req_handle_count > (size_t)UINT32_MAX || q->pin_handle_count > (size_t)UINT32_MAX) return 0xFFFFFFFFFFFFFFFFULL;
         if (q->req_handle_count > q->req_handle_mark_hi) q->req_handle_mark_hi = q->req_handle_count;
         uint64_t mk = ((uint64_t)q->pin_handle_count << 32) | (uint64_t)q->req_handle_count;
+        if (a0 == 1ULL) {
+            for (uint32_t k = q->mat_mark_depth; k > 0u; k--) {
+                if (q->mat_marks[k - 1u].mark == a1) {
+                    q->mat_marks[k - 1u].mark = mk;
+                    q->mat_marks[k - 1u].mat_count = q->mat_handle_count;
+                    q->mat_mark_depth = k;
+                    return mk;
+                }
+            }
+        }
         while (q->mat_mark_depth > 0u &&
                ((q->mat_marks[q->mat_mark_depth - 1u].mark & 0xFFFFFFFFULL) > q->req_handle_count ||
                 (q->mat_marks[q->mat_mark_depth - 1u].mark >> 32) > q->pin_handle_count)) {
@@ -3910,11 +3923,12 @@ uint64_t jam_qjs_bridge_aot_rt_op(JamRequestCtx *req, uint32_t op, uint64_t a0, 
                         const void *const *ar_hdr = (const void *const *)req->arena;
                         uintptr_t acur = (uintptr_t)ar_hdr[0];
                         uintptr_t aend = (uintptr_t)ar_hdr[1];
-                        if (acur < aend) {
+                        if (acur <= aend) {
                             size_t w = mm;
                             for (size_t i = mm; i < q->mat_handle_count; i++) {
                                 uintptr_t src = q->mat_handles[i].src;
-                                if (src >= acur && src < aend) {
+                                if ((src >= acur && src < aend) ||
+                                    (src != 0u && !jam_arena_is_live_ptr(req->arena, (const void *)src))) {
                                     JS_FreeValue(c, q->mat_handles[i].val);
                                     q->mat_handles[i].val = JS_UNDEFINED;
                                     q->mat_handles[i].src = 0u;
@@ -4259,6 +4273,15 @@ fallback_rtop:
         }
     }
     if (argc && (!argv || argc > 65535u)) return JAM_DEOPT_SENTINEL;
+    if (op == 28u) {
+        jam_arena_dyn_mark_escape_if_young(req->arena, a1);
+    } else if (op == 29u || op == 34u || op == 7u) {
+        for (uint32_t i = 0u; i < argc; i++) {
+            if ((uint32_t)(argv[i] >> 48) == JAM_TAG_ARENA_CELL) {
+                jam_arena_dyn_mark_escape_if_young(req->arena, argv[i]);
+            }
+        }
+    }
     JSValue sa[8], *hp = NULL; JSValueConst *ja = aot_san_argv(q, argc, argv, sa, &hp, (op == 29u || op == 34u || op == 7u)); if (argc && !ja) return JAM_DEOPT_SENTINEL;
     uint64_t out = 0u;
     if (op == 29u) {

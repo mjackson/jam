@@ -461,6 +461,10 @@ size_t jam_arena_used(const JamArena *arena);
 int32_t jam_arena_oom(const JamArena *arena);
 void jam_arena_set_max_bytes(JamArena *arena, size_t max_bytes);
 void jam_arena_destroy(JamArena *arena);
+int32_t jam_arena_is_young_ptr(const JamArena *arena, const void *ptr);
+int32_t jam_arena_is_live_ptr(const JamArena *arena, const void *ptr);
+void jam_arena_dyn_mark_escape(JamArena *arena);
+void jam_arena_dyn_mark_escape_if_young(JamArena *arena, uint64_t val);
 
 /* Scheduler event outbox (C -> Blood pull-based queue, zero C->Blood re-entrancy). */
 JamSchedOutbox *jam_sched_outbox_new(void);
