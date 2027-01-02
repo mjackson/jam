@@ -6545,6 +6545,7 @@ pub fn opt_codecs_module_with_plan(m: SsaModule, cat: IntrinsicCatalog) -> (SsaM
         .Some(id) => .Some(id.id),
         .None => .None,
     }
+    let non_dyn_params = c_collect_non_dyn_params(out.functions)
     let mod_re: Map<u64, u32> = if regex_safe { c_collect_module_regexes(out, mut plan) } else { Map.new() }
     let (cell_caps, single_fn_g): (Map<u64, Map<u64, u32>>, Set<u32>) = if regex_safe {
         c_rx_collect_cell_regex_caps(out, reassigned_globals, mut plan)
@@ -6591,7 +6592,7 @@ pub fn opt_codecs_module_with_plan(m: SsaModule, cat: IntrinsicCatalog) -> (SsaM
             opt_codecs_regex_func(mut out, mut f, mod_re, cap_re, single_fn_g, init_set.contains(f.id), str_len_id, mut plan)
         }
         opt_codecs_str_func(mut f, out.strings, mut plan)
-        opt_codecs_dataview_unbox_func(mut f, out.shapes)
+        opt_codecs_dataview_unbox_func(mut f, out.shapes, non_dyn_params)
         opt_codecs_text_codec_func(mut f)
         opt_codecs_fold_str_slice_calls(mut f, out.strings)
         out.functions[fi] = move f
@@ -6605,13 +6606,31 @@ pub fn opt_codecs_module_with_plan(m: SsaModule, cat: IntrinsicCatalog) -> (SsaM
     (move out, move plan)
 }
 
+priv fn c_collect_non_dyn_params(funcs: Vec<SsaFunc>) -> Map<u64, Set<u64>> {
+    let out: Map<u64, Set<u64>> = Map.new()
+    for cf in funcs {
+        if cf.blocks.is_empty() { continue }
+        let ps: Set<u64> = Set.new()
+        for k in 0u64..cf.blocks[0].params.len() {
+            if cf.blocks[0].params[k].ty != .Dynamic { ps.insert(k) }
+        }
+        if !ps.is_empty() { out.insert(cf.id, move ps) }
+    }
+    out
+}
+
 /// Unbox `SSA_INTR_DATAVIEW_GET (0x10053)` returns directly to `i32.P.U` / `f64.P.U`
 /// followed by a `BoxJsVal`, so `opt_unbox` eliminates boxing at numeric/bitwise/compare uses
 /// while keeping exact `DataView` endianness, detached-buffer, and `RangeError` semantics.
 /// Skips rewriting values directly consumed where a non-`Dynamic` SSA type is required
-/// (`Ret` with non-`Dynamic` `ret_ty`, typed block-param edges, typed `FieldSet`, or
-/// guardless `Narrow`) so `ssa_verify` remains intact.
-priv fn opt_codecs_dataview_unbox_func(mut f: SsaFunc, shapes: Vec<SsaShapeDesc>) {
+/// (`Ret` with non-`Dynamic` `ret_ty`, typed block-param edges, typed `FieldSet`,
+/// typed `StoreLocal`, typed `CallDirect`/`Invoke` args, or guardless `Narrow`)
+/// so `ssa_verify` remains intact.
+priv fn opt_codecs_dataview_unbox_func(
+    mut f: SsaFunc,
+    shapes: Vec<SsaShapeDesc>,
+    callee_non_dyn_params: Map<u64, Set<u64>>,
+) {
     let const_i32s: Map<u64, i32> = Map.new()
     let bb_idx: Map<u64, u64> = Map.new()
     for bi in 0u64..f.blocks.len() {
@@ -6626,6 +6645,18 @@ priv fn opt_codecs_dataview_unbox_func(mut f: SsaFunc, shapes: Vec<SsaShapeDesc>
     for bi in 0u64..f.blocks.len() {
         for inst in f.blocks[bi].insts {
             match inst {
+                .StoreLocal { slot, src } => {
+                    if slot < f.locals.len() && f.locals[slot].ty != .Dynamic {
+                        skip_dsts.insert(src)
+                    }
+                },
+                .CallDirect { fn_id, args, .. } => {
+                    if callee_non_dyn_params.lookup(fn_id) is .Some(ps) {
+                        for k in 0u64..args.len() {
+                            if ps.contains(k) { skip_dsts.insert(args[k]) }
+                        }
+                    }
+                },
                 .FieldSet { shape_id, field_idx, val, .. } => {
                     if shape_id < shapes.len() && field_idx.to_u64() < shapes[shape_id].fields.len() {
                         if shapes[shape_id].fields[field_idx.to_u64()].kind_tag != 4u8 {
@@ -6686,7 +6717,12 @@ priv fn opt_codecs_dataview_unbox_func(mut f: SsaFunc, shapes: Vec<SsaShapeDesc>
                     }
                 }
             },
-            .Invoke { normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+            .Invoke { fn_id, args, normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                if callee_non_dyn_params.lookup(fn_id) is .Some(ps) {
+                    for k in 0u64..args.len() {
+                        if ps.contains(k) { skip_dsts.insert(args[k]) }
+                    }
+                }
                 if bb_idx.lookup(normal_bb) is .Some(nbi) {
                     let k = 0u64
                     while k < normal_args.len() && k < f.blocks[nbi].params.len() {
@@ -7005,23 +7041,24 @@ priv fn opt_codecs_fold_str_slice_calls(mut f: SsaFunc, strings: [str]) {
         f.blocks[join_id].insts = move join_insts
         f.blocks[join_id].term = orig_term
         // `call_dst` is defined in `slow_id`, which does NOT dominate `join_id` or successors;
-        // rename every use outside `slow_id` -> `new_call_dst`.
+        // rename every use outside `slow_id` -> `new_call_dst` using `opt_remap_{inst,term}`
+        // so every `SsaInst` / `SsaTerm` variant (including `Switch`, `Invoke`, `MakeClosure`,
+        // `Construct`, `Await`, `Yield*`, `DeleteProp`, `IterInit`, `EvalDynamic`) is remapped.
+        let rn_map: Map<u64, u64> = Map.new()
+        rn_map.insert(call_dst, new_call_dst)
+        let empty_map: Map<u64, u64> = Map.new()
         for bj in 0u64..f.blocks.len() {
             if bj == slow_id { continue }
             for ii in 0u64..f.blocks[bj].insts.len() {
-                f.blocks[bj].insts[ii] = c_rename_val_in_inst(f.blocks[bj].insts[ii].clone(), call_dst, new_call_dst)
+                f.blocks[bj].insts[ii] = opt_remap_inst(f.blocks[bj].insts[ii].clone(), rn_map, empty_map, .None, 0u64)
             }
-            f.blocks[bj].term = c_rename_val_in_term(f.blocks[bj].term.clone(), call_dst, new_call_dst)
+            f.blocks[bj].term = opt_remap_term(f.blocks[bj].term.clone(), rn_map, empty_map, empty_map, false)
         }
     }
 }
 
 priv fn c_mp(vmap: Map<u64, u64>, v: u64) -> u64 {
     vmap.lookup(v) ?? v
-}
-
-priv fn c_rn(v: u64, old_v: u64, new_v: u64) -> u64 {
-    if v == old_v { new_v } else { v }
 }
 
 priv fn c_clone_gap_inst_remapped(mut f: SsaFunc, inst: SsaInst, mut vmap: Map<u64, u64>) -> SsaInst {
@@ -7049,79 +7086,6 @@ priv fn c_clone_gap_inst_remapped(mut f: SsaFunc, inst: SsaInst, mut vmap: Map<u
         .IcGet { dst, site_id, obj, name_id, tv } => { let nd = ssa_alloc_val(mut f); vmap.insert(dst, nd); .IcGet { dst: nd, site_id, obj: c_mp(vmap, obj), name_id, tv } },
         .BinOp { dst, op, lhs, rhs, tv } => { let nd = ssa_alloc_val(mut f); vmap.insert(dst, nd); .BinOp { dst: nd, op, lhs: c_mp(vmap, lhs), rhs: c_mp(vmap, rhs), tv } },
         _ => inst,
-    }
-}
-
-priv fn c_rename_val_in_inst(inst: SsaInst, old_v: u64, new_v: u64) -> SsaInst {
-    match inst {
-        .BinOp { dst, op, lhs, rhs, tv } => .BinOp { dst, op, lhs: c_rn(lhs, old_v, new_v), rhs: c_rn(rhs, old_v, new_v), tv },
-        .UnaryOp { dst, op, src, tv } => .UnaryOp { dst, op, src: c_rn(src, old_v, new_v), tv },
-        .BoxJsVal { dst, src } => .BoxJsVal { dst, src: c_rn(src, old_v, new_v) },
-        .UnboxJsVal { dst, src, guard, tv } => {
-            let ng: Option<u64> = match guard { .Some(g) => .Some(c_rn(g, old_v, new_v)), .None => .None }
-            .UnboxJsVal { dst, src: c_rn(src, old_v, new_v), guard: ng, tv }
-        },
-        .Narrow { dst, src, guard, tv } => {
-            let ng: Option<u64> = match guard { .Some(g) => .Some(c_rn(g, old_v, new_v)), .None => .None }
-            .Narrow { dst, src: c_rn(src, old_v, new_v), guard: ng, tv }
-        },
-        .TypeGuard { dst, src, kind } => .TypeGuard { dst, src: c_rn(src, old_v, new_v), kind },
-        .IcGet { dst, site_id, obj, name_id, tv } => .IcGet { dst, site_id, obj: c_rn(obj, old_v, new_v), name_id, tv },
-        .IcSet { site_id, obj, name_id, val } => .IcSet { site_id, obj: c_rn(obj, old_v, new_v), name_id, val: c_rn(val, old_v, new_v) },
-        .IcGetElem { dst, site_id, obj, key, tv } => .IcGetElem { dst, site_id, obj: c_rn(obj, old_v, new_v), key: c_rn(key, old_v, new_v), tv },
-        .IcSetElem { site_id, obj, key, val } => .IcSetElem { site_id, obj: c_rn(obj, old_v, new_v), key: c_rn(key, old_v, new_v), val: c_rn(val, old_v, new_v) },
-        .IcCallMethod { dst, site_id, recv, name_id, args, tv } => {
-            let na: Vec<u64> = []
-            for a in args { na.push(c_rn(a, old_v, new_v)) }
-            .IcCallMethod { dst, site_id, recv: c_rn(recv, old_v, new_v), name_id, args: move na, tv }
-        },
-        .IntrinsicCall { dst, intrinsic_id, args, tv } => {
-            let na: Vec<u64> = []
-            for a in args { na.push(c_rn(a, old_v, new_v)) }
-            .IntrinsicCall { dst, intrinsic_id, args: move na, tv }
-        },
-        .CallDirect { dst, fn_id, args, tv } => {
-            let na: Vec<u64> = []
-            for a in args { na.push(c_rn(a, old_v, new_v)) }
-            .CallDirect { dst, fn_id, args: move na, tv }
-        },
-        .CallIndirect { dst, callee, this_val, args, tv } => {
-            let na: Vec<u64> = []
-            for a in args { na.push(c_rn(a, old_v, new_v)) }
-            .CallIndirect { dst, callee: c_rn(callee, old_v, new_v), this_val: c_rn(this_val, old_v, new_v), args: move na, tv }
-        },
-        .StoreLocal { slot, src } => .StoreLocal { slot, src: c_rn(src, old_v, new_v) },
-        .ModuleSet { binding_id, val } => .ModuleSet { binding_id, val: c_rn(val, old_v, new_v) },
-        .CellSet { cell, val } => .CellSet { cell, val: c_rn(val, old_v, new_v) },
-        .FieldSet { obj, shape_id, field_idx, val } => .FieldSet { obj: c_rn(obj, old_v, new_v), shape_id, field_idx, val: c_rn(val, old_v, new_v) },
-        .FieldGet { dst, obj, shape_id, field_idx, tv } => .FieldGet { dst, obj: c_rn(obj, old_v, new_v), shape_id, field_idx, tv },
-        .ArrayLen { dst, arr, tv } => .ArrayLen { dst, arr: c_rn(arr, old_v, new_v), tv },
-        .ArrayGet { dst, arr, idx, tv } => .ArrayGet { dst, arr: c_rn(arr, old_v, new_v), idx: c_rn(idx, old_v, new_v), tv },
-        .ArraySet { arr, idx, val } => .ArraySet { arr: c_rn(arr, old_v, new_v), idx: c_rn(idx, old_v, new_v), val: c_rn(val, old_v, new_v) },
-        .ArrayPush { dst, arr, val } => .ArrayPush { dst, arr: c_rn(arr, old_v, new_v), val: c_rn(val, old_v, new_v) },
-        .RcDup { dst, src } => .RcDup { dst, src: c_rn(src, old_v, new_v) },
-        .RcFree { src } => .RcFree { src: c_rn(src, old_v, new_v) },
-        _ => inst,
-    }
-}
-
-priv fn c_rename_val_in_term(term: SsaTerm, old_v: u64, new_v: u64) -> SsaTerm {
-    match term {
-        .Br { target, args } => {
-            let na: Vec<u64> = []
-            for a in args { na.push(c_rn(a, old_v, new_v)) }
-            .Br { target, args: move na }
-        },
-        .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
-            let ta: Vec<u64> = []
-            for a in then_args { ta.push(c_rn(a, old_v, new_v)) }
-            let ea: Vec<u64> = []
-            for a in else_args { ea.push(c_rn(a, old_v, new_v)) }
-            .CondBr { cond: c_rn(cond, old_v, new_v), then_bb, then_args: move ta, else_bb, else_args: move ea }
-        },
-        .Ret { val } => .Ret { val: match val { .Some(v) => .Some(c_rn(v, old_v, new_v)), .None => .None } },
-        .Throw { val } => .Throw { val: c_rn(val, old_v, new_v) },
-        _ => term,
     }
 }
 
