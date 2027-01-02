@@ -97,9 +97,13 @@ struct JamQjsContext {
     /* Displaced refcounted module-cell values pinned for the request (never popped by op 37u). */
     JSValue *mod_old_handles;
     size_t mod_old_count, mod_old_cap;
-    /* Materialized JamArena* JSValues pinned for the full request lifetime (never popped by op 37u). */
+    /* Materialized JamArena* JSValues pinned for the full request lifetime (rewound on op 37u
+     * when a1 == 1ULL AND source JamArena* pointer lies inside the freed [cur, end) tail). */
     JSValue *mat_handles;
+    uintptr_t *mat_srcs;
     size_t mat_handle_count, mat_handle_cap;
+    struct { uint64_t mark; size_t mat_count; } mat_marks[64];
+    uint32_t mat_mark_depth;
     /* Pinned QJS RC values stored inside unmaterialized JamArena* containers.
      * Rewound by op 37u ONLY when a1 == 1ULL (proven ARENA_REWIND executed). */
     JSValue *pin_handles;
@@ -140,7 +144,7 @@ struct JamQjsContext {
     uint32_t wait_until_stream_id, wait_until_pending;
     /* Tamper-proof hidden JS helpers & module entry (never stored on globalThis). */
     JSValue add_fn, entry_obj, dispatch_fn, extract_fn, pending_aot_exc, empty_str, get_str, post_str, inbound_req_proto, inbound_ctx_proto, fast_res_arr, active_inbound_ctx, eval_error_ctor;
-    JSAtom inbound_atoms[11];
+    JSAtom inbound_atoms[12];
     /* Flat owned ESM module binding cells (O(1) direct reads in rt_op 18). */
     JSValue *mod_cell_vals;
     uint32_t mod_cell_len, mod_cell_cap;
@@ -331,7 +335,25 @@ static void free_handle_vec(JamQjsContext *ctx, JSValue **vec, size_t *count, si
 }
 
 static int ensure_mat_handle_cap(JamQjsContext *q) {
-    return ensure_handle_vec_cap(q, &q->mat_handles, &q->mat_handle_cap, q->mat_handle_count);
+    if (q->mat_handle_count < q->mat_handle_cap) return 0;
+    if (q->mat_handle_cap >= JAM_QJS_MAX_REQ_HANDLES) return -1;
+    size_t next_cap = q->mat_handle_cap == 0u ? 64u : q->mat_handle_cap * 2u;
+    if (next_cap > JAM_QJS_MAX_REQ_HANDLES) next_cap = JAM_QJS_MAX_REQ_HANDLES;
+    size_t elem_sz = sizeof(JSValue) + sizeof(uintptr_t);
+    if (next_cap > SIZE_MAX / elem_sz) return -1;
+    size_t old_bytes = q->mat_handle_cap * elem_sz;
+    size_t next_bytes = next_cap * elem_sz;
+    size_t delta = next_bytes - old_bytes;
+    if (jam_qjs_over_limit(q->rt_wrap, delta)) return -1;
+    JSValue *grown_v = (JSValue *)realloc(q->mat_handles, next_cap * sizeof(JSValue));
+    if (!grown_v) return -1;
+    q->mat_handles = grown_v;
+    uintptr_t *grown_s = (uintptr_t *)realloc(q->mat_srcs, next_cap * sizeof(uintptr_t));
+    if (!grown_s) return -1;
+    q->mat_srcs = grown_s;
+    if (q->rt_wrap) q->rt_wrap->mem_used_bytes += delta;
+    q->mat_handle_cap = next_cap;
+    return 0;
 }
 
 static int ensure_pin_handle_cap(JamQjsContext *q) {
@@ -339,15 +361,25 @@ static int ensure_pin_handle_cap(JamQjsContext *q) {
 }
 
 static void free_mat_handles(JamQjsContext *ctx) {
-    free_handle_vec(ctx, &ctx->mat_handles, &ctx->mat_handle_count, &ctx->mat_handle_cap);
+    if (!ctx) return;
+    size_t old_bytes = ctx->mat_handle_cap * (sizeof(JSValue) + sizeof(uintptr_t));
+    if (ctx->rt_wrap) ctx->rt_wrap->mem_used_bytes = ctx->rt_wrap->mem_used_bytes >= old_bytes ? (ctx->rt_wrap->mem_used_bytes - old_bytes) : 0u;
+    free(ctx->mat_handles);
+    free(ctx->mat_srcs);
+    ctx->mat_handles = NULL;
+    ctx->mat_srcs = NULL;
+    ctx->mat_handle_count = 0u;
+    ctx->mat_handle_cap = 0u;
+    ctx->mat_mark_depth = 0u;
 }
 
 static void free_pin_handles(JamQjsContext *ctx) {
     free_handle_vec(ctx, &ctx->pin_handles, &ctx->pin_handle_count, &ctx->pin_handle_cap);
 }
 
-static void track_materialized_jsval(JamQjsContext *q, JSValue v) {
+static void track_materialized_jsval(JamQjsContext *q, JSValue v, const void *src_ptr) {
     if (!JS_VALUE_HAS_REF_COUNT(v)) return;
+    q->mat_srcs[q->mat_handle_count] = (uintptr_t)src_ptr;
     q->mat_handles[q->mat_handle_count++] = v;
 }
 
@@ -520,7 +552,7 @@ static JSValue materialize_arena_val_rec(JamQjsContext *q, uint64_t handle, uint
         JSValue v = JS_NewStringLen(c, bytes, (size_t)s->byte_len);
         if (JS_IsException(v)) { clear_exc(c); return JS_UNDEFINED; }
         s->qjs_mat = (uint64_t)v;
-        track_materialized_jsval(q, v);
+        track_materialized_jsval(q, v, s);
         return v;
     }
     case JAM_TAG_ARENA_ARR: {
@@ -532,7 +564,7 @@ static JSValue materialize_arena_val_rec(JamQjsContext *q, uint64_t handle, uint
         if (JS_IsException(arr)) { clear_exc(c); return JS_UNDEFINED; }
         /* Cache qjs_mat and pin in mat_handles BEFORE recursing for cycle safety. */
         a->qjs_mat = (uint64_t)arr;
-        track_materialized_jsval(q, arr);
+        track_materialized_jsval(q, arr, a);
         if (a->data && a->len > 0u) {
             for (uint32_t i = 0u; i < a->len; i++) {
                 JSValue elem = materialize_arena_val_rec(q, a->data[i], depth + 1u);
@@ -562,7 +594,7 @@ static JSValue materialize_arena_val_rec(JamQjsContext *q, uint64_t handle, uint
         if (JS_IsException(obj)) { clear_exc(c); return JS_UNDEFINED; }
         /* Cache qjs_mat and pin in mat_handles BEFORE recursing for cycle safety. */
         o->qjs_mat = (uint64_t)obj;
-        track_materialized_jsval(q, obj);
+        track_materialized_jsval(q, obj, o);
         if (o->keys_ptr && o->vals_ptr && o->prop_len > 0u) {
             for (uint32_t i = 0u; i < o->prop_len; i++) {
                 const JamArenaPropKey *k = &o->keys_ptr[i];
@@ -586,7 +618,7 @@ static JSValue materialize_arena_val_rec(JamQjsContext *q, uint64_t handle, uint
         JSValue fn = JS_AotClosureNewWithCaps(c, aot_closure_trampoline, cl->fn_ptr, cl->cap_count, NULL, (int)(cl->cflags & 0x3FFFFu));
         if (JS_IsException(fn)) { clear_exc(c); return JS_UNDEFINED; }
         cl->qjs_mat = (uint64_t)fn;
-        track_materialized_jsval(q, fn);
+        track_materialized_jsval(q, fn, cl);
         const uint64_t *raw_caps = (const uint64_t *)(cl + 1);
         for (uint32_t i = 0u; i < cl->cap_count; i++) {
             /* Preserve internal JamArenaCell capture boxes verbatim so live mutable
@@ -640,7 +672,7 @@ void jam_qjs_set_active_req(JamQjsContext *ctx, JamRequestCtx *req) {
 enum {
     QJS_ATOM_FETCH = 0, QJS_ATOM_URL, QJS_ATOM_METHOD, QJS_ATOM_BODY,
     QJS_ATOM_STATUS, QJS_ATOM_CT, QJS_ATOM_HDRS_WIRE, QJS_ATOM_IS_STREAM,
-    QJS_ATOM_STREAM_OBJ, QJS_ATOM_PULL_FN, QJS_ATOM_K_HDR_BUF
+    QJS_ATOM_STREAM_OBJ, QJS_ATOM_PULL_FN, QJS_ATOM_K_HDR_BUF, QJS_ATOM_SYM_ITER
 };
 static const char *const kInboundAtomNames[10] = {
     "fetch", "url", "method", "body", "status", "ct", "headersWire", "isStream", "streamObj", "pullFn"
@@ -731,7 +763,7 @@ void jam_qjs_release_request_handles(JamQjsContext *ctx) {
     for (size_t i = 0; i < ctx->mod_old_count; i++) { JS_FreeValue(ctx->ctx, ctx->mod_old_handles[i]); ctx->mod_old_handles[i] = JS_UNDEFINED; }
     for (size_t i = 0; i < ctx->mat_handle_count; i++) { JS_FreeValue(ctx->ctx, ctx->mat_handles[i]); ctx->mat_handles[i] = JS_UNDEFINED; }
     for (size_t i = 0; i < ctx->pin_handle_count; i++) { JS_FreeValue(ctx->ctx, ctx->pin_handles[i]); ctx->pin_handles[i] = JS_UNDEFINED; }
-    ctx->req_handle_count = 0; ctx->mod_old_count = 0; ctx->mat_handle_count = 0; ctx->pin_handle_count = 0; ctx->mat_proto_depth = 0u; ctx->req_handle_active = 0; ctx->req_handle_peak = 0; ctx->req_handle_mark_hi = 0; JS_FreeValue(ctx->ctx, ctx->pending_aot_exc); ctx->pending_aot_exc = JS_UNDEFINED;
+    ctx->req_handle_count = 0; ctx->mod_old_count = 0; ctx->mat_handle_count = 0; ctx->mat_mark_depth = 0u; ctx->pin_handle_count = 0; ctx->mat_proto_depth = 0u; ctx->req_handle_active = 0; ctx->req_handle_peak = 0; ctx->req_handle_mark_hi = 0; JS_FreeValue(ctx->ctx, ctx->pending_aot_exc); ctx->pending_aot_exc = JS_UNDEFINED;
     JS_FreeValue(ctx->ctx, ctx->active_inbound_ctx); ctx->active_inbound_ctx = JS_UNDEFINED;
     clear_fast_res(ctx);
     if (ctx->req_handle_cap > 4096u) free_req_handles(ctx);
@@ -1727,7 +1759,7 @@ void jam_qjs_context_free(JamQjsContext *ctx) {
         ctx->post_init_snapped = 0u;
         JS_FreeValue(ctx->ctx, ctx->pending_aot_exc); JS_FreeValue(ctx->ctx, ctx->empty_str); JS_FreeValue(ctx->ctx, ctx->get_str); JS_FreeValue(ctx->ctx, ctx->post_str);
         JS_FreeValue(ctx->ctx, ctx->inbound_req_proto); JS_FreeValue(ctx->ctx, ctx->inbound_ctx_proto); JS_FreeValue(ctx->ctx, ctx->fast_res_arr); JS_FreeValue(ctx->ctx, ctx->active_inbound_ctx); JS_FreeValue(ctx->ctx, ctx->eval_error_ctor);
-        for (int i = 0; i < 11; i++) if (ctx->inbound_atoms[i] != JS_ATOM_NULL) { JS_FreeAtom(ctx->ctx, ctx->inbound_atoms[i]); ctx->inbound_atoms[i] = JS_ATOM_NULL; }
+        for (int i = 0; i < 12; i++) if (ctx->inbound_atoms[i] != JS_ATOM_NULL) { JS_FreeAtom(ctx->ctx, ctx->inbound_atoms[i]); ctx->inbound_atoms[i] = JS_ATOM_NULL; }
         ctx->add_fn = ctx->entry_obj = ctx->dispatch_fn = ctx->extract_fn = ctx->fetch_deliver_fn = ctx->ws_deliver_fn = ctx->cache_deliver_fn = ctx->promise_rejection_hook = ctx->microtask_checkpoint_hook = ctx->error_report_hook = ctx->pending_aot_exc = ctx->empty_str = ctx->get_str = ctx->post_str = ctx->inbound_req_proto = ctx->inbound_ctx_proto = ctx->fast_res_arr = ctx->active_inbound_ctx = ctx->eval_error_ctor = JS_UNDEFINED;
         for (size_t i = 0; i < ctx->timer_payload_len; i++) free_timer_slot(ctx, &ctx->timer_payloads[i]);
         for (size_t i = ctx->rej_head; i < ctx->rej_len; i++) {
@@ -3791,7 +3823,20 @@ uint64_t jam_qjs_bridge_aot_rt_op(JamRequestCtx *req, uint32_t op, uint64_t a0, 
     if (op == 36u) {
         if (q->req_handle_count > (size_t)UINT32_MAX || q->pin_handle_count > (size_t)UINT32_MAX) return 0xFFFFFFFFFFFFFFFFULL;
         if (q->req_handle_count > q->req_handle_mark_hi) q->req_handle_mark_hi = q->req_handle_count;
-        return ((uint64_t)q->pin_handle_count << 32) | (uint64_t)q->req_handle_count;
+        uint64_t mk = ((uint64_t)q->pin_handle_count << 32) | (uint64_t)q->req_handle_count;
+        while (q->mat_mark_depth > 0u && (q->mat_marks[q->mat_mark_depth - 1u].mark & 0xFFFFFFFFULL) > q->req_handle_count) {
+            q->mat_mark_depth--;
+        }
+        if (q->mat_mark_depth > 0u && q->mat_marks[q->mat_mark_depth - 1u].mark == mk) {
+            if (q->mat_handle_count < q->mat_marks[q->mat_mark_depth - 1u].mat_count) {
+                q->mat_marks[q->mat_mark_depth - 1u].mat_count = q->mat_handle_count;
+            }
+        } else if (q->mat_mark_depth < 64u) {
+            q->mat_marks[q->mat_mark_depth].mark = mk;
+            q->mat_marks[q->mat_mark_depth].mat_count = q->mat_handle_count;
+            q->mat_mark_depth++;
+        }
+        return mk;
     }
     if (op == 37u) {
         if (!req->has_exception && a0 != 0xFFFFFFFFFFFFFFFFULL && a0 != 0xFFFFFFFFULL) {
@@ -3827,6 +3872,34 @@ uint64_t jam_qjs_bridge_aot_rt_op(JamRequestCtx *req, uint32_t op, uint64_t a0, 
                     JSValue pinned = q->pin_handles[--q->pin_handle_count];
                     q->pin_handles[q->pin_handle_count] = JS_UNDEFINED;
                     JS_FreeValue(c, pinned);
+                }
+            }
+            if (a1 == 1ULL && req->arena && q->mat_handle_count > 0u) {
+                for (uint32_t k = q->mat_mark_depth; k > 0u; k--) {
+                    if (q->mat_marks[k - 1u].mark == a0) {
+                        size_t mm = q->mat_marks[k - 1u].mat_count;
+                        q->mat_mark_depth = k;
+                        const void *const *ar_hdr = (const void *const *)req->arena;
+                        uintptr_t acur = (uintptr_t)ar_hdr[0];
+                        uintptr_t aend = (uintptr_t)ar_hdr[1];
+                        if (mm < q->mat_handle_count && acur < aend) {
+                            size_t w = mm;
+                            for (size_t i = mm; i < q->mat_handle_count; i++) {
+                                uintptr_t src = q->mat_srcs[i];
+                                if (src >= acur && src < aend) {
+                                    JS_FreeValue(c, q->mat_handles[i]);
+                                    q->mat_handles[i] = JS_UNDEFINED;
+                                    q->mat_srcs[i] = 0u;
+                                } else {
+                                    q->mat_handles[w] = q->mat_handles[i];
+                                    q->mat_srcs[w] = src;
+                                    w++;
+                                }
+                            }
+                            q->mat_handle_count = w;
+                        }
+                        break;
+                    }
                 }
             }
             for (uint32_t j = 0u; j < nkeep; j++) {
@@ -3924,9 +3997,12 @@ fallback_rtop:
                     if (!has_sym && plen <= 1048576u) {
                         /* Stage all property reads BEFORE mutating dst so getter exceptions
                          * never re-execute getters or partially mutate dst. */
-                        JSValue *pvals = (JSValue *)malloc((size_t)plen * sizeof(JSValue));
-                        const char **kstrs = (const char **)malloc((size_t)plen * sizeof(const char *));
-                        size_t *klens = (size_t *)malloc((size_t)plen * sizeof(size_t));
+                        JSValue spvals[16];
+                        const char *skstrs[16];
+                        size_t sklens[16];
+                        JSValue *pvals = plen <= 16u ? spvals : (JSValue *)malloc((size_t)plen * sizeof(JSValue));
+                        const char **kstrs = plen <= 16u ? skstrs : (const char **)malloc((size_t)plen * sizeof(const char *));
+                        size_t *klens = plen <= 16u ? sklens : (size_t *)malloc((size_t)plen * sizeof(size_t));
                         if (pvals && kstrs && klens) {
                             uint32_t got = 0u;
                             int exc = 0;
@@ -3953,7 +4029,9 @@ fallback_rtop:
                                     JS_FreeCString(c, kstrs[j]);
                                     JS_FreeValue(c, pvals[j]);
                                 }
-                                free(pvals); free(kstrs); free(klens);
+                                if (pvals != spvals) free(pvals);
+                                if (kstrs != skstrs) free(kstrs);
+                                if (klens != sklens) free(klens);
                                 JS_FreePropertyEnum(c, tab, plen);
                                 aot_capture_exc(req);
                                 return (uint64_t)JS_UNDEFINED;
@@ -3972,7 +4050,9 @@ fallback_rtop:
                                     JS_FreeCString(c, kstrs[j]);
                                     JS_FreeValue(c, pvals[j]);
                                 }
-                                free(pvals); free(kstrs); free(klens);
+                                if (pvals != spvals) free(pvals);
+                                if (kstrs != skstrs) free(kstrs);
+                                if (klens != sklens) free(klens);
                                 JS_FreePropertyEnum(c, tab, plen);
                                 if (ok) return a0;
                                 req->has_exception = 1;
@@ -3983,7 +4063,9 @@ fallback_rtop:
                                 JS_FreeValue(c, pvals[j]);
                             }
                         }
-                        free(pvals); free(kstrs); free(klens);
+                        if (pvals != spvals) free(pvals);
+                        if (kstrs != skstrs) free(kstrs);
+                        if (klens != sklens) free(klens);
                     }
                     JS_FreePropertyEnum(c, tab, plen);
                 } else {
@@ -4045,18 +4127,21 @@ fallback_rtop:
             JS_FreeValue(c, src_proto);
             int own_iter = 1;
             if (proto_ok) {
-                JSValue g = JS_GetGlobalObject(c);
-                JSValue sym_ctor = JS_GetPropertyStr(c, g, "Symbol");
-                JS_FreeValue(c, g);
-                JSValue it_sym = JS_IsObject(sym_ctor) ? JS_GetPropertyStr(c, sym_ctor, "iterator") : JS_UNDEFINED;
-                JS_FreeValue(c, sym_ctor);
-                JSAtom it_atom = JS_IsSymbol(it_sym) ? JS_ValueToAtom(c, it_sym) : JS_ATOM_NULL;
-                JS_FreeValue(c, it_sym);
-                if (it_atom != JS_ATOM_NULL) {
-                    own_iter = JS_GetOwnProperty(c, NULL, (JSValue)a1, it_atom);
-                    JS_FreeAtom(c, it_atom);
-                } else {
-                    clear_exc(c);
+                if (q->inbound_atoms[QJS_ATOM_SYM_ITER] == JS_ATOM_NULL) {
+                    JSValue g = JS_GetGlobalObject(c);
+                    JSValue sym_ctor = JS_GetPropertyStr(c, g, "Symbol");
+                    JS_FreeValue(c, g);
+                    JSValue it_sym = JS_IsObject(sym_ctor) ? JS_GetPropertyStr(c, sym_ctor, "iterator") : JS_UNDEFINED;
+                    JS_FreeValue(c, sym_ctor);
+                    if (JS_IsSymbol(it_sym)) {
+                        q->inbound_atoms[QJS_ATOM_SYM_ITER] = JS_ValueToAtom(c, it_sym);
+                    } else {
+                        clear_exc(c);
+                    }
+                    JS_FreeValue(c, it_sym);
+                }
+                if (q->inbound_atoms[QJS_ATOM_SYM_ITER] != JS_ATOM_NULL) {
+                    own_iter = JS_GetOwnProperty(c, NULL, (JSValue)a1, q->inbound_atoms[QJS_ATOM_SYM_ITER]);
                 }
             }
             if (proto_ok && own_iter == 0) {
