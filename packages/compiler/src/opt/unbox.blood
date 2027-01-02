@@ -1938,6 +1938,721 @@ priv fn opt_unbox_narrow_wrapping_i32_arith(
     narrowed_any
 }
 
+/// Narrow small constant-stride accumulators (`acc += K`, `1 <= K <= 64`) inside
+/// proven bounded `i32.P.U` loops (single-loop and 2-level nested threaded cases)
+/// from `f64.P.U` to `i32.P.U` when the exact worst-case value fits in signed `i32`.
+/// Also populates `acc_bounds` with `(dom_bi, max_val)` for downstream affine index narrowing.
+priv fn opt_unbox_narrow_strided_accumulators(
+    m: SsaModule,
+    mut f: SsaFunc,
+    pinned: Set<u64>,
+    mut val_tv: Map<u64, SsaTypedVal>,
+    mut acc_bounds: Map<u64, (u64, i64)>,
+) -> bool {
+    if f.blocks.len() < 2u64 { return false }
+    let cfg = opt_cfg_build(f)
+    let loops = opt_cfg_find_natural_loops(cfg)
+    if loops.is_empty() { return false }
+
+    let const_i32: Map<u64, i32> = Map.new()
+    let def_loc: Map<u64, (u64, u64)> = Map.new()
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            let inst = f.blocks[bi].insts[ii]
+            if inst is .ConstI32 { dst, val } {
+                const_i32.insert(dst, val)
+            }
+            if ssa_inst_def(inst) is .Some(d) {
+                def_loc.insert(d, (bi, ii))
+            }
+        }
+    }
+
+    // Compute upper bound on trip count `T_max` for each reducible bounded i32 loop.
+    let loop_trips: Map<u64, (i64, u64)> = Map.new()
+    for li in 0..loops.len() {
+        let lp = loops[li]
+        if !lp.is_reducible || !lp.has_outside_entry || !cfg.exc_preds[lp.header_idx].is_empty() {
+            continue
+        }
+        let h_idx = lp.header_idx
+        let h = f.blocks[h_idx]
+        if h.params.is_empty() { continue }
+        let (cmp_val, then_bi) = match h.term {
+            .CondBr { cond, then_bb, else_bb, .. } => {
+                let ti = cfg.bb_idx.lookup(then_bb) ?? continue
+                let ei = cfg.bb_idx.lookup(else_bb) ?? continue
+                if ti == h_idx || !lp.body_set.contains(ti) || lp.body_set.contains(ei) { continue }
+                (cond, ti)
+            },
+            _ => continue,
+        }
+        let (cmp_bi, cmp_ii) = def_loc.lookup(cmp_val) ?? continue
+        if cmp_bi != h_idx { continue }
+        if f.blocks[cmp_bi].insts[cmp_ii] is .TypeGuard { kind: .IsTruthy, src, .. } {
+            let (nbi, nii) = def_loc.lookup(src) ?? continue
+            if nbi != h_idx { continue }
+            cmp_bi = nbi
+            cmp_ii = nii
+        }
+        let (cmp_op, cmp_lhs, cmp_rhs) = match f.blocks[cmp_bi].insts[cmp_ii] {
+            .BinOp { op, lhs, rhs, .. } => (op, lhs, rhs),
+            _ => continue,
+        }
+        if !(cmp_op is .Lt | .Le) { continue }
+        let lim = const_i32.lookup(cmp_rhs) ?? continue
+        if lim < 0 { continue }
+        let max_iv: i64 = if cmp_op == .Lt {
+            if lim == 0 { continue }
+            lim.to_i64() - 1i64
+        } else {
+            lim.to_i64()
+        }
+        let match_pi: Option<u64> = .None
+        for pi in 0..h.params.len() {
+            if h.params[pi].val == cmp_lhs {
+                match_pi = .Some(pi)
+                break
+            }
+        }
+        let pi = match_pi ?? continue
+        let iv_p = h.params[pi]
+        if iv_p.prov != .Proven || iv_p.rc != .Unboxed || iv_p.ty != .I32 { continue }
+
+        let ok = true
+        let min_init: i64 = 2147483647i64
+        let min_step: i64 = 2147483647i64
+        let saw_out = false
+        let saw_back = false
+        for pred_bi in cfg.norm_preds[h_idx] {
+            if !cfg.reachable[pred_bi] { ok = false; break }
+            let is_back = lp.body_set.contains(pred_bi)
+            let edge_args: Vec<u64> = []
+            match f.blocks[pred_bi].term {
+                .Br { target, args } => { if target == h.id && pi < args.len() { edge_args.push(args[pi]) } },
+                .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                    if then_bb == h.id && pi < then_args.len() { edge_args.push(then_args[pi]) }
+                    if else_bb == h.id && pi < else_args.len() { edge_args.push(else_args[pi]) }
+                },
+                _ => { ok = false },
+            }
+            if edge_args.is_empty() { ok = false; break }
+            for av in edge_args {
+                if !is_back {
+                    saw_out = true
+                    match const_i32.lookup(av) {
+                        .Some(iv0) => {
+                            if iv0 < 0 { ok = false }
+                            else if iv0.to_i64() < min_init { min_init = iv0.to_i64() }
+                        },
+                        .None => { ok = false },
+                    }
+                } else {
+                    saw_back = true
+                    let (ibi, iii) = def_loc.lookup(av) ?? { ok = false; break }
+                    if !lp.body_set.contains(ibi) { ok = false; break }
+                    match f.blocks[ibi].insts[iii] {
+                        .BinOp { op: .Add, lhs, rhs, tv, .. } => {
+                            if lhs != iv_p.val || tv.prov != .Proven || tv.rc != .Unboxed || tv.ty != .I32 {
+                                ok = false
+                            } else {
+                                match const_i32.lookup(rhs) {
+                                    .Some(st) => {
+                                        if st < 1 { ok = false }
+                                        else if st.to_i64() < min_step { min_step = st.to_i64() }
+                                    },
+                                    .None => { ok = false },
+                                }
+                            }
+                        },
+                        _ => { ok = false },
+                    }
+                }
+            }
+            if !ok { break }
+        }
+        if ok && saw_out && saw_back && min_init <= max_iv && min_step >= 1i64 {
+            let trips = (max_iv - min_init) / min_step + 1i64
+            if trips >= 0i64 && trips <= 65536i64 {
+                loop_trips.insert(li, (trips, then_bi))
+            }
+        }
+    }
+    if loop_trips.is_empty() { return false }
+
+    let i32_tv = opt_unbox_unboxed_tv(.I32)
+    let bb_idx = opt_unbox_bb_idx_map(f)
+    let narrowed_any = false
+
+    // Pass 1: single bounded loop accumulators `acc = init; loop { ... acc += K; }`.
+    for li in 0..loops.len() {
+        let (trips, then_bi) = loop_trips.lookup(li) ?? continue
+        let lp = loops[li]
+        let h_idx = lp.header_idx
+        let h_id = f.blocks[h_idx].id
+        for pi in 0..f.blocks[h_idx].params.len() {
+            let acc_p = f.blocks[h_idx].params[pi]
+            if acc_p.prov != .Proven || acc_p.rc != .Unboxed || acc_p.ty != .F64 { continue }
+            if pinned.contains(acc_p.val) { continue }
+            let ok = true
+            let saw_out = false
+            let saw_back = false
+            let max_init: i64 = 0i64
+            let step_k: i64 = 0i64
+            let inc_val: Option<u64> = .None
+            let inc_loc: (u64, u64) = (0u64, 0u64)
+            for pred_bi in cfg.norm_preds[h_idx] {
+                if !cfg.reachable[pred_bi] { ok = false; break }
+                let is_back = lp.body_set.contains(pred_bi)
+                let edge_args: Vec<u64> = []
+                match f.blocks[pred_bi].term {
+                    .Br { target, args } => { if target == h_id && pi < args.len() { edge_args.push(args[pi]) } },
+                    .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                        if then_bb == h_id && pi < then_args.len() { edge_args.push(then_args[pi]) }
+                        if else_bb == h_id && pi < else_args.len() { edge_args.push(else_args[pi]) }
+                    },
+                    _ => { ok = false },
+                }
+                if edge_args.is_empty() { ok = false; break }
+                for av in edge_args {
+                    if !is_back {
+                        saw_out = true
+                        match const_i32.lookup(av) {
+                            .Some(c0) => {
+                                if c0 < 0 { ok = false }
+                                else if c0.to_i64() > max_init { max_init = c0.to_i64() }
+                            },
+                            .None => { ok = false },
+                        }
+                    } else {
+                        saw_back = true
+                        if av == acc_p.val { continue }
+                        if inc_val is .Some(prev) && prev != av { ok = false; break }
+                        let (ibi, iii) = def_loc.lookup(av) ?? { ok = false; break }
+                        if !lp.body_set.contains(ibi) { ok = false; break }
+                        match f.blocks[ibi].insts[iii] {
+                            .BinOp { op: .Add, lhs, rhs, tv, .. } => {
+                                if lhs != acc_p.val || tv.prov != .Proven || tv.rc != .Unboxed || tv.ty != .F64 {
+                                    ok = false
+                                } else {
+                                    match const_i32.lookup(rhs) {
+                                        .Some(kv) => {
+                                            if kv < 1 || kv > 64 { ok = false }
+                                            else {
+                                                step_k = kv.to_i64()
+                                                inc_val = .Some(av)
+                                                inc_loc = (ibi, iii)
+                                            }
+                                        },
+                                        .None => { ok = false },
+                                    }
+                                }
+                            },
+                            _ => { ok = false },
+                        }
+                    }
+                }
+                if !ok { break }
+            }
+            if !ok || !saw_out || !saw_back { continue }
+            let iv_v = inc_val ?? continue
+            if pinned.contains(iv_v) { continue }
+            let max_val = max_init + (trips + 1i64) * step_k
+            if max_val > 2147483647i64 - step_k { continue }
+            let tmp_lat: Map<u64, u8> = Map.new()
+            tmp_lat.insert(acc_p.val, OPT_UNBOX_LAT_I32)
+            tmp_lat.insert(iv_v, OPT_UNBOX_LAT_I32)
+            if !opt_unbox_web_val_sinks_ok(m, f, bb_idx, acc_p.val, i32_tv, tmp_lat, val_tv) { continue }
+            if !opt_unbox_web_val_sinks_ok(m, f, bb_idx, iv_v, i32_tv, tmp_lat, val_tv) { continue }
+            f.blocks[h_idx].params[pi] = SsaBlockParam { val: acc_p.val, ty: .I32, prov: .Proven, rc: .Unboxed }
+            val_tv.insert(acc_p.val, i32_tv)
+            if f.blocks[inc_loc.0].insts[inc_loc.1] is .BinOp { op, lhs, rhs, .. } {
+                f.blocks[inc_loc.0].insts[inc_loc.1] = .BinOp { dst: iv_v, op, lhs, rhs, tv: i32_tv }
+                val_tv.insert(iv_v, i32_tv)
+            }
+            acc_bounds.insert(acc_p.val, (then_bi, max_val))
+            narrowed_any = true
+        }
+    }
+
+    // Pass 2: 2-level nested threaded accumulators:
+    //   outer(acc_out = init) { inner(acc_in = acc_out) { ... acc_in += K; } back(acc_out <- acc_in) }
+    for li_in in 0..loops.len() {
+        let (t_in, then_in) = loop_trips.lookup(li_in) ?? continue
+        let lp_in = loops[li_in]
+        let h_in = lp_in.header_idx
+        let h_in_id = f.blocks[h_in].id
+        // Find immediate enclosing bounded loop.
+        let li_out_opt: Option<u64> = .None
+        let best_sz: u64 = 0u64
+        for li_o in 0..loops.len() {
+            if li_o == li_in { continue }
+            let lo = loops[li_o]
+            if lo.header_idx == h_in || !lo.body_set.contains(h_in) { continue }
+            if loop_trips.lookup(li_o) is .None { continue }
+            let sz = lo.body_set.len()
+            if li_out_opt is .None || sz < best_sz {
+                li_out_opt = .Some(li_o)
+                best_sz = sz
+            }
+        }
+        let li_out = li_out_opt ?? continue
+        let (t_out, then_out) = loop_trips.lookup(li_out) ?? continue
+        if t_out > 4096i64 || t_in > 4096i64 { continue }
+        let lp_out = loops[li_out]
+        let h_out = lp_out.header_idx
+        let h_out_id = f.blocks[h_out].id
+
+        // Ensure lp_in cannot be re-entered within lp_out without passing through h_out
+        // (i.e. lp_in is entered strictly inside lp_out with no third intermediate loop).
+        let extra_nest = false
+        for li_m in 0..loops.len() {
+            if li_m == li_in || li_m == li_out { continue }
+            let lm = loops[li_m]
+            if lm.body_set.contains(h_in) && lp_out.body_set.contains(lm.header_idx) && lm.header_idx != h_out {
+                extra_nest = true
+                break
+            }
+        }
+        if extra_nest { continue }
+
+        for pi_in in 0..f.blocks[h_in].params.len() {
+            let acc_in_p = f.blocks[h_in].params[pi_in]
+            if acc_in_p.prov != .Proven || acc_in_p.rc != .Unboxed || acc_in_p.ty != .F64 { continue }
+            if pinned.contains(acc_in_p.val) { continue }
+
+            // Check outside edges of acc_in all carry the same header param acc_out of h_out.
+            let acc_out_opt: Option<u64> = .None
+            let inc_val: Option<u64> = .None
+            let inc_loc: (u64, u64) = (0u64, 0u64)
+            let step_k: i64 = 0i64
+            let ok_in = true
+            let saw_out_in = false
+            let saw_back_in = false
+            for pred_bi in cfg.norm_preds[h_in] {
+                if !cfg.reachable[pred_bi] { ok_in = false; break }
+                let is_back = lp_in.body_set.contains(pred_bi)
+                if !is_back && !lp_out.body_set.contains(pred_bi) { ok_in = false; break }
+                let edge_args: Vec<u64> = []
+                match f.blocks[pred_bi].term {
+                    .Br { target, args } => { if target == h_in_id && pi_in < args.len() { edge_args.push(args[pi_in]) } },
+                    .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                        if then_bb == h_in_id && pi_in < then_args.len() { edge_args.push(then_args[pi_in]) }
+                        if else_bb == h_in_id && pi_in < else_args.len() { edge_args.push(else_args[pi_in]) }
+                    },
+                    _ => { ok_in = false },
+                }
+                if edge_args.is_empty() { ok_in = false; break }
+                for av in edge_args {
+                    if !is_back {
+                        saw_out_in = true
+                        if acc_out_opt is .Some(prev) && prev != av { ok_in = false; break }
+                        acc_out_opt = .Some(av)
+                    } else {
+                        saw_back_in = true
+                        if av == acc_in_p.val { continue }
+                        if inc_val is .Some(prev) && prev != av { ok_in = false; break }
+                        let (ibi, iii) = def_loc.lookup(av) ?? { ok_in = false; break }
+                        if !lp_in.body_set.contains(ibi) { ok_in = false; break }
+                        match f.blocks[ibi].insts[iii] {
+                            .BinOp { op: .Add, lhs, rhs, tv, .. } => {
+                                if lhs != acc_in_p.val || tv.prov != .Proven || tv.rc != .Unboxed || tv.ty != .F64 {
+                                    ok_in = false
+                                } else {
+                                    match const_i32.lookup(rhs) {
+                                        .Some(kv) => {
+                                            if kv < 1 || kv > 64 { ok_in = false }
+                                            else {
+                                                step_k = kv.to_i64()
+                                                inc_val = .Some(av)
+                                                inc_loc = (ibi, iii)
+                                            }
+                                        },
+                                        .None => { ok_in = false },
+                                    }
+                                }
+                            },
+                            _ => { ok_in = false },
+                        }
+                    }
+                }
+                if !ok_in { break }
+            }
+            if !ok_in || !saw_out_in || !saw_back_in { continue }
+            let acc_out_v = acc_out_opt ?? continue
+            let iv_v = inc_val ?? continue
+            if pinned.contains(acc_out_v) || pinned.contains(iv_v) { continue }
+
+            // Find acc_out_v in h_out params.
+            let pi_out_opt: Option<u64> = .None
+            for po in 0..f.blocks[h_out].params.len() {
+                if f.blocks[h_out].params[po].val == acc_out_v {
+                    pi_out_opt = .Some(po)
+                    break
+                }
+            }
+            let pi_out = pi_out_opt ?? continue
+            let acc_out_p = f.blocks[h_out].params[pi_out]
+            if acc_out_p.prov != .Proven || acc_out_p.rc != .Unboxed || acc_out_p.ty != .F64 { continue }
+
+            // Check outside edges of acc_out are non-negative ConstI32, and all backedges are acc_in or acc_out.
+            let ok_out = true
+            let saw_out_o = false
+            let saw_back_o = false
+            let max_init: i64 = 0i64
+            for pred_bi in cfg.norm_preds[h_out] {
+                if !cfg.reachable[pred_bi] { ok_out = false; break }
+                let is_back = lp_out.body_set.contains(pred_bi)
+                let edge_args: Vec<u64> = []
+                match f.blocks[pred_bi].term {
+                    .Br { target, args } => { if target == h_out_id && pi_out < args.len() { edge_args.push(args[pi_out]) } },
+                    .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                        if then_bb == h_out_id && pi_out < then_args.len() { edge_args.push(then_args[pi_out]) }
+                        if else_bb == h_out_id && pi_out < else_args.len() { edge_args.push(else_args[pi_out]) }
+                    },
+                    _ => { ok_out = false },
+                }
+                if edge_args.is_empty() { ok_out = false; break }
+                for av in edge_args {
+                    if !is_back {
+                        saw_out_o = true
+                        match const_i32.lookup(av) {
+                            .Some(c0) => {
+                                if c0 < 0 { ok_out = false }
+                                else if c0.to_i64() > max_init { max_init = c0.to_i64() }
+                            },
+                            .None => { ok_out = false },
+                        }
+                    } else {
+                        saw_back_o = true
+                        if av != acc_in_p.val && av != acc_out_v {
+                            ok_out = false
+                        }
+                    }
+                }
+                if !ok_out { break }
+            }
+            if !ok_out || !saw_out_o || !saw_back_o { continue }
+            let max_total = max_init + t_out * t_in * step_k + step_k
+            if max_total > 2147483647i64 - step_k { continue }
+
+            let tmp_lat: Map<u64, u8> = Map.new()
+            tmp_lat.insert(acc_out_v, OPT_UNBOX_LAT_I32)
+            tmp_lat.insert(acc_in_p.val, OPT_UNBOX_LAT_I32)
+            tmp_lat.insert(iv_v, OPT_UNBOX_LAT_I32)
+            if !opt_unbox_web_val_sinks_ok(m, f, bb_idx, acc_out_v, i32_tv, tmp_lat, val_tv) { continue }
+            if !opt_unbox_web_val_sinks_ok(m, f, bb_idx, acc_in_p.val, i32_tv, tmp_lat, val_tv) { continue }
+            if !opt_unbox_web_val_sinks_ok(m, f, bb_idx, iv_v, i32_tv, tmp_lat, val_tv) { continue }
+
+            f.blocks[h_out].params[pi_out] = SsaBlockParam { val: acc_out_v, ty: .I32, prov: .Proven, rc: .Unboxed }
+            f.blocks[h_in].params[pi_in] = SsaBlockParam { val: acc_in_p.val, ty: .I32, prov: .Proven, rc: .Unboxed }
+            val_tv.insert(acc_out_v, i32_tv)
+            val_tv.insert(acc_in_p.val, i32_tv)
+            if f.blocks[inc_loc.0].insts[inc_loc.1] is .BinOp { op, lhs, rhs, .. } {
+                f.blocks[inc_loc.0].insts[inc_loc.1] = .BinOp { dst: iv_v, op, lhs, rhs, tv: i32_tv }
+                val_tv.insert(iv_v, i32_tv)
+            }
+            acc_bounds.insert(acc_out_v, (then_out, max_total))
+            acc_bounds.insert(acc_in_p.val, (then_in, max_total))
+            narrowed_any = true
+        }
+    }
+    narrowed_any
+}
+
+/// Emit a single non-cloning loop-preheader numeric unboxing guard for loops whose
+/// bound is a `Hinted` boxed numeric value (e.g. `for (let frame = 0; frame < iters; frame += 1)`).
+/// Eliminates per-iteration IV boxing + `aot_js_binop` + `rt_op 23` on the hot path while
+/// keeping exact JS fallback semantics for non-numeric bounds and retaining `CheckInterrupt`.
+priv fn opt_unbox_guard_hinted_loop_bounds(
+    mut f: SsaFunc,
+    mut val_tv: Map<u64, SsaTypedVal>,
+) -> bool {
+    if f.blocks.len() < 2u64 { return false }
+    let cfg = opt_cfg_build(f)
+    let loops = opt_cfg_find_natural_loops(cfg)
+    if loops.is_empty() { return false }
+
+    let def_loc: Map<u64, (u64, u64)> = Map.new()
+    let box_src: Map<u64, u64> = Map.new()
+    let use_count: Map<u64, u64> = Map.new()
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            let inst = f.blocks[bi].insts[ii]
+            if ssa_inst_def(inst) is .Some(d) {
+                def_loc.insert(d, (bi, ii))
+            }
+            if inst is .BoxJsVal { dst, src } {
+                box_src.insert(dst, src)
+            }
+            let uses: Vec<u64> = []
+            ssa_inst_uses(inst, mut uses)
+            for u in uses {
+                use_count.insert(u, (use_count.lookup(u) ?? 0u64) + 1u64)
+            }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(f.blocks[bi].term, mut tuses)
+        for u in tuses {
+            use_count.insert(u, (use_count.lookup(u) ?? 0u64) + 1u64)
+        }
+    }
+
+    let guarded_any = false
+    let f64_tv = opt_unbox_unboxed_tv(.F64)
+    let bool_tv = opt_unbox_unboxed_tv(.Bool)
+
+    for lp in loops {
+        if !lp.is_reducible || !lp.has_outside_entry || !cfg.exc_preds[lp.header_idx].is_empty() {
+            continue
+        }
+        let h_idx = lp.header_idx
+        let h_id = f.blocks[h_idx].id
+        if f.blocks[h_idx].unwind_target is .Some(_) { continue }
+
+        // Require single outside predecessor with plain `Br` terminator.
+        let outside_preds: Vec<u64> = []
+        let back_preds: Vec<u64> = []
+        for pbi in cfg.norm_preds[h_idx] {
+            if !cfg.reachable[pbi] { continue }
+            if lp.body_set.contains(pbi) {
+                back_preds.push(pbi)
+            } else {
+                outside_preds.push(pbi)
+            }
+        }
+        if outside_preds.len() != 1u64 || back_preds.is_empty() { continue }
+        let pre_bi = outside_preds[0]
+        if f.blocks[pre_bi].unwind_target is .Some(_) { continue }
+        let pre_args = match f.blocks[pre_bi].term {
+            .Br { target, args } if target == h_id => args.clone(),
+            _ => continue,
+        }
+        // Check all backedges are Br/CondBr (never Switch/Invoke).
+        let backs_ok = true
+        for bpi in back_preds {
+            match f.blocks[bpi].term {
+                .Br { .. } | .CondBr { .. } => {},
+                _ => { backs_ok = false; break },
+            }
+        }
+        if !backs_ok { continue }
+
+        let (cond_val, then_bb, then_args, else_bb, else_args) = match f.blocks[h_idx].term {
+            .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+                let ti = cfg.bb_idx.lookup(then_bb) ?? continue
+                let ei = cfg.bb_idx.lookup(else_bb) ?? continue
+                if !lp.body_set.contains(ti) || lp.body_set.contains(ei) { continue }
+                (cond, then_bb, then_args.clone(), else_bb, else_args.clone())
+            },
+            _ => continue,
+        }
+        let (guard_bi, guard_ii) = def_loc.lookup(cond_val) ?? continue
+        if guard_bi != h_idx { continue }
+        let has_truthy = false
+        let cmp_val = cond_val
+        let cmp_bi = guard_bi
+        let cmp_ii = guard_ii
+        if f.blocks[guard_bi].insts[guard_ii] is .TypeGuard { kind: .IsTruthy, src, .. } {
+            if (use_count.lookup(cond_val) ?? 0u64) != 1u64 { continue }
+            let (nbi, nii) = def_loc.lookup(src) ?? continue
+            if nbi != h_idx { continue }
+            has_truthy = true
+            cmp_val = src
+            cmp_bi = nbi
+            cmp_ii = nii
+        }
+        if (use_count.lookup(cmp_val) ?? 0u64) != 1u64 { continue }
+        let (cmp_op, cmp_lhs, cmp_rhs, cmp_tv) = match f.blocks[cmp_bi].insts[cmp_ii] {
+            .BinOp { op, lhs, rhs, tv, .. } => (op, lhs, rhs, tv),
+            _ => continue,
+        }
+        if !(cmp_op is .Lt | .Le) { continue }
+        if cmp_tv.rc == .Unboxed { continue }
+
+        // Require `cmp_rhs` to be a Hinted boxed numeric value defined outside the loop
+        // and dominating `pre_bi`.
+        let rtv = val_tv.lookup(cmp_rhs) ?? continue
+        if rtv.prov != .Hinted || !opt_unbox_is_numeric(rtv.ty) || rtv.rc == .Unboxed {
+            continue
+        }
+        let rhs_def_bi: u64 = 0u64
+        if def_loc.lookup(cmp_rhs) is .Some((rdbi, _)) {
+            if lp.body_set.contains(rdbi) { continue }
+            rhs_def_bi = rdbi
+        } else {
+            // Block param (e.g. function entry param): find defining block.
+            let found_p = false
+            for bi in 0..f.blocks.len() {
+                for p in f.blocks[bi].params {
+                    if p.val == cmp_rhs {
+                        rhs_def_bi = bi
+                        found_p = true
+                        break
+                    }
+                }
+                if found_p { break }
+            }
+            if !found_p || lp.body_set.contains(rhs_def_bi) { continue }
+        }
+        if !opt_cfg_dom_has(cfg, pre_bi, rhs_def_bi) { continue }
+
+        // Unwrap optional BoxJsVal on `cmp_lhs` to recover unboxed numeric IV.
+        let iv_val = match box_src.lookup(cmp_lhs) {
+            .Some(s) => s,
+            .None => cmp_lhs,
+        }
+        let iv_tv = val_tv.lookup(iv_val) ?? continue
+        if !opt_unbox_is_proven_unboxed(iv_tv) || !opt_unbox_is_numeric(iv_tv.ty) {
+            continue
+        }
+        let is_iv_param = false
+        for p in f.blocks[h_idx].params {
+            if p.val == iv_val { is_iv_param = true; break }
+        }
+        if !is_iv_param { continue }
+
+        // Ensure `cmp_lhs` (if boxed) is only used by `cmp` so we can drop it from `h_idx`.
+        let drop_box = cmp_lhs != iv_val && (use_count.lookup(cmp_lhs) ?? 0u64) == 1u64
+            && match def_loc.lookup(cmp_lhs) {
+                .Some((dbi, _)) => dbi == h_idx,
+                .None => false,
+            }
+
+        // Remove `cmp`, optional `guard.is_truthy`, and optional single-use `box` from `h_idx`.
+        let kept_h_insts: Vec<SsaInst> = []
+        for ii in 0..f.blocks[h_idx].insts.len() {
+            if ii == cmp_ii { continue }
+            if has_truthy && ii == guard_ii { continue }
+            if drop_box {
+                if f.blocks[h_idx].insts[ii] is .BoxJsVal { dst, .. } && dst == cmp_lhs {
+                    continue
+                }
+            }
+            kept_h_insts.push(f.blocks[h_idx].insts[ii].clone())
+        }
+        f.blocks[h_idx].insts = move kept_h_insts
+
+        // Add loop-invariant `(bound_f64_p: f64.P.U, bound_ok_p: bool.P.U)` params to `h_idx`.
+        let bound_f64_p = ssa_alloc_val(mut f)
+        let bound_ok_p = ssa_alloc_val(mut f)
+        f.blocks[h_idx].params.push(SsaBlockParam { val: bound_f64_p, ty: .F64, prov: .Proven, rc: .Unboxed })
+        f.blocks[h_idx].params.push(SsaBlockParam { val: bound_ok_p, ty: .Bool, prov: .Proven, rc: .Unboxed })
+        val_tv.insert(bound_f64_p, f64_tv)
+        val_tv.insert(bound_ok_p, bool_tv)
+
+        // Split preheader with a single `TypeGuard(.IsF64)` on `cmp_rhs`.
+        let pre_num_id = ssa_add_block(mut f, "lb_num")
+        let pre_slow_id = ssa_add_block(mut f, "lb_slow")
+        let g_is_f = ssa_alloc_val(mut f)
+        f.blocks[pre_bi].insts.push(.TypeGuard { dst: g_is_f, src: cmp_rhs, kind: .IsF64 })
+        f.blocks[pre_bi].term = .CondBr {
+            cond: g_is_f,
+            then_bb: pre_num_id,
+            then_args: [],
+            else_bb: pre_slow_id,
+            else_args: [],
+        }
+        val_tv.insert(g_is_f, bool_tv)
+
+        let u_bound = ssa_alloc_val(mut f)
+        let t_true = ssa_alloc_val(mut f)
+        let num_args = pre_args.clone()
+        num_args.push(u_bound)
+        num_args.push(t_true)
+        f.blocks[pre_num_id].insts.push(.UnboxJsVal { dst: u_bound, src: cmp_rhs, guard: .Some(g_is_f), tv: f64_tv })
+        f.blocks[pre_num_id].insts.push(.ConstBool { dst: t_true, val: true })
+        f.blocks[pre_num_id].term = .Br { target: h_id, args: move num_args }
+        val_tv.insert(u_bound, f64_tv)
+        val_tv.insert(t_true, bool_tv)
+
+        let f_zero = ssa_alloc_val(mut f)
+        let t_false = ssa_alloc_val(mut f)
+        let slow_args = pre_args.clone()
+        slow_args.push(f_zero)
+        slow_args.push(t_false)
+        f.blocks[pre_slow_id].insts.push(.ConstF64 { dst: f_zero, val: 0.0 })
+        f.blocks[pre_slow_id].insts.push(.ConstBool { dst: t_false, val: false })
+        f.blocks[pre_slow_id].term = .Br { target: h_id, args: move slow_args }
+        val_tv.insert(f_zero, f64_tv)
+        val_tv.insert(t_false, bool_tv)
+
+        // Thread `(bound_f64_p, bound_ok_p)` unchanged across all backedges to `h_id`.
+        for bpi in back_preds {
+            match f.blocks[bpi].term {
+                .Br { target, args } if target == h_id => {
+                    let na = args.clone()
+                    na.push(bound_f64_p)
+                    na.push(bound_ok_p)
+                    f.blocks[bpi].term = .Br { target, args: move na }
+                },
+                .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+                    let nta = then_args.clone()
+                    let nea = else_args.clone()
+                    if then_bb == h_id {
+                        nta.push(bound_f64_p)
+                        nta.push(bound_ok_p)
+                    }
+                    if else_bb == h_id {
+                        nea.push(bound_f64_p)
+                        nea.push(bound_ok_p)
+                    }
+                    f.blocks[bpi].term = .CondBr { cond, then_bb, then_args: move nta, else_bb, else_args: move nea }
+                },
+                _ => {},
+            }
+        }
+
+        // Dispatch header comparison to fast unboxed vs cold boxed fallback.
+        let cmp_fast_id = ssa_add_block(mut f, "lb_cf")
+        let cmp_slow_id = ssa_add_block(mut f, "lb_cs")
+        let cmp_disp_id = ssa_add_block(mut f, "lb_cd")
+        f.blocks[h_idx].term = .CondBr {
+            cond: bound_ok_p,
+            then_bb: cmp_fast_id,
+            then_args: [],
+            else_bb: cmp_slow_id,
+            else_args: [],
+        }
+
+        let cf_v = ssa_alloc_val(mut f)
+        f.blocks[cmp_fast_id].insts.push(.BinOp { dst: cf_v, op: cmp_op, lhs: iv_val, rhs: bound_f64_p, tv: bool_tv })
+        f.blocks[cmp_fast_id].term = .Br { target: cmp_disp_id, args: [cf_v] }
+        val_tv.insert(cf_v, bool_tv)
+
+        let slow_lhs = if drop_box || cmp_lhs == iv_val {
+            let bx = ssa_alloc_val(mut f)
+            f.blocks[cmp_slow_id].insts.push(.BoxJsVal { dst: bx, src: iv_val })
+            val_tv.insert(bx, SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned })
+            bx
+        } else {
+            cmp_lhs
+        }
+        let cs_v = ssa_alloc_val(mut f)
+        f.blocks[cmp_slow_id].insts.push(.BinOp { dst: cs_v, op: cmp_op, lhs: slow_lhs, rhs: cmp_rhs, tv: cmp_tv })
+        val_tv.insert(cs_v, cmp_tv)
+        let cs_b = ssa_alloc_val(mut f)
+        f.blocks[cmp_slow_id].insts.push(.TypeGuard { dst: cs_b, src: cs_v, kind: .IsTruthy })
+        f.blocks[cmp_slow_id].term = .Br { target: cmp_disp_id, args: [cs_b] }
+        val_tv.insert(cs_b, bool_tv)
+
+        let c_res = ssa_alloc_val(mut f)
+        f.blocks[cmp_disp_id].params.push(SsaBlockParam { val: c_res, ty: .Bool, prov: .Proven, rc: .Unboxed })
+        f.blocks[cmp_disp_id].term = .CondBr {
+            cond: c_res,
+            then_bb,
+            then_args,
+            else_bb,
+            else_args,
+        }
+        val_tv.insert(c_res, bool_tv)
+
+        guarded_any = true
+        break
+    }
+    guarded_any
+}
+
 /// Evaluate a sound non-negative `[lo, hi]` integer bound (in `i64`, `0 <= lo <= hi <= INT32_MAX`)
 /// for SSA value `v` at block `bi`, respecting CFG dominance for loop-IV bounds.
 priv fn opt_unbox_val_u32_range(
@@ -2013,6 +2728,7 @@ priv fn opt_unbox_narrow_bounded_indices(
     pinned: Set<u64>,
     mut no_widen: Set<u64>,
     mut val_tv: Map<u64, SsaTypedVal>,
+    extra_bounds: Map<u64, (u64, i64)>,
 ) -> bool {
     if f.blocks.len() < 2u64 { return false }
     let cfg = opt_cfg_build(f)
@@ -2069,7 +2785,7 @@ priv fn opt_unbox_narrow_bounded_indices(
     let _ = param_loc
 
     // Collect loop-IV upper bounds valid in blocks dominated by the loop body entry `then_bi`.
-    let iv_bounds: Map<u64, (u64, i64)> = Map.new()
+    let iv_bounds: Map<u64, (u64, i64)> = extra_bounds.clone()
     for lp in loops {
         if !lp.is_reducible || !lp.has_outside_entry || !cfg.exc_preds[lp.header_idx].is_empty() {
             continue
@@ -2210,7 +2926,7 @@ priv fn opt_unbox_narrow_bounded_indices(
             iv_bounds.insert(iv_p.val, (then_bi, max_iv))
         }
     }
-    if iv_bounds.is_empty() { return false }
+    if iv_bounds.is_empty() && extra_bounds.is_empty() { return false }
 
     let i32_tv = opt_unbox_unboxed_tv(.I32)
     let narrowed_any = false
@@ -2380,6 +3096,28 @@ priv fn opt_unbox_proven_func(m: SsaModule, mut f: SsaFunc, mut stats: OptUnboxS
                 slot_no_widen.insert(slot)
             }
         }
+    }
+
+    // Track RequestArena/Stack arrays whose `"length"` property is never mutated via IcSet.
+    let arena_arrs: Set<u64> = Set.new()
+    let arr_len_mutated: Vec<u64> = []
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .ArrayNew { dst, tier: .RequestArena | .Stack, .. } => {
+                    arena_arrs.insert(dst)
+                },
+                .IcSet { obj, name_id, .. } => {
+                    if name_id < m.strings.len() && m.strings[name_id] == "length" {
+                        arr_len_mutated.push(obj)
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    for mut_arr in arr_len_mutated {
+        arena_arrs.remove(mut_arr)
     }
 
     for _iter in 0..8 {
@@ -2777,6 +3515,19 @@ priv fn opt_unbox_proven_func(m: SsaModule, mut f: SsaFunc, mut stats: OptUnboxS
                         }
                         let _ = site_id
                     },
+                    .ArrayLen { dst, arr, tv } => {
+                        if !pinned.contains(dst) && !opt_unbox_is_proven_unboxed(tv)
+                            && arena_arrs.contains(arr)
+                        {
+                            let new_tv = opt_unbox_unboxed_tv(.I32)
+                            if opt_unbox_val_change_safe(m, f, dst, new_tv) {
+                                f.blocks[bi].insts[ii] = .ArrayLen { dst, arr, tv: new_tv }
+                                val_tv.insert(dst, new_tv)
+                                stats.unboxed_ops += 1u64
+                                changed = true
+                            }
+                        }
+                    },
                     .IntrinsicCall { dst, intrinsic_id, args, tv } => {
                         if pinned.contains(dst) || opt_unbox_is_proven_unboxed(tv) { continue }
                         if args.len() != 2u64 { continue }
@@ -2828,11 +3579,20 @@ priv fn opt_unbox_proven_func(m: SsaModule, mut f: SsaFunc, mut stats: OptUnboxS
             break
         }
     }
-    // Run after the widening fixpoint settles so bounded affine `r * C + k` / `i % C` / `i + 1`
-    // and wrapping `(i32 ± i32) | 0` chains are never starved by the iteration cap or
-    // re-widened by step 3. Run bounded indices first so `(p.x + (i + 1)) | 0` sees `i + 1: i32.P.U`.
-    let _ = opt_unbox_narrow_bounded_indices(m, mut f, pinned, mut no_widen, mut val_tv)
+    // Run after the widening fixpoint settles so bounded affine `r * C + k` / `i % C` / `i + 1`,
+    // small constant-stride accumulators (`idx += K`), and wrapping `(i32 ± i32) | 0` chains are
+    // never starved by the iteration cap or re-widened by step 3.
+    let acc_bounds: Map<u64, (u64, i64)> = Map.new()
+    let _ = opt_unbox_narrow_strided_accumulators(m, mut f, pinned, mut val_tv, mut acc_bounds)
+    let _ = opt_unbox_narrow_bounded_indices(m, mut f, pinned, mut no_widen, mut val_tv, acc_bounds)
     let _ = opt_unbox_narrow_wrapping_i32_arith(m, mut f, pinned, mut no_widen, mut val_tv)
+    if allow_one_num_arith {
+        for _gbound in 0..4 {
+            if !opt_unbox_guard_hinted_loop_bounds(mut f, mut val_tv) {
+                break
+            }
+        }
+    }
 }
 
 priv fn opt_unbox_u32_check_edge(

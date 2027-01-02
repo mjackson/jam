@@ -26,6 +26,7 @@ namespace jam_compiler
 pub const OPT_STRIP_MINE_CHUNK: i32 = 2048
 
 priv const OPT_SM_CHUNK_I64: i64 = 2048
+priv const OPT_SM_NESTED_MAX_TRIPS: i64 = 64
 priv const OPT_SM_I32_MIN_I64: i64 = -2147483648
 priv const OPT_SM_I32_MAX_I64: i64 = 2147483647
 
@@ -153,6 +154,112 @@ priv fn opt_sm_loop_is_innermost(loops: Vec<OptCfgLoop>, idx: u64) -> bool {
         }
     }
     true
+}
+
+/// True when every strictly nested loop inside `lp` has already been proven statically
+/// bounded and had its `CheckInterrupt` elided (recorded in `elided_cost_by_header`).
+priv fn opt_sm_loop_nested_all_elided(
+    f: SsaFunc,
+    loops: Vec<OptCfgLoop>,
+    idx: u64,
+    elided_cost_by_header: Map<u64, i64>,
+) -> bool {
+    let lp = loops[idx]
+    for j in 0..loops.len() {
+        if j == idx { continue }
+        let other = loops[j]
+        if other.header_idx != lp.header_idx && lp.body_set.contains(other.header_idx) {
+            let oh_id = f.blocks[other.header_idx].id
+            if elided_cost_by_header.lookup(oh_id) is .None {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Compute exact worst-case inner-iteration cost for `lp` with `trips` iterations,
+/// accounting for any nested loops whose `CheckInterrupt` was already elided into `lp`.
+/// Returns `.None` if `self_cost > OPT_SM_CHUNK_I64` (2048).
+priv fn opt_sm_nested_self_cost(trips: i64, child_elided_cost: i64) -> Option<i64> {
+    if trips < 0 { return .None }
+    if trips == 0 { return .Some(0) }
+    if child_elided_cost < 0 || child_elided_cost >= OPT_SM_CHUNK_I64 { return .None }
+    let per_iter = 1 + child_elided_cost
+    if trips > OPT_SM_CHUNK_I64 / per_iter { return .None }
+    let total = trips * per_iter
+    if total <= OPT_SM_CHUNK_I64 { .Some(total) } else { .None }
+}
+
+/// If `len_val` is `ArrayLen` on a local `RequestArena`/`Stack` `ArrayNew` whose
+/// length is set solely by a fixed number of dominating non-loop `ArrayPush`es and
+/// never escapes or has its length mutated, return that exact constant length.
+priv fn opt_sm_static_arr_len(
+    f: SsaFunc,
+    cfg: OptCfg,
+    loops: Vec<OptCfgLoop>,
+    vidx: OptSmValIndex,
+    len_val: u64,
+    use_bi: u64,
+) -> Option<i32> {
+    let linst = vidx.val_def_inst.lookup(len_val) ?? return .None
+    let arr_val = match linst {
+        .ArrayLen { arr, tv, .. } if opt_sm_is_i32_proven(tv) => arr,
+        _ => return .None,
+    }
+    let ainst = vidx.val_def_inst.lookup(arr_val) ?? return .None
+    match ainst {
+        .ArrayNew { tier: .RequestArena | .Stack, .. } => {},
+        _ => return .None,
+    }
+    let arr_def_bi = vidx.val_def_bb.lookup(arr_val) ?? return .None
+    if !opt_cfg_dom_has(cfg, use_bi, arr_def_bi) { return .None }
+    let push_count: i64 = 0
+    for bi in 0..f.blocks.len() {
+        let b = f.blocks[bi]
+        for inst in b.insts {
+            match inst {
+                .ArrayPush { arr, val, .. } => {
+                    if val == arr_val { return .None }
+                    if arr == arr_val {
+                        if !opt_cfg_dom_has(cfg, use_bi, bi) { return .None }
+                        for lp in loops {
+                            if lp.body_set.contains(bi) { return .None }
+                        }
+                        push_count += 1
+                    }
+                },
+                .ArrayGet { arr, idx, .. } => {
+                    if idx == arr_val { return .None }
+                    let _ = arr
+                },
+                .ArraySet { arr, idx, val } => {
+                    if idx == arr_val || val == arr_val { return .None }
+                    let _ = arr
+                },
+                .ArrayLen { arr, .. } => {
+                    let _ = arr
+                },
+                _ => {
+                    let uses: Vec<u64> = []
+                    ssa_inst_uses(inst, mut uses)
+                    for u in uses {
+                        if u == arr_val { return .None }
+                    }
+                },
+            }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(b.term, mut tuses)
+        for u in tuses {
+            if u == arr_val { return .None }
+        }
+    }
+    if push_count >= 0 && push_count <= OPT_SM_NESTED_MAX_TRIPS {
+        .Some(push_count.to_i32())
+    } else {
+        .None
+    }
 }
 
 /// Verify that the induced subgraph of `outer.body_set` contains no cycle
@@ -650,7 +757,9 @@ priv fn opt_sm_try_case_a(
     vidx: OptSmValIndex,
     hdr: OptSmHeaderInfo,
     outside_preds: Vec<u64>,
+    is_innermost: bool,
     mut elided_trips_by_outer: Map<u64, i64>,
+    mut elided_cost_by_header: Map<u64, i64>,
     mut stats: OptLoopStripMineStats,
 ) -> bool {
     let lp = loops[loop_idx]
@@ -667,17 +776,28 @@ priv fn opt_sm_try_case_a(
     }
     let iv_val: u64 = 0u64
     let limit_i32: i32 = 0
-    if opt_sm_find_param_idx(f.blocks[h_idx].params, hdr.cmp_lhs) is .Some(_)
-        && vidx.const_i32s.lookup(hdr.cmp_rhs) is .Some(lim)
-    {
-        iv_val = hdr.cmp_lhs
-        limit_i32 = lim
-    } else if opt_sm_find_param_idx(f.blocks[h_idx].params, hdr.cmp_rhs) is .Some(_)
-        && vidx.const_i32s.lookup(hdr.cmp_lhs) is .Some(lim)
-    {
-        iv_val = hdr.cmp_rhs
-        limit_i32 = lim
-        eff_op = opt_sm_flip_cmp(eff_op) ?? return false
+    if opt_sm_find_param_idx(f.blocks[h_idx].params, hdr.cmp_lhs) is .Some(_) {
+        if vidx.const_i32s.lookup(hdr.cmp_rhs) is .Some(lim) {
+            iv_val = hdr.cmp_lhs
+            limit_i32 = lim
+        } else if opt_sm_static_arr_len(f, cfg, loops, vidx, hdr.cmp_rhs, h_idx) is .Some(lim) {
+            iv_val = hdr.cmp_lhs
+            limit_i32 = lim
+        } else {
+            return false
+        }
+    } else if opt_sm_find_param_idx(f.blocks[h_idx].params, hdr.cmp_rhs) is .Some(_) {
+        if vidx.const_i32s.lookup(hdr.cmp_lhs) is .Some(lim) {
+            iv_val = hdr.cmp_rhs
+            limit_i32 = lim
+            eff_op = opt_sm_flip_cmp(eff_op) ?? return false
+        } else if opt_sm_static_arr_len(f, cfg, loops, vidx, hdr.cmp_lhs, h_idx) is .Some(lim) {
+            iv_val = hdr.cmp_rhs
+            limit_i32 = lim
+            eff_op = opt_sm_flip_cmp(eff_op) ?? return false
+        } else {
+            return false
+        }
     } else {
         return false
     }
@@ -724,11 +844,18 @@ priv fn opt_sm_try_case_a(
     }
     let step_i64 = step_opt ?? return false
     let trips = opt_sm_check_bounded_trip(start_i32.to_i64(), limit_i32.to_i64(), step_i64, eff_op) ?? return false
+    if !is_innermost && trips > OPT_SM_NESTED_MAX_TRIPS { return false }
+    let child_cost = elided_trips_by_outer.lookup(h_id) ?? 0
+    let self_cost = opt_sm_nested_self_cost(trips, child_cost) ?? return false
 
-    let skip_outer_opt = opt_sm_find_checked_immediate_enclosing(f, cfg, loops, loop_idx, elided_trips_by_outer, trips)
+    let skip_outer_opt = opt_sm_find_checked_immediate_enclosing(f, cfg, loops, loop_idx, elided_trips_by_outer, self_cost)
     if skip_outer_opt is .Some(outer_h_id) {
         let prev = elided_trips_by_outer.lookup(outer_h_id) ?? 0
-        elided_trips_by_outer.insert(outer_h_id, prev + trips)
+        elided_trips_by_outer.insert(outer_h_id, prev + self_cost)
+    } else if !is_innermost {
+        // Non-innermost bounded loops are elided only when strictly nested inside a
+        // checked enclosing loop whose worst-case budget remains <= 2048.
+        return false
     } else {
         if outside_preds.len() == 1u64
             && cfg.norm_succs[outside_preds[0]].len() == 1u64
@@ -775,6 +902,7 @@ priv fn opt_sm_try_case_a(
         }
     }
     f.blocks[h_idx].insts = move new_insts
+    elided_cost_by_header.insert(h_id, self_cost)
     stats.loops_bounded_elided += 1u64
     stats.checks_eliminated_from_inner += removed
     true
@@ -1045,6 +1173,7 @@ priv fn opt_sm_func(mut f: SsaFunc, mut stats: OptLoopStripMineStats) {
     if f.blocks.is_empty() { return }
     let processed_headers: Set<u64> = Set.new()
     let elided_trips_by_outer: Map<u64, i64> = Map.new()
+    let elided_cost_by_header: Map<u64, i64> = Map.new()
     let max_iters = f.blocks.len() + 1u64
     let iter: u64 = 0u64
     while iter < max_iters {
@@ -1053,20 +1182,39 @@ priv fn opt_sm_func(mut f: SsaFunc, mut stats: OptLoopStripMineStats) {
         let loops = opt_cfg_find_natural_loops(cfg)
         if loops.is_empty() { return }
         let vidx = opt_sm_index_func(f)
-        let changed = for li in 0..loops.len() {
+        // Sort loop indices by body size ascending so innermost loops are processed
+        // before their enclosing loops (enabling bottom-up nested bounded elision).
+        let order: Vec<u64> = []
+        for oi in 0..loops.len() { order.push(oi) }
+        for a in 0..order.len() {
+            let b = a + 1u64
+            while b < order.len() {
+                if loops[order[b]].body_set.len() < loops[order[a]].body_set.len() {
+                    let tmp = order[a]
+                    order[a] = order[b]
+                    order[b] = tmp
+                }
+                b += 1u64
+            }
+        }
+        let changed = for li in order {
             let lp = loops[li]
             let h_idx = lp.header_idx
             let h_id = f.blocks[h_idx].id
             if processed_headers.contains(h_id) { continue }
+
+            let is_innermost = opt_sm_loop_is_innermost(loops, li)
+            if !is_innermost && !opt_sm_loop_nested_all_elided(f, loops, li, elided_cost_by_header) {
+                processed_headers.insert(h_id)
+                stats.loops_checked += 1u64
+                stats.skipped_nested += 1u64
+                continue
+            }
             processed_headers.insert(h_id)
 
             stats.loops_checked += 1u64
             if h_idx == 0u64 || !lp.has_outside_entry || !lp.is_reducible || lp.latches.len() != 1u64 {
                 stats.skipped_shape += 1u64
-                continue
-            }
-            if !opt_sm_loop_is_innermost(loops, li) {
-                stats.skipped_nested += 1u64
                 continue
             }
             if !opt_sm_block_has_check(f.blocks[h_idx]) {
@@ -1116,15 +1264,19 @@ priv fn opt_sm_func(mut f: SsaFunc, mut stats: OptLoopStripMineStats) {
                 continue
             }
 
-            // Try Case A (small statically bounded inner loop <= 2048 trips).
-            if opt_sm_try_case_a(mut f, cfg, loops, li, vidx, hdr, outside_preds, mut elided_trips_by_outer, mut stats) {
+            // Try Case A (small statically bounded loop: <= 64 if nested, <= 2048 if innermost).
+            if opt_sm_try_case_a(mut f, cfg, loops, li, vidx, hdr, outside_preds, is_innermost, mut elided_trips_by_outer, mut elided_cost_by_header, mut stats) {
                 break true
             }
-            // Try Case B (general counted loop -> 2-level strip-mined chunk loop).
-            if opt_sm_try_case_b(mut f, cfg, lp, vidx, hdr, outside_preds, mut stats) {
-                break true
+            // Try Case B only for innermost loops (general counted loop -> 2-level strip-mined chunk loop).
+            if is_innermost {
+                if opt_sm_try_case_b(mut f, cfg, lp, vidx, hdr, outside_preds, mut stats) {
+                    break true
+                }
+                stats.skipped_iv += 1u64
+            } else {
+                stats.skipped_nested += 1u64
             }
-            stats.skipped_iv += 1u64
         } else {
             false
         }
