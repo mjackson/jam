@@ -165,9 +165,14 @@ pub struct OptJsonParseDesc {
 //   -0x10000001 .. -0x20000000  : direct HTML-escaper sink on value (`escapeHtml(x)`)
 //   -0x20000001 .. -0x30000000  : direct HTML-escaper sink on String(x) (`escapeHtml(String(x))`)
 //   -0x30000001 .. -0x40000000  : recursive StrBuilder-sink shadow call (`fn__sb(..., sb_ptr)`)
+//   -0x40000001 .. -0x40000003  : unboxed `{ ptr, i64 }` UTF-8/ASCII string helpers
 pub const CODEC_TAG_HTML_ESC_STR: i32 = -0x10000001
 pub const CODEC_TAG_HTML_ESC_ANY: i32 = -0x20000001
 pub const CODEC_TAG_SB_SINK_CALL: i32 = -0x30000001
+pub const CODEC_TAG_STR_IS_ASCII: i32 = -0x40000001
+pub const CODEC_TAG_STR_LEN: i32 = -0x40000002
+pub const CODEC_TAG_STR_CHAR_CODE_AT: i32 = -0x40000003
+pub const CODEC_TAG_STR_CHAR_CODE_AT_I32: i32 = -0x40000004
 
 pub struct OptSbSinkFunc {
     pub id: u32
@@ -1979,6 +1984,275 @@ priv fn c_ja_join_field_kind(cur: u8, next: u8) -> u8 {
     4u8
 }
 
+priv fn c_ja_collect_str_uses_unboxed_ok(
+    f: SsaFunc,
+    strings: [str],
+    def_inst: Map<u64, SsaInst>,
+    v: u64,
+    str_len_id: Option<u32>,
+    str_cc_id: Option<u32>,
+    mut aliases: Set<u64>,
+    depth: u32,
+) -> (bool, bool) {
+    // Returns (all_uses_safe_for_unboxed, has_len_or_cc_use).
+    if depth > 4u32 { return (false, false) }
+    let has_str_op = false
+    for b in f.blocks {
+        for inst in b.insts {
+            let uses: Vec<u64> = []
+            ssa_inst_uses(inst, mut uses)
+            let hit = false
+            for u in uses { if u == v { hit = true; break } }
+            if !hit { continue }
+            match inst {
+                .IntrinsicCall { intrinsic_id, args, .. } => {
+                    if intrinsic_id == SSA_INTR_JSON_STRINGIFY_SHAPE && args.len() == 2u64 && args[1] == v {
+                        let is_neg_parse = if def_inst.lookup(args[0]) is .Some(.ConstI32 { val, .. }) {
+                            val < 0 && val > CODEC_TAG_HTML_ESC_STR
+                        } else { false }
+                        if !is_neg_parse { return (false, false) }
+                        continue // schema JSON.parse input accepts { ptr, i64 } directly
+                    }
+                    if str_len_id is .Some(lid) && intrinsic_id == lid && args.len() == 1u64 && args[0] == v {
+                        has_str_op = true
+                        continue
+                    }
+                    if str_cc_id is .Some(cid) && intrinsic_id == cid && args.len() == 2u64 && args[0] == v && args[1] != v {
+                        has_str_op = true
+                        continue
+                    }
+                    return (false, false)
+                },
+                .Narrow { dst, src, tv, .. } if src == v && tv.ty == .Str => {
+                    aliases.insert(dst)
+                    let (sub_ok, sub_op) = c_ja_collect_str_uses_unboxed_ok(
+                        f, strings, def_inst, dst, str_len_id, str_cc_id, mut aliases, depth + 1u32,
+                    )
+                    if !sub_ok { return (false, false) }
+                    if sub_op { has_str_op = true }
+                },
+                .TypeGuard { src, kind: .IsStr, .. } if src == v => { continue },
+                .IcGet { obj, name_id, .. } if obj == v && name_id < strings.len() && strings[name_id] == "length" => {
+                    has_str_op = true
+                    continue
+                },
+                .IcCallMethod { recv, name_id, args, .. } if recv == v && args.len() == 1u64
+                    && args[0] != v
+                    && name_id < strings.len() && strings[name_id] == "charCodeAt" => {
+                    has_str_op = true
+                    continue
+                },
+                _ => return (false, false),
+            }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(b.term, mut tuses)
+        for u in tuses { if u == v { return (false, false) } }
+    }
+    (true, has_str_op)
+}
+
+priv fn c_ja_all_uses_to_int32(f: SsaFunc, v: u64) -> bool {
+    let saw_use = false
+    for b in f.blocks {
+        for inst in b.insts {
+            let uses: Vec<u64> = []
+            ssa_inst_uses(inst, mut uses)
+            let hit = false
+            for u in uses { if u == v { hit = true; break } }
+            if !hit { continue }
+            saw_use = true
+            match inst {
+                .BinOp { op, .. } => {
+                    match op {
+                        .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr => {},
+                        _ => return false,
+                    }
+                },
+                _ => return false,
+            }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(b.term, mut tuses)
+        for u in tuses { if u == v { return false } }
+    }
+    saw_use
+}
+
+priv fn c_ja_rewrite_unboxed_str_uses(
+    mut f: SsaFunc,
+    strings: [str],
+    merged_val: u64,
+    mbi: u64,
+    aliases: Set<u64>,
+    str_len_id: Option<u32>,
+    str_cc_id: Option<u32>,
+) {
+    // Also ensure no charCodeAt index argument aliases `merged_val` or any alias.
+    let all_str: Set<u64> = Set.new()
+    all_str.insert(merged_val)
+    for a in aliases.items_view() { all_str.insert(a) }
+    for bi in 0..f.blocks.len() {
+        for inst in f.blocks[bi].insts {
+            if inst is .IcCallMethod { recv, name_id, args, .. }
+                && all_str.contains(recv) && args.len() == 1u64
+                && name_id < strings.len() && strings[name_id] == "charCodeAt"
+                && all_str.contains(args[0])
+            {
+                return
+            }
+            if str_cc_id is .Some(cid) && inst is .IntrinsicCall { intrinsic_id, args, .. }
+                && intrinsic_id == cid && args.len() == 2u64
+                && all_str.contains(args[0]) && all_str.contains(args[1])
+            {
+                return
+            }
+        }
+    }
+    // Emit `ascii_v = intr.regex_test_static(CODEC_TAG_STR_IS_ASCII, merged_val)` at top of `mbi`
+    // (`SSA_INTR_REGEX_TEST_STATIC` is excluded from `handle_scope` mark/release inside loops).
+    let tag_asc = ssa_alloc_val(mut f)
+    let ascii_v = ssa_alloc_val(mut f)
+    let m_insts: Vec<SsaInst> = [
+        .ConstI32 { dst: tag_asc, val: CODEC_TAG_STR_IS_ASCII },
+        .IntrinsicCall {
+            dst: ascii_v,
+            intrinsic_id: SSA_INTR_REGEX_TEST_STATIC,
+            args: [tag_asc, merged_val],
+            tv: SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed },
+        },
+    ]
+    for inst in f.blocks[mbi].insts {
+        m_insts.push(inst.clone())
+    }
+    f.blocks[mbi].insts = move m_insts
+
+    let str_len_dsts: Set<u64> = Set.new()
+    for bi in 0..f.blocks.len() {
+        let changed = false
+        let next_insts: Vec<SsaInst> = []
+        for inst in f.blocks[bi].insts {
+            match inst {
+                .Narrow { dst, src, guard, tv } if all_str.contains(src) && aliases.contains(dst) && tv.ty == .Str => {
+                    next_insts.push(.Narrow {
+                        dst,
+                        src,
+                        guard,
+                        tv: SsaTypedVal { ty: .Str, prov: .Proven, rc: .Unboxed },
+                    })
+                    changed = true
+                },
+                .IcGet { dst, obj, name_id, .. }
+                    if all_str.contains(obj) && name_id < strings.len() && strings[name_id] == "length" => {
+                    let tid = ssa_alloc_val(mut f)
+                    str_len_dsts.insert(dst)
+                    next_insts.push(.ConstI32 { dst: tid, val: CODEC_TAG_STR_LEN })
+                    next_insts.push(.IntrinsicCall {
+                        dst,
+                        intrinsic_id: SSA_INTR_REGEX_TEST_STATIC,
+                        args: [tid, obj, ascii_v],
+                        tv: SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed },
+                    })
+                    changed = true
+                },
+                .IntrinsicCall { dst, intrinsic_id, args, .. }
+                    if str_len_id is .Some(lid) && intrinsic_id == lid && args.len() == 1u64 && all_str.contains(args[0]) => {
+                    let tid = ssa_alloc_val(mut f)
+                    str_len_dsts.insert(dst)
+                    next_insts.push(.ConstI32 { dst: tid, val: CODEC_TAG_STR_LEN })
+                    next_insts.push(.IntrinsicCall {
+                        dst,
+                        intrinsic_id: SSA_INTR_REGEX_TEST_STATIC,
+                        args: [tid, args[0], ascii_v],
+                        tv: SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed },
+                    })
+                    changed = true
+                },
+                .IcCallMethod { dst, recv, name_id, args, tv, .. }
+                    if all_str.contains(recv) && args.len() == 1u64
+                    && name_id < strings.len() && strings[name_id] == "charCodeAt" => {
+                    let only_i32 = c_ja_all_uses_to_int32(f, dst)
+                    let tid = ssa_alloc_val(mut f)
+                    next_insts.push(.ConstI32 {
+                        dst: tid,
+                        val: if only_i32 { CODEC_TAG_STR_CHAR_CODE_AT_I32 } else { CODEC_TAG_STR_CHAR_CODE_AT },
+                    })
+                    next_insts.push(.IntrinsicCall {
+                        dst,
+                        intrinsic_id: SSA_INTR_REGEX_TEST_STATIC,
+                        args: [tid, recv, args[0], ascii_v],
+                        tv: if only_i32 { SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed } } else { tv },
+                    })
+                    changed = true
+                },
+                .IntrinsicCall { dst, intrinsic_id, args, tv }
+                    if str_cc_id is .Some(cid) && intrinsic_id == cid && args.len() == 2u64 && all_str.contains(args[0]) => {
+                    let only_i32 = c_ja_all_uses_to_int32(f, dst)
+                    let tid = ssa_alloc_val(mut f)
+                    next_insts.push(.ConstI32 {
+                        dst: tid,
+                        val: if only_i32 { CODEC_TAG_STR_CHAR_CODE_AT_I32 } else { CODEC_TAG_STR_CHAR_CODE_AT },
+                    })
+                    next_insts.push(.IntrinsicCall {
+                        dst,
+                        intrinsic_id: SSA_INTR_REGEX_TEST_STATIC,
+                        args: [tid, args[0], args[1], ascii_v],
+                        tv: if only_i32 { SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed } } else { tv },
+                    })
+                    changed = true
+                },
+                _ => next_insts.push(inst.clone()),
+            }
+        }
+        if changed {
+            f.blocks[bi].insts = move next_insts
+        }
+    }
+    // Promote any block param whose incoming edges are ALL `CODEC_TAG_STR_LEN` defs to `i32.P.U`
+    // so `opt/unbox` narrows loop counters (`i < s.length`) directly to `i32`.
+    if !str_len_dsts.is_empty() {
+        for bi in 0..f.blocks.len() {
+            let b_id = f.blocks[bi].id
+            for pi in 0..f.blocks[bi].params.len() {
+                let all_len = true
+                let n_in: u64 = 0u64
+                for pb in f.blocks {
+                    match pb.term {
+                        .Br { target, args } if target == b_id => {
+                            n_in += 1u64
+                            if pi >= args.len() || !str_len_dsts.contains(args[pi]) { all_len = false }
+                        },
+                        .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                            if then_bb == b_id {
+                                n_in += 1u64
+                                if pi >= then_args.len() || !str_len_dsts.contains(then_args[pi]) { all_len = false }
+                            }
+                            if else_bb == b_id {
+                                n_in += 1u64
+                                if pi >= else_args.len() || !str_len_dsts.contains(else_args[pi]) { all_len = false }
+                            }
+                        },
+                        .Switch { cases, default_bb, .. } => {
+                            if default_bb == b_id { all_len = false }
+                            for sc in cases { if sc.target == b_id { all_len = false } }
+                        },
+                        .Invoke { normal_bb, unwind_bb, .. } => {
+                            if normal_bb == b_id || unwind_bb == b_id { all_len = false }
+                        },
+                        _ => {},
+                    }
+                    if !all_len { break }
+                }
+                if all_len && n_in > 0u64 {
+                    f.blocks[bi].params[pi].ty = .I32
+                    f.blocks[bi].params[pi].prov = .Proven
+                    f.blocks[bi].params[pi].rc = .Unboxed
+                }
+            }
+        }
+    }
+}
+
 priv fn c_ja_collect_str_uses_safe(
     f: SsaFunc,
     strings: [str],
@@ -2686,47 +2960,51 @@ priv fn c_ja_try_promote_root(
         f.blocks[fbi].term = .Unreachable
 
         let merged_val = f.blocks[mbi].params[0].val
-        let only_parse_use = true
-        for u_bi in 0..f.blocks.len() {
-            for u_inst in f.blocks[u_bi].insts {
-                let uses: Vec<u64> = []
-                ssa_inst_uses(u_inst, mut uses)
-                let hits = false
-                for u in uses { if u == merged_val { hits = true; break } }
-                if !hits { continue }
-                match u_inst {
-                    .IntrinsicCall { intrinsic_id, args, .. }
-                        if intrinsic_id == SSA_INTR_JSON_STRINGIFY_SHAPE && args.len() == 2u64 && args[1] == merged_val => {
-                        // Must be a schema JSON.parse op (negative ConstI32 descriptor id), NOT stringify.
-                        let is_neg_parse = if def_inst.lookup(args[0]) is .Some(.ConstI32 { val, .. }) {
-                            val < 0
-                        } else { false }
-                        if !is_neg_parse { only_parse_use = false; break }
-                    },
-                    _ => { only_parse_use = false; break },
+        let aliases: Set<u64> = Set.new()
+        let (unboxed_ok, has_str_op) = c_ja_collect_str_uses_unboxed_ok(
+            f, m.strings, def_inst, merged_val, str_len_id, str_cc_id, mut aliases, 0u32,
+        )
+        if unboxed_ok {
+            // Double-check no charCodeAt index aliases `merged_val` or its aliases before switching to `Str.P.U`.
+            let self_idx_conflict = false
+            if has_str_op {
+                for u_bi in 0..f.blocks.len() {
+                    for u_inst in f.blocks[u_bi].insts {
+                        if u_inst is .IcCallMethod { recv, name_id, args, .. }
+                            && (recv == merged_val || aliases.contains(recv))
+                            && args.len() == 1u64
+                            && name_id < m.strings.len() && m.strings[name_id] == "charCodeAt"
+                            && (args[0] == merged_val || aliases.contains(args[0]))
+                        {
+                            self_idx_conflict = true; break
+                        }
+                    }
+                    if self_idx_conflict { break }
                 }
             }
-            if !only_parse_use { break }
-            let tuses: Vec<u64> = []
-            ssa_term_uses(f.blocks[u_bi].term, mut tuses)
-            for u in tuses { if u == merged_val { only_parse_use = false; break } }
-            if !only_parse_use { break }
-        }
-        if only_parse_use {
-            f.blocks[mbi].params[0].ty = .Str
-            f.blocks[mbi].params[0].prov = .Proven
-            f.blocks[mbi].params[0].rc = .Unboxed
-            for pi in 0..f.blocks[pbi].insts.len() {
-                if f.blocks[pbi].insts[pi] is .IntrinsicCall { dst, intrinsic_id, args, .. }
-                    && dst == fast_dst && intrinsic_id == SSA_INTR_JSON_STRINGIFY_SHAPE
-                {
-                    f.blocks[pbi].insts[pi] = .IntrinsicCall {
-                        dst,
-                        intrinsic_id,
-                        args: args.clone(),
-                        tv: SsaTypedVal { ty: .Str, prov: .Proven, rc: .Unboxed },
+            if !self_idx_conflict {
+                f.blocks[mbi].params[0].ty = .Str
+                f.blocks[mbi].params[0].prov = .Proven
+                f.blocks[mbi].params[0].rc = .Unboxed
+                for pi in 0..f.blocks[pbi].insts.len() {
+                    if f.blocks[pbi].insts[pi] is .IntrinsicCall { dst, intrinsic_id, args, .. }
+                        && dst == fast_dst && intrinsic_id == SSA_INTR_JSON_STRINGIFY_SHAPE
+                    {
+                        f.blocks[pbi].insts[pi] = .IntrinsicCall {
+                            dst,
+                            intrinsic_id,
+                            args: args.clone(),
+                            tv: SsaTypedVal { ty: .Str, prov: .Proven, rc: .Unboxed },
+                        }
                     }
                 }
+                if has_str_op {
+                    c_ja_rewrite_unboxed_str_uses(mut f, m.strings, merged_val, mbi, aliases, str_len_id, str_cc_id)
+                }
+            } else if c_ja_collect_str_uses_safe(f, m.strings, merged_val, str_len_id, str_cc_id, 0u32) {
+                f.blocks[mbi].params[0].ty = .Str
+                f.blocks[mbi].params[0].prov = .Proven
+                f.blocks[mbi].params[0].rc = .Owned
             }
         } else if c_ja_collect_str_uses_safe(f, m.strings, merged_val, str_len_id, str_cc_id, 0u32) {
             f.blocks[mbi].params[0].ty = .Str
@@ -6681,6 +6959,51 @@ priv fn c_codecs_wire_sb_sinks(mut out: SsaModule, mut plan: OptCodecsPlan) {
     if !plan.sb_sink_fns.is_empty() {
         plan.sb_sink_strings = out.strings.clone()
         plan.sb_sink_shapes = out.shapes.clone()
+        // Also route non-self `CallDirect` callers of qualified sink functions (e.g. root SSR calls)
+        // directly to `@__jam_sb_sink_<id>` so they benefit from virtual `Object.keys` and HTML fusion.
+        let sink_map: Map<u64, (u32, u64)> = Map.new()
+        for s in plan.sb_sink_fns {
+            sink_map.insert(s.fn_id, (s.id, s.orig_func.param_count))
+        }
+        for fi in 0u64..out.functions.len() {
+            let fid = out.functions[fi].id
+            if sink_map.lookup(fid).is_some() { continue }
+            let f = out.functions[fi].clone()
+            let nv = c_codecs_next_val(f)
+            let touched = false
+            for bi in 0u64..f.blocks.len() {
+                if f.blocks[bi].unwind_target is .Some(_) { continue }
+                let b_touched = false
+                let next_insts: Vec<SsaInst> = []
+                for inst in f.blocks[bi].insts {
+                    if inst is .CallDirect { dst, fn_id, args, tv } {
+                        if sink_map.lookup(fn_id) is .Some((sid, pc)) && args.len() == pc {
+                            let tid = nv; nv += 1u64
+                            next_insts.push(.ConstI32 { dst: tid, val: CODEC_TAG_SB_SINK_CALL - sid.to_i32() })
+                            let nargs: Vec<u64> = [tid]
+                            for a in args { nargs.push(a) }
+                            next_insts.push(.IntrinsicCall {
+                                dst,
+                                intrinsic_id: SSA_INTR_JSON_STRINGIFY_SHAPE,
+                                args: move nargs,
+                                tv,
+                            })
+                            b_touched = true
+                            touched = true
+                            continue
+                        }
+                    }
+                    next_insts.push(inst.clone())
+                }
+                if b_touched {
+                    f.blocks[bi].insts = move next_insts
+                }
+            }
+            if touched {
+                f.next_val = nv
+                out.functions[fi] = move f
+            }
+        }
     }
 }
 
