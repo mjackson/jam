@@ -1695,18 +1695,23 @@
       }
     }
   }
-  function tryLazyHeadersInit(initHeaders: any): void {
+  function clearLazyInitScratch(): void {
     _liLazy = false;
     _liCt = null;
     _liPairs = null;
     _liKeys = null;
+  }
+  function tryLazyHeadersInit(initHeaders: any): void {
+    clearLazyInitScratch();
     if (initHeaders === undefined) { _liLazy = true; return; }
     if (initHeaders === null || (typeof initHeaders !== "object" && typeof initHeaders !== "function")) {
       return;
     }
     const srcSt = _wmGet(_hdrState, initHeaders);
     if (srcSt !== undefined) {
-      if (initHeaders[_symIterator] !== _hdrProtoEntries) return;
+      const iterFn = initHeaders[_symIterator];
+      clearLazyInitScratch();
+      if (iterFn !== _hdrProtoEntries) return;
       if (srcSt.wireBuf !== undefined) ensureHdrItems(srcSt);
       const slen = srcSt.len;
       if (slen === 0) { _liLazy = true; return; }
@@ -1719,6 +1724,7 @@
         const pairs: any[] = [];
         let ct: string | null = null;
         let pi = 0;
+        let total = 2;
         for (let i = 0; i < slen; i++) {
           const it = srcSt.items[i];
           const nm = it.name;
@@ -1730,8 +1736,13 @@
             if (pairs[j] === nm) { dupIdx = j; break; }
           }
           if (dupIdx >= 0) {
-            _arrSet(pairs, dupIdx + 1, pairs[dupIdx + 1] + ", " + vl);
+            const combined = pairs[dupIdx + 1] + ", " + vl;
+            total += 2 + vl.length;
+            if (combined.length > 0xffff || total > 16384) return;
+            _arrSet(pairs, dupIdx + 1, combined);
           } else {
+            total += 4 + nm.length + vl.length;
+            if (nm.length > 0xffff || vl.length > 0xffff || total > 16384) return;
             _arrSet(pairs, pi++, nm);
             _arrSet(pairs, pi++, vl);
           }
@@ -1748,15 +1759,21 @@
     }
     if (typeof initHeaders === "object") {
       const proto = _getProtoOf(initHeaders);
+      clearLazyInitScratch();
       if (proto === _ObjectProto || proto === null) {
-        if (initHeaders[_symIterator] !== undefined) return;
+        const iterFn = initHeaders[_symIterator];
+        clearLazyInitScratch();
+        if (iterFn !== undefined) return;
         const ks = _reflectOwnKeys(initHeaders);
+        clearLazyInitScratch();
         const klen = ks.length;
         if (klen === 0) { _liLazy = true; _liKeys = ks; return; }
         if (klen === 1 && typeof ks[0] === "string") {
           const desc = _getOwnPropDesc(initHeaders, ks[0]);
+          clearLazyInitScratch();
           if (desc && desc.enumerable && !desc.get && !desc.set && asciiLower(ks[0]) === "content-type") {
             const valStr = normalizeHeaderValue(toByteString(desc.value, "Header value"));
+            clearLazyInitScratch();
             if (!isValidHeaderValue(valStr)) throw new _TypeError("Invalid header value.");
             _liLazy = true;
             _liCt = valStr;
@@ -1767,11 +1784,13 @@
           const pairs: any[] = [];
           let ct: string | null = null;
           let pi = 0;
+          let total = 2;
           let ok = true;
           for (let i = 0; i < klen; i++) {
             const k = ks[i];
             if (typeof k !== "string") { ok = false; break; }
             const desc = _getOwnPropDesc(initHeaders, k);
+            clearLazyInitScratch();
             if (!desc) { ok = false; break; }
             if (desc.get || desc.set) { ok = false; break; }
             if (!desc.enumerable) continue;
@@ -1788,12 +1807,18 @@
               if (pairs[j] === lower) { dupIdx = j; break; }
             }
             if (dupIdx >= 0) {
-              _arrSet(pairs, dupIdx + 1, pairs[dupIdx + 1] + ", " + valStr);
+              const combined = pairs[dupIdx + 1] + ", " + valStr;
+              total += 2 + valStr.length;
+              if (combined.length > 0xffff || total > 16384) { ok = false; break; }
+              _arrSet(pairs, dupIdx + 1, combined);
             } else {
+              total += 4 + lower.length + valStr.length;
+              if (lower.length > 0xffff || valStr.length > 0xffff || total > 16384) { ok = false; break; }
               _arrSet(pairs, pi++, lower);
               _arrSet(pairs, pi++, valStr);
             }
           }
+          clearLazyInitScratch();
           if (ok) {
             _liLazy = true;
             _liCt = ct;
@@ -1805,6 +1830,7 @@
             return;
           }
         }
+        clearLazyInitScratch();
         _liKeys = ks;
       }
     }
@@ -1843,13 +1869,18 @@
     let defaultCt: string | null = null;
     let lazyPairs: any[] | null = null;
     tryLazyHeadersInit(initHeaders);
-    if (_liLazy) {
-      defaultCt = _liCt;
-      lazyPairs = _liPairs;
+    const liLazy = _liLazy;
+    const liCt = _liCt;
+    const liPairs = _liPairs;
+    const liKeys = _liKeys;
+    clearLazyInitScratch();
+    if (liLazy) {
+      defaultCt = liCt;
+      lazyPairs = liPairs;
     } else {
       headers = createHeaders("response");
       headersSt = _wmGet(_hdrState, headers);
-      if (_liKeys !== null) hdrFillFromKeys(headersSt, initHeaders, _liKeys);
+      if (liKeys !== null) hdrFillFromKeys(headersSt, initHeaders, liKeys);
       else hdrFill(headersSt, initHeaders);
     }
     let bodyObj: any = null;
@@ -1864,7 +1895,9 @@
           if (defaultCt === null) {
             defaultCt = extracted.contentType;
             if (lazyPairs !== null) {
-              if (lazyPairs.length < 16 && isAsciiHeaderValue(defaultCt)) {
+              let lpTotal = 2 + 4 + 12 + defaultCt.length;
+              for (let i = 0; i < lazyPairs.length; i += 2) lpTotal += 4 + lazyPairs[i].length + lazyPairs[i + 1].length;
+              if (lazyPairs.length < 16 && isAsciiHeaderValue(defaultCt) && lpTotal <= 16384) {
                 const lpl = lazyPairs.length;
                 _arrSet(lazyPairs, lpl, "content-type");
                 _arrSet(lazyPairs, lpl + 1, defaultCt);
@@ -2053,13 +2086,20 @@
     let defaultCt: string | null = null;
     let lazyPairs: any[] | null = null;
     tryLazyHeadersInit(initHeaders);
-    if (_liLazy) {
-      defaultCt = _liCt;
-      lazyPairs = _liPairs;
+    const liLazy = _liLazy;
+    const liCt = _liCt;
+    const liPairs = _liPairs;
+    const liKeys = _liKeys;
+    clearLazyInitScratch();
+    if (liLazy) {
+      defaultCt = liCt;
+      lazyPairs = liPairs;
       if (defaultCt === null) {
         defaultCt = "application/json";
         if (lazyPairs !== null) {
-          if (lazyPairs.length < 16) {
+          let lpTotal = 2 + 4 + 12 + 16;
+          for (let i = 0; i < lazyPairs.length; i += 2) lpTotal += 4 + lazyPairs[i].length + lazyPairs[i + 1].length;
+          if (lazyPairs.length < 16 && lpTotal <= 16384) {
             const lpl = lazyPairs.length;
             _arrSet(lazyPairs, lpl, "content-type");
             _arrSet(lazyPairs, lpl + 1, "application/json");
@@ -2077,7 +2117,7 @@
     } else {
       headers = createHeaders("response");
       hs = _wmGet(_hdrState, headers);
-      if (_liKeys !== null) hdrFillFromKeys(hs, initHeaders, _liKeys);
+      if (liKeys !== null) hdrFillFromKeys(hs, initHeaders, liKeys);
       else hdrFill(hs, initHeaders);
       if (!hdrHasInternal(hs, "content-type")) {
         hdrAppendInternal(hs, "content-type", "application/json");

@@ -90,19 +90,48 @@ priv fn opt_hs_is_in_loop(
 priv fn opt_hs_is_outer_ptr(
     val_tv: Map<u64, SsaTypedVal>,
     val_def_bb: Map<u64, u64>,
+    arena_vals: Set<u64>,
     body_set: Set<u64>,
     v: u64,
 ) -> bool {
-    if val_tv.lookup(v) is .Some(tv) {
-        if !opt_hs_is_ptr_tv(tv) {
-            return false
-        }
-        if val_def_bb.lookup(v) is .Some(def_bi) {
-            return !body_set.contains(def_bi)
-        }
-        return true
+    let is_ptr = arena_vals.contains(v) || match val_tv.lookup(v) {
+        .Some(tv) => opt_hs_is_ptr_tv(tv),
+        .None => false,
     }
-    false
+    if !is_ptr {
+        return false
+    }
+    if val_def_bb.lookup(v) is .Some(def_bi) {
+        return !body_set.contains(def_bi)
+    }
+    true
+}
+
+priv fn opt_hs_insert_release_before_tail(mut insts: Vec<SsaInst>, rel_inst: SsaInst) {
+    // Keep nested releases strictly LIFO when multiple loops share a block exit:
+    // outer runs first (appends R_out); inner runs later (inserts R_in before R_out).
+    let pos = insts.len()
+    while pos > 0u64 {
+        let prev = insts[pos - 1u64]
+        if prev is .IntrinsicCall { intrinsic_id, .. } && intrinsic_id == SSA_INTR_HANDLE_RELEASE {
+            pos -= 1u64
+        } else {
+            break
+        }
+    }
+    if pos == insts.len() {
+        insts.push(rel_inst.clone())
+        return
+    }
+    let next: Vec<SsaInst> = []
+    for i in 0..pos {
+        next.push(insts[i].clone())
+    }
+    next.push(rel_inst.clone())
+    for i in pos..insts.len() {
+        next.push(insts[i].clone())
+    }
+    insts = move next
 }
 
 priv fn opt_hs_inst_may_alloc(inst: SsaInst) -> bool {
@@ -200,10 +229,12 @@ priv fn opt_hs_can_wrap_loop(
         }
     }
 
-    // Index all value types, defining blocks, and QJS-heap CellNew origins.
+    // Index all value types, defining blocks, QJS-heap origins, and arena/stack origins.
     let val_tv: Map<u64, SsaTypedVal> = Map.new()
     let val_def_bb: Map<u64, u64> = Map.new()
     let qjs_cells: Set<u64> = Set.new()
+    let qjs_arrays: Set<u64> = Set.new()
+    let arena_vals: Set<u64> = Set.new()
     for bi in 0..f.blocks.len() {
         let b = f.blocks[bi]
         for p in b.params {
@@ -211,8 +242,19 @@ priv fn opt_hs_can_wrap_loop(
             val_def_bb.insert(p.val, bi)
         }
         for inst in b.insts {
-            if inst is .CellNew { dst, tier, .. } && tier == .QuickJsHeap {
-                qjs_cells.insert(dst)
+            match inst {
+                .CellNew { dst, tier, .. } => {
+                    if tier == .QuickJsHeap { qjs_cells.insert(dst) } else { arena_vals.insert(dst) }
+                },
+                .ArrayNew { dst, tier, .. } => {
+                    if tier == .QuickJsHeap { qjs_arrays.insert(dst) } else { arena_vals.insert(dst) }
+                },
+                .NewAotObject { dst, tier, .. }
+                | .MakeClosure { dst, tier, .. }
+                | .MakeAsyncFrame { dst, tier, .. } => {
+                    if tier != .QuickJsHeap { arena_vals.insert(dst) }
+                },
+                _ => {},
             }
             if ssa_inst_def(inst) is .Some(d) {
                 val_tv.insert(d, ssa_inst_typed_val(inst))
@@ -246,10 +288,9 @@ priv fn opt_hs_can_wrap_loop(
                     return false
                 },
                 .CellSet { cell, val } => {
-                    let is_ptr_cell = if val_tv.lookup(cell) is .Some(ctv) {
-                        opt_hs_is_ptr_tv(ctv)
-                    } else {
-                        true
+                    let is_ptr_cell = arena_vals.contains(cell) || match val_tv.lookup(cell) {
+                        .Some(ctv) => opt_hs_is_ptr_tv(ctv),
+                        .None => true,
                     }
                     let known_qjs = qjs_cells.contains(cell)
                     if is_ptr_cell || (!known_qjs && !opt_hs_val_is_scalar(val_tv, val)) {
@@ -258,24 +299,105 @@ priv fn opt_hs_can_wrap_loop(
                     }
                 },
                 .FieldSet { obj, val, .. } => {
-                    if opt_hs_is_outer_ptr(val_tv, val_def_bb, lp.body_set, obj)
-                        && !opt_hs_val_is_scalar(val_tv, val)
-                    {
+                    let is_arena_obj = arena_vals.contains(obj) || match val_tv.lookup(obj) {
+                        .Some(otv) => opt_hs_is_ptr_tv(otv),
+                        .None => false,
+                    }
+                    if is_arena_obj && !opt_hs_val_is_scalar(val_tv, val) {
                         stats.skipped_effect += 1u64
                         return false
                     }
                 },
-                .ArraySet { arr, .. } | .ArrayPush { arr, .. } => {
-                    if !opt_hs_is_in_loop(val_def_bb, lp.body_set, arr) {
-                        if val_tv.lookup(arr) is .Some(atv) && opt_hs_is_nonprim_arena_array_tv(atv) {
+                .ArraySet { arr, val, .. } | .ArrayPush { arr, val, .. } => {
+                    if !qjs_arrays.contains(arr) && !opt_hs_val_is_scalar(val_tv, val) {
+                        stats.skipped_effect += 1u64
+                        return false
+                    }
+                },
+                .CallDirect { args, .. } => {
+                    for a in args {
+                        if opt_hs_is_outer_ptr(val_tv, val_def_bb, arena_vals, lp.body_set, a) {
                             stats.skipped_effect += 1u64
                             return false
                         }
                     }
                 },
-                .CallDirect { args, .. } => {
+                .CallIndirect { callee, this_val, args, .. } => {
+                    if opt_hs_is_outer_ptr(val_tv, val_def_bb, arena_vals, lp.body_set, callee)
+                        || opt_hs_is_outer_ptr(val_tv, val_def_bb, arena_vals, lp.body_set, this_val)
+                    {
+                        stats.skipped_effect += 1u64
+                        return false
+                    }
                     for a in args {
-                        if opt_hs_is_outer_ptr(val_tv, val_def_bb, lp.body_set, a) {
+                        if opt_hs_is_outer_ptr(val_tv, val_def_bb, arena_vals, lp.body_set, a) {
+                            stats.skipped_effect += 1u64
+                            return false
+                        }
+                    }
+                },
+                .Construct { ctor, args, .. } => {
+                    if opt_hs_is_outer_ptr(val_tv, val_def_bb, arena_vals, lp.body_set, ctor) {
+                        stats.skipped_effect += 1u64
+                        return false
+                    }
+                    for a in args {
+                        if opt_hs_is_outer_ptr(val_tv, val_def_bb, arena_vals, lp.body_set, a) {
+                            stats.skipped_effect += 1u64
+                            return false
+                        }
+                    }
+                },
+                .NewClass { super_ctor, .. } => {
+                    if super_ctor is .Some(sc) && opt_hs_is_outer_ptr(val_tv, val_def_bb, arena_vals, lp.body_set, sc) {
+                        stats.skipped_effect += 1u64
+                        return false
+                    }
+                },
+                .SuperCall { super_ctor, args, .. } => {
+                    if opt_hs_is_outer_ptr(val_tv, val_def_bb, arena_vals, lp.body_set, super_ctor) {
+                        stats.skipped_effect += 1u64
+                        return false
+                    }
+                    for a in args {
+                        if opt_hs_is_outer_ptr(val_tv, val_def_bb, arena_vals, lp.body_set, a) {
+                            stats.skipped_effect += 1u64
+                            return false
+                        }
+                    }
+                },
+                .IcCallMethod { recv, args, .. } => {
+                    if opt_hs_is_outer_ptr(val_tv, val_def_bb, arena_vals, lp.body_set, recv) {
+                        stats.skipped_effect += 1u64
+                        return false
+                    }
+                    for a in args {
+                        if opt_hs_is_outer_ptr(val_tv, val_def_bb, arena_vals, lp.body_set, a) {
+                            stats.skipped_effect += 1u64
+                            return false
+                        }
+                    }
+                },
+                .IcSet { obj, val, .. } => {
+                    if opt_hs_is_outer_ptr(val_tv, val_def_bb, arena_vals, lp.body_set, obj)
+                        || opt_hs_is_outer_ptr(val_tv, val_def_bb, arena_vals, lp.body_set, val)
+                    {
+                        stats.skipped_effect += 1u64
+                        return false
+                    }
+                },
+                .IcSetElem { obj, key, val, .. } => {
+                    if opt_hs_is_outer_ptr(val_tv, val_def_bb, arena_vals, lp.body_set, obj)
+                        || opt_hs_is_outer_ptr(val_tv, val_def_bb, arena_vals, lp.body_set, key)
+                        || opt_hs_is_outer_ptr(val_tv, val_def_bb, arena_vals, lp.body_set, val)
+                    {
+                        stats.skipped_effect += 1u64
+                        return false
+                    }
+                },
+                .MakeClosure { captures, .. } => {
+                    for c in captures {
+                        if opt_hs_is_outer_ptr(val_tv, val_def_bb, arena_vals, lp.body_set, c) {
                             stats.skipped_effect += 1u64
                             return false
                         }
@@ -283,20 +405,16 @@ priv fn opt_hs_can_wrap_loop(
                 },
                 .IntrinsicCall { intrinsic_id, args, .. } => {
                     if intrinsic_id == SSA_INTR_ARENA_FIELD_SET {
-                        if args.len() < 2u64
-                            || (!opt_hs_is_in_loop(val_def_bb, lp.body_set, args[0])
-                                && !opt_hs_val_is_scalar(val_tv, args[1]))
-                        {
+                        // Reject any non-scalar store into an arena struct even if `obj` was loaded in-loop.
+                        if args.len() < 2u64 || !opt_hs_val_is_scalar(val_tv, args[1]) {
                             stats.skipped_effect += 1u64
                             return false
                         }
-                    } else if intrinsic_id == SSA_INTR_ARENA_HEADERS_APPEND
-                        || intrinsic_id == SSA_INTR_ARENA_MAP_SET
-                        || intrinsic_id == SSA_INTR_ARENA_SET_ADD
-                        || intrinsic_id == SSA_INTR_ARENA_RESPONSE_COMMIT
+                    } else if (intrinsic_id >= 0x10032u32 && intrinsic_id <= 0x1004Au32)
+                        || (intrinsic_id >= 0x1004Fu32 && intrinsic_id <= 0x10051u32)
                     {
                         for a in args {
-                            if opt_hs_is_outer_ptr(val_tv, val_def_bb, lp.body_set, a) {
+                            if opt_hs_is_outer_ptr(val_tv, val_def_bb, arena_vals, lp.body_set, a) {
                                 stats.skipped_effect += 1u64
                                 return false
                             }
@@ -309,7 +427,7 @@ priv fn opt_hs_can_wrap_loop(
         if b.term is .Invoke { args, .. } {
             has_alloc = true
             for a in args {
-                if opt_hs_is_outer_ptr(val_tv, val_def_bb, lp.body_set, a) {
+                if opt_hs_is_outer_ptr(val_tv, val_def_bb, arena_vals, lp.body_set, a) {
                     stats.skipped_effect += 1u64
                     return false
                 }
@@ -403,9 +521,19 @@ priv fn opt_hs_can_wrap_loop(
                     }
                 }
             },
-            .Invoke { normal_bb, normal_args, .. } => {
+            .Invoke { normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
                 if normal_bb != header_id && cfg.bb_idx.lookup(normal_bb) is .Some(ti) && !lp.body_set.contains(ti) {
                     for a in normal_args {
+                        if val_def_bb.lookup(a) is .Some(def_bi) && lp.body_set.contains(def_bi) {
+                            if !opt_hs_val_is_scalar(val_tv, a) {
+                                stats.skipped_live_out += 1u64
+                                return false
+                            }
+                        }
+                    }
+                }
+                if unwind_bb != header_id && cfg.bb_idx.lookup(unwind_bb) is .Some(ti) && !lp.body_set.contains(ti) {
+                    for a in unwind_args {
                         if val_def_bb.lookup(a) is .Some(def_bi) && lp.body_set.contains(def_bi) {
                             if !opt_hs_val_is_scalar(val_tv, a) {
                                 stats.skipped_live_out += 1u64
@@ -451,7 +579,7 @@ priv fn opt_hs_wrap_loop(
             .Br { target, args } => {
                 if opt_hs_needs_release(cfg, lp, header_id, target) {
                     let rel_inst = opt_hs_make_release_inst(mut f, mark_val)
-                    f.blocks[bi].insts.push(rel_inst)
+                    opt_hs_insert_release_before_tail(mut f.blocks[bi].insts, rel_inst)
                     rel_count += 1u64
                 }
                 let _ = args
@@ -461,7 +589,7 @@ priv fn opt_hs_wrap_loop(
                 let e_rel = opt_hs_needs_release(cfg, lp, header_id, else_bb)
                 if t_rel && e_rel {
                     let rel_inst = opt_hs_make_release_inst(mut f, mark_val)
-                    f.blocks[bi].insts.push(rel_inst)
+                    opt_hs_insert_release_before_tail(mut f.blocks[bi].insts, rel_inst)
                     rel_count += 1u64
                 } else if t_rel {
                     let rel_id = opt_hs_split_edge(mut f, mark_val, then_bb, then_args)
@@ -496,7 +624,7 @@ priv fn opt_hs_wrap_loop(
                 if any_rel {
                     if all_rel {
                         let rel_inst = opt_hs_make_release_inst(mut f, mark_val)
-                        f.blocks[bi].insts.push(rel_inst)
+                        opt_hs_insert_release_before_tail(mut f.blocks[bi].insts, rel_inst)
                         rel_count += 1u64
                     } else {
                         let new_cases: Vec<SsaSwitchCase> = []
