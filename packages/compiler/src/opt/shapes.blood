@@ -6331,6 +6331,9 @@ priv fn opt_arena_cls_module_has_proto_hazard(m: SsaModule) -> bool {
         let obj_v: Set<u64> = Set.new()
         let refl_v: Set<u64> = Set.new()
         let sym_v: Set<u64> = Set.new()
+        let proto_read_v: Set<u64> = Set.new()
+        let ctor_read_v: Set<u64> = Set.new()
+        let is_init = opt_arena_cls_is_init_fn(m, f.id)
         for b in f.blocks {
             for inst in b.insts {
                 match inst {
@@ -6352,16 +6355,84 @@ priv fn opt_arena_cls_module_has_proto_hazard(m: SsaModule) -> bool {
                     },
                     .IcCallMethod { recv, name_id, .. } if name_id < m.strings.len() => {
                         let mn = m.strings[name_id]
-                        if obj_v.contains(recv) && mn == "setPrototypeOf" { return true }
-                        if refl_v.contains(recv) && (mn == "construct" || mn == "setPrototypeOf") { return true }
+                        if obj_v.contains(recv)
+                            && (mn == "setPrototypeOf" || mn == "getPrototypeOf" || mn == "defineProperties")
+                        {
+                            return true
+                        }
+                        if refl_v.contains(recv)
+                            && (mn == "construct" || mn == "setPrototypeOf" || mn == "defineProperty")
+                        {
+                            return true
+                        }
                     },
-                    .IcGet { obj, name_id, .. } if name_id < m.strings.len() => {
-                        if sym_v.contains(obj) && m.strings[name_id] == "species" { return true }
+                    .IcGet { dst, obj, name_id, .. } if name_id < m.strings.len() => {
+                        let pn = m.strings[name_id]
+                        if obj_v.contains(obj)
+                            && (pn == "setPrototypeOf" || pn == "getPrototypeOf" || pn == "defineProperties")
+                        {
+                            return true
+                        }
+                        if refl_v.contains(obj)
+                            && (pn == "construct" || pn == "setPrototypeOf" || pn == "defineProperty")
+                        {
+                            return true
+                        }
+                        if sym_v.contains(obj) && pn == "species" { return true }
+                        if pn == "__proto__" { return true }
+                        if pn == "constructor" { ctor_read_v.insert(dst) }
+                        if pn == "prototype" && !is_init { proto_read_v.insert(dst) }
                     },
                     .IcSet { name_id, .. } if name_id < m.strings.len() => {
-                        if m.strings[name_id] == "__proto__" { return true }
+                        let pn = m.strings[name_id]
+                        if pn == "__proto__" || pn == "prototype" { return true }
+                    },
+                    .DeleteProp { key, .. } => {
+                        if cstrs.lookup(key) is .Some(kn) && (kn == "__proto__" || kn == "prototype") {
+                            return true
+                        }
                     },
                     _ => {},
+                }
+            }
+        }
+        // Any `.constructor` read may only be used in `===`/`!==` comparisons,
+        // and any non-init `.prototype` read may only be passed to `Reflect.get`/`Reflect.set`
+        // (lowered `super.prop` / `super.method(...)`), never mutated or escaped.
+        if !ctor_read_v.is_empty() || !proto_read_v.is_empty() {
+            for b in f.blocks {
+                for inst in b.insts {
+                    match inst {
+                        .BinOp { op: .StrictEq | .StrictNe, lhs, rhs, .. } => {
+                            if proto_read_v.contains(lhs) || proto_read_v.contains(rhs) { return true }
+                        },
+                        .IcCallMethod { recv, name_id, args, .. }
+                            if refl_v.contains(recv) && name_id < m.strings.len()
+                                && (m.strings[name_id] == "get" || m.strings[name_id] == "set")
+                                && !args.is_empty() =>
+                        {
+                            for ai in 0u64..args.len() {
+                                if ctor_read_v.contains(args[ai]) { return true }
+                                if ai > 0u64 && proto_read_v.contains(args[ai]) { return true }
+                            }
+                        },
+                        .IcGet { dst, obj, .. } => {
+                            if ctor_read_v.contains(obj) || proto_read_v.contains(obj) { return true }
+                            let _ = dst
+                        },
+                        _ => {
+                            let uses: Vec<u64> = []
+                            ssa_inst_uses(inst, mut uses)
+                            for u in uses {
+                                if ctor_read_v.contains(u) || proto_read_v.contains(u) { return true }
+                            }
+                        },
+                    }
+                }
+                let tuses: Vec<u64> = []
+                ssa_term_uses(b.term, mut tuses)
+                for u in tuses {
+                    if ctor_read_v.contains(u) || proto_read_v.contains(u) { return true }
                 }
             }
         }
@@ -6468,12 +6539,16 @@ priv fn opt_arena_cls_check_ctor(
         match b.term {
             .Ret { .. } => {},
             .Invoke { .. } => return (false, false, 0u64, 0u64),
+            .CondBr { then_args, else_args, .. } => {
+                // Only `cond` may reference a `this`-derived guard; never escape `this` into block params.
+                for a in then_args { if this_vals.contains(a) { return (false, false, 0u64, 0u64) } }
+                for a in else_args { if this_vals.contains(a) { return (false, false, 0u64, 0u64) } }
+            },
             _ => {
                 let tuses: Vec<u64> = []
                 ssa_term_uses(b.term, mut tuses)
                 for u in tuses {
-                    if this_vals.contains(u) && !(b.term is .CondBr { .. }) {
-                        // Allow TypeGuard-derived truthy check in CondBr only; disallow leaking `this`.
+                    if this_vals.contains(u) {
                         return (false, false, 0u64, 0u64)
                     }
                 }
@@ -6947,7 +7022,10 @@ priv fn opt_shapes_rewrite_arena_classes(mut m: SsaModule) -> u64 {
                                     if undef_vals.contains(sc) {
                                         // Base class.
                                     } else if cls_vals[fi].lookup(sc) is .Some(pcidx) {
-                                        super_cls_map.insert(cidx, pcidx)
+                                        match super_cls_map.lookup(cidx) {
+                                            .Some(prev) if prev != pcidx => { classes[cidx].disqualified = true },
+                                            _ => { super_cls_map.insert(cidx, pcidx) },
+                                        }
                                     } else {
                                         classes[cidx].disqualified = true
                                     }
@@ -6964,7 +7042,10 @@ priv fn opt_shapes_rewrite_arena_classes(mut m: SsaModule) -> u64 {
                                 if undef_vals.contains(sc) {
                                     // Base class.
                                 } else if cls_vals[fi].lookup(sc) is .Some(pcidx) {
-                                    super_cls_map.insert(cidx, pcidx)
+                                    match super_cls_map.lookup(cidx) {
+                                        .Some(prev) if prev != pcidx => { classes[cidx].disqualified = true },
+                                        _ => { super_cls_map.insert(cidx, pcidx) },
+                                    }
                                 } else {
                                     classes[cidx].disqualified = true
                                 }
@@ -6998,8 +7079,13 @@ priv fn opt_shapes_rewrite_arena_classes(mut m: SsaModule) -> u64 {
                     .SuperCall { super_ctor, args, .. } => {
                         if ctor_fi_to_cls.lookup(fi) is .Some(cidx) {
                             if cls_vals[fi].lookup(super_ctor) is .Some(pcidx) {
-                                super_cls_map.insert(cidx, pcidx)
-                                classes[cidx].super_call_ok = true
+                                match super_cls_map.lookup(cidx) {
+                                    .Some(prev) if prev != pcidx => { classes[cidx].disqualified = true },
+                                    _ => {
+                                        super_cls_map.insert(cidx, pcidx)
+                                        classes[cidx].super_call_ok = true
+                                    },
+                                }
                             } else {
                                 classes[cidx].disqualified = true
                             }
@@ -7288,6 +7374,29 @@ priv fn opt_shapes_rewrite_arena_classes(mut m: SsaModule) -> u64 {
         for b in m.functions[fi].blocks {
             if b.id >= next_bb_id { next_bb_id = b.id + 1u64 }
         }
+        // Track fresh local `ArrayNew` values whose `"push"` own property is never mutated.
+        // Because `Array.prototype.push` is frozen at startup, single-use `callee = ic.get arr."push"`
+        // + `call.indirect callee(this=arr, val)` can always fold to `ic.call arr."push"(val)`,
+        // keeping `arr.push(arena_obj)` on the `@__jam_fast_method_push` `aarr:` fast path without
+        // materializing `arr` or `arena_obj`.
+        let fresh_arrs: Set<u64> = Set.new()
+        let dirty_arrs: Set<u64> = Set.new()
+        for b in m.functions[fi].blocks {
+            for inst in b.insts {
+                match inst {
+                    .ArrayNew { dst, .. } => { fresh_arrs.insert(dst) },
+                    .IcSet { obj, name_id, .. }
+                        if name_id < m.strings.len() && m.strings[name_id] == "push" =>
+                    {
+                        dirty_arrs.insert(obj)
+                    },
+                    .IcSetElem { obj, .. } | .DeleteProp { obj, .. } => {
+                        dirty_arrs.insert(obj)
+                    },
+                    _ => {},
+                }
+            }
+        }
         // Track non-object scalar value defs conservatively so we don't emit dead guards on strings/numbers.
         let scalar_vals: Set<u64> = Set.new()
         for b in m.functions[fi].blocks {
@@ -7314,38 +7423,46 @@ priv fn opt_shapes_rewrite_arena_classes(mut m: SsaModule) -> u64 {
                 continue
             }
             // Fold single-use `callee = ic.get #site recv."mname"` + `call.indirect callee(this=recv, args)`
-            // into `ic.call #site recv."mname"(args)` when intervening ops cannot mutate `recv`/prototype.
+            // into `ic.call #site recv."mname"(args)`:
+            //   (a) for closed-world class methods: only strictly pure, non-throwing, non-mutating ops between;
+            //   (b) for fresh unmutated `ArrayNew` `"push"` (1 arg): any intervening op that does not reference `arr`.
             let n_insts = m.functions[fi].blocks[bi].insts.len()
             let folded_any = false
             for ci in 0u64..n_insts {
                 let cinst = m.functions[fi].blocks[bi].insts[ci]
                 if cinst is .CallIndirect { dst, callee, this_val, args, tv } {
                     if !scalar_vals.contains(this_val) && (use_counts.lookup(callee) ?? 0u64) == 1u64 {
+                        let is_fresh_arr = fresh_arrs.contains(this_val) && !dirty_arrs.contains(this_val) && args.len() == 1u64
                         let gi_opt: Option<(u64, u32, u64)> = .None
                         let gi = ci
                         while gi > 0u64 {
                             gi -= 1u64
                             let ginst = m.functions[fi].blocks[bi].insts[gi]
                             if ginst is .IcGet { dst: gd, site_id, obj, name_id, .. } && gd == callee && obj == this_val {
-                                if name_id < m.strings.len() && method_cands.contains(m.strings[name_id]) {
-                                    gi_opt = .Some((gi, site_id, name_id))
+                                if name_id < m.strings.len() {
+                                    let gn = m.strings[name_id]
+                                    if (is_fresh_arr && gn == "push") || method_cands.contains(gn) {
+                                        gi_opt = .Some((gi, site_id, name_id))
+                                    }
                                 }
                                 break
                             }
-                            let safe_between = match ginst {
-                                .ConstI32 { .. } | .ConstF64 { .. } | .ConstBool { .. }
-                                | .ConstStr { .. } | .ConstNull { .. } | .ConstUndef { .. }
-                                | .LoadLocal { .. } | .CellGet { .. } | .ModuleGet { .. }
-                                | .BinOp { .. } | .UnaryOp { .. }
-                                | .IcGetElem { .. } | .Narrow { .. } | .RcDup { .. }
-                                | .BoxJsVal { .. } | .UnboxJsVal { .. }
-                                | .ArrayNew { .. } => true,
-                                .ArrayPush { arr, .. } => arr != this_val,
-                                .IntrinsicCall { intrinsic_id, .. } => {
-                                    intrinsic_id >= OPT_ARENA_CLS_NEW_BASE_INTR
-                                        && intrinsic_id <= OPT_ARENA_CLS_NEW_BASE_INTR + OPT_ARENA_CLS_NEW_MAX_SHAPE.to_u32()
-                                },
-                                _ => false,
+                            let safe_between = if is_fresh_arr {
+                                let uses: Vec<u64> = []
+                                ssa_inst_uses(ginst, mut uses)
+                                let touches_arr = for u in uses {
+                                    if u == this_val { break true }
+                                } else { false }
+                                !touches_arr
+                            } else {
+                                match ginst {
+                                    .ConstI32 { .. } | .ConstF64 { .. } | .ConstBool { .. }
+                                    | .ConstStr { .. } | .ConstNull { .. } | .ConstUndef { .. }
+                                    | .LoadLocal { .. } | .CellGet { .. } | .ModuleGet { .. }
+                                    | .Narrow { .. } | .RcDup { .. }
+                                    | .BoxJsVal { .. } | .UnboxJsVal { .. } => true,
+                                    _ => false,
+                                }
                             }
                             if !safe_between { break }
                         }
