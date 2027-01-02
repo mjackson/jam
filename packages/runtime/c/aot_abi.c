@@ -1194,7 +1194,7 @@ _Static_assert(sizeof(JamRequestCtx) == 608u && offsetof(JamRequestCtx, aot_tram
 _Static_assert(offsetof(JamRequestCtx, cached_shapes) == 560u && offsetof(JamRequestCtx, pgo_sites) == 568u && offsetof(JamRequestCtx, cached_shape_count) == 576u && offsetof(JamRequestCtx, pgo_site_count) == 580u && offsetof(JamRequestCtx, abi_v7_flags) == 584u && offsetof(JamRequestCtx, pad3) == 588u, "JamRequestCtx v7 field offset drift");
 _Static_assert(offsetof(JamRequestCtx, mod_cell_vals) == 592u && offsetof(JamRequestCtx, mod_cell_len) == 600u && offsetof(JamRequestCtx, in_module_init) == 604u, "JamRequestCtx v8 field offset drift");
 _Static_assert(sizeof(JamArenaCell) == 8u && offsetof(JamArenaCell, val) == 0u, "JamArenaCell layout drift");
-_Static_assert(sizeof(JamArenaClo) == 24u && offsetof(JamArenaClo, fn_ptr) == 0u && offsetof(JamArenaClo, fn_id) == 8u && offsetof(JamArenaClo, cap_count) == 12u && offsetof(JamArenaClo, qjs_mat) == 16u, "JamArenaClo layout drift");
+_Static_assert(sizeof(JamArenaClo) == 24u && offsetof(JamArenaClo, fn_ptr) == 0u && offsetof(JamArenaClo, cflags) == 8u && offsetof(JamArenaClo, cap_count) == 12u && offsetof(JamArenaClo, qjs_mat) == 16u, "JamArenaClo layout drift");
 _Static_assert(sizeof(JamArenaStr) == 16u && offsetof(JamArenaStr, byte_len) == 0u && offsetof(JamArenaStr, utf16_flags) == 4u && offsetof(JamArenaStr, qjs_mat) == 8u, "JamArenaStr layout drift");
 _Static_assert(sizeof(JamArenaArr) == 24u && offsetof(JamArenaArr, data) == 0u && offsetof(JamArenaArr, len) == 8u && offsetof(JamArenaArr, cap) == 12u && offsetof(JamArenaArr, qjs_mat) == 16u, "JamArenaArr layout drift");
 _Static_assert(sizeof(JamArenaPropKey) == 16u && offsetof(JamArenaPropKey, name_ptr) == 0u && offsetof(JamArenaPropKey, name_len) == 8u && offsetof(JamArenaPropKey, name_hash) == 12u, "JamArenaPropKey layout drift");
@@ -1217,5 +1217,5 @@ _Static_assert(sizeof(JamSchedEvent) == 56u, "JamSchedEvent size drift");
 _Static_assert(sizeof(JamFrameEntry) == 32u, "JamFrameEntry size drift");
 _Static_assert(sizeof(JamQjsThunkEntry) == 24u, "JamQjsThunkEntry size drift");
 _Static_assert(sizeof(JamWorkerDescriptor) == 104u && offsetof(JamWorkerDescriptor, ic_site_count) == 76u && offsetof(JamWorkerDescriptor, shape_table) == 80u && offsetof(JamWorkerDescriptor, shape_count) == 88u && offsetof(JamWorkerDescriptor, module_init_fn) == 96u, "JamWorkerDescriptor v5 drift");
-_Static_assert(offsetof(JamArena, cur) == 0u && offsetof(JamArena, end) == 8u && offsetof(JamArena, head) == 16u && offsetof(JamArena, current) == 24u, "JamArena layout drift");
+_Static_assert(offsetof(JamArena, cur) == 0u && offsetof(JamArena, end) == 8u && offsetof(JamArena, head) == 16u && offsetof(JamArena, current) == 24u && offsetof(JamArena, oom_hit) == 56u, "JamArena layout drift");
 _Static_assert(offsetof(JamArenaChunk, next) == 0u && offsetof(JamArenaChunk, capacity) == 8u && offsetof(JamArenaChunk, used) == 16u && offsetof(JamArenaChunk, data) == 32u, "JamArenaChunk layout drift");

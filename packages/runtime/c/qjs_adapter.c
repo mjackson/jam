@@ -410,14 +410,20 @@ static JSValue materialize_arena_val_rec(JamQjsContext *q, uint64_t handle, uint
         if (ensure_mat_handle_cap(q) != 0) return JS_UNDEFINED;
         /* Allocate closure shell with NULL (JS_UNDEFINED) caps, cache qjs_mat,
          * and pin in mat_handles BEFORE recursing on captures for cycle safety. */
-        JSValue fn = JS_AotClosureNewWithCaps(c, aot_closure_trampoline, cl->fn_ptr, cl->cap_count, NULL, 0);
+        JSValue fn = JS_AotClosureNewWithCaps(c, aot_closure_trampoline, cl->fn_ptr, cl->cap_count, NULL, (int)(cl->cflags & 0x3FFFFu));
         if (JS_IsException(fn)) { clear_exc(c); return JS_UNDEFINED; }
         cl->qjs_mat = (uint64_t)fn;
         track_materialized_jsval(q, fn);
         const uint64_t *raw_caps = (const uint64_t *)(cl + 1);
         for (uint32_t i = 0u; i < cl->cap_count; i++) {
-            JSValue cv = materialize_arena_val_rec(q, raw_caps[i], depth + 1u);
-            JS_AotClosureSetCap(c, fn, i, cv);
+            /* Preserve internal JamArenaCell capture boxes verbatim so live mutable
+             * closures invoked from QuickJS still read/write the shared cell. */
+            if ((uint32_t)(raw_caps[i] >> 48) == JAM_TAG_ARENA_CELL) {
+                JS_AotClosureSetCap(c, fn, i, (JSValue)raw_caps[i]);
+            } else {
+                JSValue cv = materialize_arena_val_rec(q, raw_caps[i], depth + 1u);
+                JS_AotClosureSetCap(c, fn, i, cv);
+            }
         }
         return fn;
     }
@@ -3243,19 +3249,24 @@ static void aot_capture_exc(JamRequestCtx *req) {
 }
 static uint64_t aot_ret(JamRequestCtx *req, JSValue v) { if (JS_IsException(v)) { aot_capture_exc(req); return (uint64_t)JS_UNDEFINED; } return track_jsval(req->qjs_ctx, v); }
 static inline JSAotIcSlot *aot_slot(JamRequestCtx *req, uint32_t id) { return (req->ic_table && id < req->ic_site_count) ? (JSAotIcSlot *)&req->ic_table[id] : NULL; }
-static JSValueConst *aot_san_argv(JamQjsContext *q, uint32_t argc, const uint64_t *argv, JSValue *stk, JSValue **hp) {
+static JSValueConst *aot_san_argv(JamQjsContext *q, uint32_t argc, const uint64_t *argv, JSValue *stk, JSValue **hp, int keep_cells) {
     *hp = NULL;
     if (!argc) return NULL;
     int bad = 0;
     for (uint32_t i = 0; i < argc; i++) {
-        if (argv[i] == JAM_DEOPT_SENTINEL || is_jam_arena_val(argv[i])) { bad = 1; break; }
+        if (argv[i] == JAM_DEOPT_SENTINEL ||
+            (is_jam_arena_val(argv[i]) && !(keep_cells && (uint32_t)(argv[i] >> 48) == JAM_TAG_ARENA_CELL))) {
+            bad = 1;
+            break;
+        }
     }
     if (!bad) return (JSValueConst *)(uintptr_t)argv;
     JSValue *o = argc <= 8u ? stk : (*hp = (JSValue *)malloc((size_t)argc * sizeof(JSValue)));
     if (!o) return NULL;
     for (uint32_t i = 0; i < argc; i++) {
         o[i] = (argv[i] == JAM_DEOPT_SENTINEL) ? JS_UNDEFINED
-            : is_jam_arena_val(argv[i]) ? lookup_jsval(q, argv[i])
+            : (is_jam_arena_val(argv[i]) && !(keep_cells && (uint32_t)(argv[i] >> 48) == JAM_TAG_ARENA_CELL))
+                ? lookup_jsval(q, argv[i])
             : (JSValue)argv[i];
     }
     return o;
@@ -3294,7 +3305,7 @@ uint64_t jam_qjs_bridge_aot_ic_call_method(JamRequestCtx *req, uint32_t site_id,
     JSContext *c = req->qjs_ctx->ctx;
     JSValueConst jrecv = lookup_jsval(req->qjs_ctx, recv);
     JSValue sa[8], *hp = NULL;
-    JSValueConst *ja = aot_san_argv(req->qjs_ctx, argc, argv, sa, &hp);
+    JSValueConst *ja = aot_san_argv(req->qjs_ctx, argc, argv, sa, &hp, 0);
     if (argc && !ja) return JAM_DEOPT_SENTINEL;
     JSValue fast_res = JS_UNDEFINED, fn = JS_UNDEFINED;
     if (JS_AotIcCallMethodFastLen(c, aot_slot(req, site_id), jrecv, (const char *)name, (size_t)name_len, (int)argc, ja, &fast_res, &fn)) {
@@ -3347,7 +3358,7 @@ uint64_t jam_qjs_bridge_aot_js_call(JamRequestCtx *req, uint64_t callee, uint64_
     if (!req || !req->qjs_ctx || !req->qjs_ctx->ctx) return JAM_DEOPT_SENTINEL;
     JSContext *c = req->qjs_ctx->ctx; JSValue fn = JS_DupValue(c, lookup_jsval(req->qjs_ctx, callee)); int h = 0; uint64_t r = aot_call_extracted(req, c, fn, this_val, argc, argv, &h); if (h) { JS_FreeValue(c, fn); return r; }
     if (argc && (!argv || argc > 65535u)) { JS_FreeValue(c, fn); return JAM_DEOPT_SENTINEL; }
-    JSValue sa[8], *hp = NULL; JSValueConst *ja = aot_san_argv(req->qjs_ctx, argc, argv, sa, &hp); if (argc && !ja) { JS_FreeValue(c, fn); return JAM_DEOPT_SENTINEL; }
+    JSValue sa[8], *hp = NULL; JSValueConst *ja = aot_san_argv(req->qjs_ctx, argc, argv, sa, &hp, 0); if (argc && !ja) { JS_FreeValue(c, fn); return JAM_DEOPT_SENTINEL; }
     JSValue v = JS_AotCall(c, fn, lookup_jsval(req->qjs_ctx, this_val), (int)argc, ja); JS_FreeValue(c, fn); free(hp); return aot_ret(req, v);
 }
 static JSValue test_aot_cc(JSContext *c, JSValueConst tv, int ac, JSValueConst *av, int m, void *e) { (void)tv; (void)m; int32_t x = 0, b = e ? *(const int32_t *)e : 0; if (ac > 0 && JS_ToInt32(c, &x, av[0]) < 0) return JS_EXCEPTION; return JS_NewInt32(c, b + x); }
@@ -3516,6 +3527,7 @@ uint64_t jam_qjs_bridge_aot_rt_op(JamRequestCtx *req, uint32_t op, uint64_t a0, 
                 JSValue keep[8];
                 uint32_t nkeep = 0u;
                 for (uint32_t k = 0u; k < argc; k++) {
+                    if ((uint32_t)(argv[k] >> 48) == JAM_TAG_ARENA_CELL) continue;
                     JSValue kv = lookup_jsval(q, argv[k]);
                     if (JS_VALUE_HAS_REF_COUNT(kv)) {
                         keep[nkeep++] = JS_DupValue(c, kv);
@@ -3545,8 +3557,21 @@ uint64_t jam_qjs_bridge_aot_rt_op(JamRequestCtx *req, uint32_t op, uint64_t a0, 
         }
         return (uint64_t)JS_UNDEFINED;
     }
+    if (op == 38u) {
+        JSValue v = (JSValue)a0;
+        if (JS_VALUE_HAS_REF_COUNT(v) && (((uint64_t)v & 1ULL) == 0ULL)) {
+            if (ensure_mat_handle_cap(q) != 0) {
+                req->has_exception = 1;
+                return JAM_DEOPT_SENTINEL;
+            }
+            JSValue dv = JS_DupValue(c, v);
+            track_materialized_jsval(q, dv);
+            return (uint64_t)dv;
+        }
+        return a0;
+    }
     if (argc && (!argv || argc > 65535u)) return JAM_DEOPT_SENTINEL;
-    JSValue sa[8], *hp = NULL; JSValueConst *ja = aot_san_argv(q, argc, argv, sa, &hp); if (argc && !ja) return JAM_DEOPT_SENTINEL;
+    JSValue sa[8], *hp = NULL; JSValueConst *ja = aot_san_argv(q, argc, argv, sa, &hp, (op == 29u || op == 34u || op == 7u)); if (argc && !ja) return JAM_DEOPT_SENTINEL;
     uint64_t out = 0u;
     if (op == 29u) {
         out = aot_ret(req, JS_AotClosureNewWithCaps(c, aot_closure_trampoline, (void *)(uintptr_t)a0, argc, ja, (int)(a1 & 0x3FFFFu)));
@@ -3626,12 +3651,20 @@ int32_t jam_qjs_test_arena_mat_roundtrip(JamRequestCtx *req) {
     JamArenaClo *cl = (JamArenaClo *)jam_arena_alloc(req->arena, sizeof(JamArenaClo) + sizeof(uint64_t), 8u);
     if (!cl) return 10;
     cl->fn_ptr = (void *)&jam_qjs_test_arena_mat_roundtrip;
-    cl->fn_id = 1u; cl->cap_count = 1u; cl->qjs_mat = 0u;
-    *((uint64_t *)(cl + 1)) = s_tag;
+    cl->cflags = 65536u | 1u; cl->cap_count = 1u; cl->qjs_mat = 0u;
+    *((uint64_t *)(cl + 1)) = tag_arena_ptr(JAM_TAG_ARENA_CELL, cell);
     uint64_t cl_tag = tag_arena_ptr(JAM_TAG_ARENA_CLO, cl);
     JSValue js_c1 = lookup_jsval(q, cl_tag);
     JSValue js_c2 = lookup_jsval(q, cl_tag);
-    if (js_c1 != js_c2 || !JS_IsFunction(c, js_c1)) return 11;
+    if (js_c1 != js_c2 || !JS_IsFunction(c, js_c1) || !JS_IsConstructor(c, js_c1)) return 11;
+    JSValue cl_len = JS_GetPropertyStr(c, js_c1, "length");
+    int32_t cl_len_i = -1;
+    int ok_cl_len = (JS_ToInt32(c, &cl_len_i, cl_len) == 0 && cl_len_i == 1);
+    JS_FreeValue(c, cl_len);
+    if (!ok_cl_len) return 11;
+    void *ex_fn = NULL; uint32_t ex_cc = 0u; const JSValue *cl_caps = NULL;
+    if (JS_AotClosureExtract(c, js_c1, aot_closure_trampoline, &ex_fn, &ex_cc, &cl_caps) != 1 ||
+        ex_cc != 1u || !cl_caps || ((uint64_t)cl_caps[0] != tag_arena_ptr(JAM_TAG_ARENA_CELL, cell))) return 11;
 
     /* Verify mat_handles survives handle-scope pop (op 36u/37u). */
     uint64_t mark = jam_qjs_bridge_aot_rt_op(req, 36u, 0u, 0u, 0u, NULL);
@@ -3657,20 +3690,25 @@ int32_t jam_qjs_test_arena_mat_roundtrip(JamRequestCtx *req) {
     cv[0] = cc_tag;
     *co = (JamArenaObj){ 0xFFFFFFFFu, 1u, 1u, 0u, 0u, 0u, ck, cv };
     cc->fn_ptr = (void *)&jam_qjs_test_arena_mat_roundtrip;
-    cc->fn_id = 2u; cc->cap_count = 1u; cc->qjs_mat = 0u;
+    cc->cflags = 2u; cc->cap_count = 1u; cc->qjs_mat = 0u;
     *((uint64_t *)(cc + 1)) = co_tag;
     JSValue js_cc = lookup_jsval(q, cc_tag);
     JSValue js_co = lookup_jsval(q, co_tag);
     JSValue got_fn = JS_GetPropertyStr(c, js_co, "fn");
-    int ok_cyc = (got_fn == js_cc) && JS_IsFunction(c, js_cc);
+    int ok_cyc = (got_fn == js_cc) && JS_IsFunction(c, js_cc) && !JS_IsConstructor(c, js_cc);
     JS_FreeValue(c, got_fn);
     if (!ok_cyc) return 14;
+    JSValue cc_len = JS_GetPropertyStr(c, js_cc, "length");
+    int32_t cc_len_i = -1;
+    int ok_cc_len = (JS_ToInt32(c, &cc_len_i, cc_len) == 0 && cc_len_i == 2);
+    JS_FreeValue(c, cc_len);
+    if (!ok_cc_len) return 14;
     void *env_op = JS_GetOpaque(js_cc, 16);
     if (!env_op) return 15;
     /* Verify aot_san_argv materializes JamArenaStr arg cleanly. */
     JSValue sa[8], *hp = NULL;
     uint64_t raw_argv[1] = { s_tag };
-    JSValueConst *san = aot_san_argv(q, 1u, raw_argv, sa, &hp);
+    JSValueConst *san = aot_san_argv(q, 1u, raw_argv, sa, &hp, 0);
     int ok_san = san && (san[0] == js_s1);
     free(hp);
     if (!ok_san) return 16;

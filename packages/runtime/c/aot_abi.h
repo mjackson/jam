@@ -37,7 +37,7 @@ typedef struct JamArenaCell {
 
 typedef struct JamArenaClo {
     void    *fn_ptr;          /* +0: aot_entry_<fn> */
-    uint32_t fn_id;           /* +8: function id in JamWorkerDescriptor */
+    uint32_t cflags;          /* +8: (is_ctor ? 65536u : 0u) | (arity & 0xFFFFu) */
     uint32_t cap_count;       /* +12: inline uint64_t caps[cap_count] at +24 */
     uint64_t qjs_mat;         /* +16: 0 until lazily materialized into QuickJS JSFunction */
 } JamArenaClo;
