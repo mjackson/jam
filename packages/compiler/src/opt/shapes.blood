@@ -6255,12 +6255,1163 @@ priv fn opt_shapes_elim_dom_shape_guards(
     eliminated
 }
 
+priv const OPT_ARENA_SUPER_CALL_INTR: u32 = 0x10080u32
+priv const OPT_ARENA_CLS_NEW_BASE_INTR: u32 = 0x20000u32
+priv const OPT_ARENA_CLS_NEW_MAX_SHAPE: u64 = 0xFFFFu64
+
+priv struct OptArenaClsInfo {
+    ctor_fi: u64
+    ctor_fn_id: u64
+    ctor_name: str
+    shape_id: u64
+    super_fi: Option<u64>
+    is_derived: bool
+    disqualified: bool
+    has_construct_site: bool
+    field_names: Set<str>
+    accessor_props: Set<str>
+    accessor_prop_list: Vec<str>
+    own_methods: Map<str, u64>
+    own_method_list: Vec<(str, u64)>
+    own_bad_methods: Set<str>
+    own_bad_list: Vec<str>
+    all_methods: Map<str, u64>
+    all_method_keys: Vec<str>
+    has_super_call: bool
+    super_call_bb: u64
+    super_call_ii: u64
+    super_call_ok: bool
+}
+
+priv fn opt_arena_cls_is_builtin_name(nm: str) -> bool {
+    nm == "Object" || nm == "Function" || nm == "Array" || nm == "Error"
+        || nm == "TypeError" || nm == "RangeError" || nm == "SyntaxError"
+        || nm == "ReferenceError" || nm == "URIError" || nm == "EvalError"
+        || nm == "Map" || nm == "Set" || nm == "WeakMap" || nm == "WeakSet"
+        || nm == "Promise" || nm == "RegExp" || nm == "Date" || nm == "Proxy"
+        || nm == "Reflect" || nm == "Symbol" || nm == "BigInt"
+        || nm == "ArrayBuffer" || nm == "SharedArrayBuffer" || nm == "DataView"
+        || nm == "Uint8Array" || nm == "Int8Array" || nm == "Uint16Array"
+        || nm == "Int16Array" || nm == "Uint32Array" || nm == "Int32Array"
+        || nm == "Float32Array" || nm == "Float64Array" || nm == "Uint8ClampedArray"
+        || nm == "URL" || nm == "URLSearchParams" || nm == "Headers"
+        || nm == "Request" || nm == "Response" || nm == "FormData"
+        || nm == "TextEncoder" || nm == "TextDecoder" || nm == "DOMException"
+        || nm == "Event" || nm == "EventTarget" || nm == "AbortController"
+        || nm == "AbortSignal" || nm == "ReadableStream" || nm == "WritableStream"
+        || nm == "TransformStream" || nm == "Blob" || nm == "File"
+}
+
+priv fn opt_arena_cls_skip_method_name(nm: str) -> bool {
+    nm == "toString" || nm == "valueOf" || nm == "toJSON" || nm == "constructor"
+        || nm == "hasOwnProperty" || nm == "isPrototypeOf" || nm == "propertyIsEnumerable"
+        || nm == "toLocaleString" || nm == "push" || nm == "pop" || nm == "shift"
+        || nm == "unshift" || nm == "slice" || nm == "splice" || nm == "join"
+        || nm == "indexOf" || nm == "lastIndexOf" || nm == "includes" || nm == "map"
+        || nm == "filter" || nm == "reduce" || nm == "forEach" || nm == "find"
+        || nm == "some" || nm == "every" || nm == "charAt" || nm == "charCodeAt"
+        || nm == "substring" || nm == "substr" || nm == "trim" || nm == "split"
+        || nm == "replace" || nm == "replaceAll" || nm == "match" || nm == "test"
+        || nm == "exec" || nm == "get" || nm == "set" || nm == "has"
+        || nm == "delete" || nm == "add" || nm == "clear" || nm == "keys"
+        || nm == "values" || nm == "entries"
+}
+
+priv fn opt_arena_cls_is_init_fn(m: SsaModule, fid: u64) -> bool {
+    if m.module_init_fn_id == .Some(fid) { return true }
+    for id in m.module_init_fn_ids {
+        if id == fid { return true }
+    }
+    false
+}
+
+priv fn opt_arena_cls_module_has_proto_hazard(m: SsaModule) -> bool {
+    for f in m.functions {
+        let cstrs: Map<u64, str> = Map.new()
+        let obj_v: Set<u64> = Set.new()
+        let refl_v: Set<u64> = Set.new()
+        let sym_v: Set<u64> = Set.new()
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .ConstStr { dst, str_id } if str_id < m.strings.len() => {
+                        cstrs.insert(dst, m.strings[str_id].clone())
+                    },
+                    .IntrinsicCall { dst, intrinsic_id, args, .. }
+                        if intrinsic_id == 0x10000u32 && args.len() == 1u64 =>
+                    {
+                        if cstrs.lookup(args[0]) is .Some(gn) {
+                            if gn == "Object" { obj_v.insert(dst) }
+                            else if gn == "Reflect" { refl_v.insert(dst) }
+                            else if gn == "Symbol" { sym_v.insert(dst) }
+                        }
+                    },
+                    .IntrinsicCall { intrinsic_id, .. } if intrinsic_id == 0x10020u32 => {
+                        // construct_spread could instantiate any class dynamically.
+                        return true
+                    },
+                    .IcCallMethod { recv, name_id, .. } if name_id < m.strings.len() => {
+                        let mn = m.strings[name_id]
+                        if obj_v.contains(recv) && mn == "setPrototypeOf" { return true }
+                        if refl_v.contains(recv) && (mn == "construct" || mn == "setPrototypeOf") { return true }
+                    },
+                    .IcGet { obj, name_id, .. } if name_id < m.strings.len() => {
+                        if sym_v.contains(obj) && m.strings[name_id] == "species" { return true }
+                    },
+                    .IcSet { name_id, .. } if name_id < m.strings.len() => {
+                        if m.strings[name_id] == "__proto__" { return true }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Check constructor purity & `this` shape conformance for `handle_scope` soundness.
+/// Returns `(ok, has_super, super_bi, super_ii)`.
+priv fn opt_arena_cls_check_ctor(
+    m: SsaModule,
+    f: SsaFunc,
+    field_names: Set<str>,
+) -> (bool, bool, u64, u64) {
+    if f.blocks.is_empty() || f.blocks[0].params.is_empty() { return (false, false, 0u64, 0u64) }
+    let this_vals: Set<u64> = Set.new()
+    let this_slots: Set<u64> = Set.new()
+    this_vals.insert(f.blocks[0].params[0].val)
+    let super_count: u64 = 0u64
+    let super_bi: u64 = 0u64
+    let super_ii: u64 = 0u64
+    let super_val: Option<u64> = .None
+    let saw_this_prop_access = false
+    for bi in 0u64..f.blocks.len() {
+        let b = f.blocks[bi]
+        for ii in 0u64..b.insts.len() {
+            let inst = b.insts[ii]
+            match inst {
+                .ModuleSet { .. } | .CellSet { .. } | .DeleteProp { .. }
+                | .EvalDynamic { .. } | .Await { .. } | .Yield { .. }
+                | .YieldStar { .. } | .IcCallMethod { .. } | .CallIndirect { .. }
+                | .Construct { .. } | .CallDirect { .. } | .IcSetElem { .. } => {
+                    return (false, false, 0u64, 0u64)
+                },
+                .IntrinsicCall { intrinsic_id, .. } if intrinsic_id == 0x10001u32 || intrinsic_id == 0x10021u32 => {
+                    return (false, false, 0u64, 0u64)
+                },
+                .SuperCall { dst, .. } => {
+                    super_count += 1u64
+                    if super_count > 1u64 || bi != 0u64 || saw_this_prop_access {
+                        return (false, false, 0u64, 0u64)
+                    }
+                    super_bi = bi
+                    super_ii = ii
+                    super_val = .Some(dst)
+                    this_vals.insert(dst)
+                },
+                .StoreLocal { slot, src } if this_vals.contains(src) => {
+                    this_slots.insert(slot)
+                },
+                .LoadLocal { dst, slot } if this_slots.contains(slot) => {
+                    this_vals.insert(dst)
+                },
+                .Narrow { dst, src, .. } | .RcDup { dst, src }
+                | .BoxJsVal { dst, src } | .UnboxJsVal { dst, src, .. }
+                | .TypeGuard { dst, src, .. } if this_vals.contains(src) => {
+                    this_vals.insert(dst)
+                },
+                .IcSet { obj, name_id, val, .. } => {
+                    if this_vals.contains(val) { return (false, false, 0u64, 0u64) }
+                    if this_vals.contains(obj) {
+                        saw_this_prop_access = true
+                        if name_id >= m.strings.len() || !field_names.contains(m.strings[name_id]) {
+                            return (false, false, 0u64, 0u64)
+                        }
+                    } else {
+                        // Writing to a non-`this` object could mutate outer state.
+                        return (false, false, 0u64, 0u64)
+                    }
+                },
+                .IcGet { obj, name_id, .. } if this_vals.contains(obj) => {
+                    saw_this_prop_access = true
+                    if name_id >= m.strings.len() || !field_names.contains(m.strings[name_id]) {
+                        return (false, false, 0u64, 0u64)
+                    }
+                },
+                .ArrayPush { arr, val, .. } => {
+                    if this_vals.contains(arr) || this_vals.contains(val) { return (false, false, 0u64, 0u64) }
+                },
+                .FieldSet { obj, val, .. } => {
+                    if this_vals.contains(val) || !this_vals.contains(obj) { return (false, false, 0u64, 0u64) }
+                    saw_this_prop_access = true
+                },
+                .BinOp { lhs, rhs, .. } => {
+                    if this_vals.contains(lhs) || this_vals.contains(rhs) { return (false, false, 0u64, 0u64) }
+                },
+                .UnaryOp { src, .. } => {
+                    if this_vals.contains(src) { return (false, false, 0u64, 0u64) }
+                },
+                .ArraySet { arr, val, .. } => {
+                    if this_vals.contains(arr) || this_vals.contains(val) { return (false, false, 0u64, 0u64) }
+                },
+                _ => {
+                    let uses: Vec<u64> = []
+                    ssa_inst_uses(inst, mut uses)
+                    for u in uses {
+                        if this_vals.contains(u) {
+                            return (false, false, 0u64, 0u64)
+                        }
+                    }
+                },
+            }
+        }
+        match b.term {
+            .Ret { .. } => {},
+            .Invoke { .. } => return (false, false, 0u64, 0u64),
+            _ => {
+                let tuses: Vec<u64> = []
+                ssa_term_uses(b.term, mut tuses)
+                for u in tuses {
+                    if this_vals.contains(u) && !(b.term is .CondBr { .. }) {
+                        // Allow TypeGuard-derived truthy check in CondBr only; disallow leaking `this`.
+                        return (false, false, 0u64, 0u64)
+                    }
+                }
+            },
+        }
+    }
+    let _ = super_val
+    (true, super_count == 1u64, super_bi, super_ii)
+}
+
+priv fn opt_arena_cls_is_eligible_method(mf: SsaFunc) -> bool {
+    if mf.capture_count != 0u64 || mf.has_new_target
+        || mf.is_async || mf.is_generator || mf.is_exported
+        || mf.blocks.is_empty()
+    {
+        return false
+    }
+    let expected_params = (if mf.has_this { 1u64 } else { 0u64 }) + mf.js_param_count
+    mf.blocks[0].params.len() == expected_params
+}
+
+priv fn opt_arena_cls_split_devirt(
+    mut f: SsaFunc,
+    bi: u64,
+    ii: u64,
+    cands: Vec<(u64, u64, bool)>, // (shape_id, fn_id, has_this)
+    orig_ic: SsaInst,
+    dst: u64,
+    recv: u64,
+    args: Vec<u64>,
+    tv: SsaTypedVal,
+    mut next_bb_id: u64,
+    mut fb_bbs: Set<u64>,
+) {
+    let orig_b = f.blocks[bi].clone()
+    let before: Vec<SsaInst> = []
+    for k in 0u64..ii { before.push(orig_b.insts[k].clone()) }
+    let after: Vec<SsaInst> = []
+    for k in (ii + 1u64)..orig_b.insts.len() { after.push(orig_b.insts[k].clone()) }
+    let orig_term = orig_b.term.clone()
+    let orig_unwind = orig_b.unwind_target
+    let join_id = next_bb_id; next_bb_id += 1u64
+    let fb_id = next_bb_id; next_bb_id += 1u64
+
+    let chk_ids: Vec<u64> = []
+    let hit_ids: Vec<u64> = []
+    for _ in 0u64..cands.len() {
+        chk_ids.push(next_bb_id); next_bb_id += 1u64
+        hit_ids.push(next_bb_id); next_bb_id += 1u64
+    }
+
+    // Rewrite current block `bi` to jump to first check block.
+    f.blocks[bi].insts = move before
+    f.blocks[bi].term = .Br { target: chk_ids[0], args: [] }
+
+    // Emit check + hit blocks for each candidate `(shape_id, fn_id, has_this)`.
+    for ci in 0u64..cands.len() {
+        let (sid, target_fn_id, wants_this) = cands[ci]
+        let else_target = if ci + 1u64 < cands.len() { chk_ids[ci + 1u64] } else { fb_id }
+        let g_val = opt_shapes_alloc_val(mut f.next_val)
+        let chk_bb = SsaBlock {
+            id: chk_ids[ci],
+            label: "cls.chk",
+            params: [],
+            insts: [.TypeGuard { dst: g_val, src: recv, kind: .IsShape { shape_id: sid } }],
+            term: .CondBr {
+                cond: g_val,
+                then_bb: hit_ids[ci],
+                then_args: [],
+                else_bb: else_target,
+                else_args: [],
+            },
+            unwind_target: orig_unwind,
+        }
+        f.blocks.push(move chk_bb)
+
+        let call_args: Vec<u64> = if wants_this { [recv] } else { [] }
+        for a in args { call_args.push(a) }
+        let res_v = opt_shapes_alloc_val(mut f.next_val)
+        let hit_bb = SsaBlock {
+            id: hit_ids[ci],
+            label: "cls.hit",
+            params: [],
+            insts: [.CallDirect { dst: res_v, fn_id: target_fn_id, args: move call_args, tv }],
+            term: .Br { target: join_id, args: [res_v] },
+            unwind_target: orig_unwind,
+        }
+        f.blocks.push(move hit_bb)
+    }
+
+    // Fallback block: preserve original `IcCallMethod` writing to a fresh value.
+    let fb_v = opt_shapes_alloc_val(mut f.next_val)
+    let fb_inst: SsaInst = match orig_ic {
+        .IcCallMethod { site_id, recv: r, name_id, args: a, tv: t, .. } => {
+            .IcCallMethod { dst: fb_v, site_id, recv: r, name_id, args: a.clone(), tv: t }
+        },
+        _ => orig_ic.clone(),
+    }
+    let fb_bb = SsaBlock {
+        id: fb_id,
+        label: "cls.fb",
+        params: [],
+        insts: [fb_inst],
+        term: .Br { target: join_id, args: [fb_v] },
+        unwind_target: orig_unwind,
+    }
+    fb_bbs.insert(fb_id)
+    f.blocks.push(move fb_bb)
+
+    // Join block: bind original `dst` as block param so downstream uses require zero renaming.
+    let join_bb = SsaBlock {
+        id: join_id,
+        label: "cls.join",
+        params: [SsaBlockParam { val: dst, ty: tv.ty, prov: tv.prov, rc: tv.rc }],
+        insts: move after,
+        term: move orig_term,
+        unwind_target: orig_unwind,
+    }
+    f.blocks.push(move join_bb)
+}
+
+/// Rewrite closed-world plain user-class `Construct` sites (base and derived) into
+/// `JamArenaObj`-backed `0x20000+shape_id` allocations with `proto_val = C.prototype`,
+/// rewrite eligible derived `SuperCall`s to `0x10080` so `super()` runs directly on the
+/// pre-allocated `JamArenaObj`, and devirtualize eligible monomorphic/polymorphic
+/// `IcCallMethod` sites via `IsShape` guards into direct `CallDirect` calls.
+priv fn opt_shapes_rewrite_arena_classes(mut m: SsaModule) -> u64 {
+    if opt_shapes_module_has_dyn_code(m) || opt_arena_cls_module_has_proto_hazard(m) {
+        return 0u64
+    }
+    let nfns = m.functions.len()
+    let fn_id_to_idx: Map<u64, u64> = Map.new()
+    for fi in 0u64..nfns {
+        fn_id_to_idx.insert(m.functions[fi].id, fi)
+    }
+    // Count `NewAotObject { shape_id }` uses so we never share a class shape_id with object literals.
+    let aot_obj_shapes: Set<u64> = Set.new()
+    // Count `MakeClosure` uses per fn_idx so prototype methods are uniquely owned.
+    let fn_clo_uses: Map<u64, u64> = Map.new()
+    for fi in 0u64..nfns {
+        for b in m.functions[fi].blocks {
+            for inst in b.insts {
+                match inst {
+                    .NewAotObject { shape_id, .. } => { aot_obj_shapes.insert(shape_id) },
+                    .MakeClosure { fn_id, .. } => {
+                        if fn_id_to_idx.lookup(fn_id) is .Some(tfi) {
+                            fn_clo_uses.insert(tfi, (fn_clo_uses.lookup(tfi) ?? 0u64) + 1u64)
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    // Map shape name -> unique shape_id (-1 = ambiguous).
+    let shape_name_id: Map<str, u64> = Map.new()
+    let shape_name_dup: Set<str> = Set.new()
+    for sid in 0u64..m.shapes.len() {
+        let sn = m.shapes[sid].name
+        if sn.is_empty() { continue }
+        if shape_name_id.contains(sn) {
+            shape_name_dup.insert(sn.clone())
+        } else {
+            shape_name_id.insert(sn.clone(), sid)
+        }
+    }
+
+    // Collect candidate plain user classes.
+    let classes: Vec<OptArenaClsInfo> = []
+    let ctor_fi_to_cls: Map<u64, u64> = Map.new()
+    for fi in 0u64..nfns {
+        let f = m.functions[fi]
+        if !f.is_ctor || !f.has_this || f.has_new_target || f.is_async || f.is_generator
+            || f.is_exported || f.name.is_empty() || opt_arena_cls_is_builtin_name(f.name)
+            || f.blocks.is_empty() || f.blocks[0].params.is_empty()
+        {
+            continue
+        }
+        if shape_name_dup.contains(f.name) { continue }
+        let sid = match shape_name_id.lookup(f.name) {
+            .Some(s) => s,
+            .None => continue,
+        }
+        if sid > OPT_ARENA_CLS_NEW_MAX_SHAPE || aot_obj_shapes.contains(sid) { continue }
+        let sh = m.shapes[sid]
+        let fnames: Set<str> = Set.new()
+        let fields_ok = true
+        for fd in sh.fields {
+            if fd.name_id >= m.strings.len() { fields_ok = false; break }
+            let fnm = m.strings[fd.name_id]
+            if fnames.contains(fnm) || fnm == "__proto__" { fields_ok = false; break }
+            fnames.insert(fnm.clone())
+        }
+        if !fields_ok { continue }
+        let (ctor_ok, has_super, super_bi, super_ii) = opt_arena_cls_check_ctor(m, f, fnames)
+        if !ctor_ok { continue }
+        let cidx = classes.len()
+        ctor_fi_to_cls.insert(fi, cidx)
+        classes.push(OptArenaClsInfo {
+            ctor_fi: fi,
+            ctor_fn_id: f.id,
+            ctor_name: f.name.clone(),
+            shape_id: sid,
+            super_fi: .None,
+            is_derived: has_super,
+            disqualified: false,
+            has_construct_site: false,
+            field_names: move fnames,
+            accessor_props: Set.new(),
+            accessor_prop_list: [],
+            own_methods: Map.new(),
+            own_method_list: [],
+            own_bad_methods: Set.new(),
+            own_bad_list: [],
+            all_methods: Map.new(),
+            all_method_keys: [],
+            has_super_call: has_super,
+            super_call_bb: super_bi,
+            super_call_ii: super_ii,
+            super_call_ok: !has_super,
+        })
+    }
+    if classes.is_empty() { return 0u64 }
+
+    // Global class-value tracking: map (fi, val) -> unique cidx (if mixed, mark in cls_val_mixed).
+    let cls_vals: Vec<Map<u64, u64>> = []
+    let cls_slots: Vec<Map<u64, u64>> = []
+    let cls_val_mixed: Vec<Set<u64>> = []
+    for _ in 0u64..nfns {
+        cls_vals.push(Map.new())
+        cls_slots.push(Map.new())
+        cls_val_mixed.push(Set.new())
+    }
+    let mod_slot_cls: Map<u64, u64> = Map.new()
+    let mod_slot_mixed: Set<u64> = Set.new()
+    let mod_slot_writes: Map<u64, u64> = Map.new()
+    for fi in 0u64..nfns {
+        for b in m.functions[fi].blocks {
+            for inst in b.insts {
+                if inst is .ModuleSet { binding_id, .. } {
+                    mod_slot_writes.insert(binding_id, (mod_slot_writes.lookup(binding_id) ?? 0u64) + 1u64)
+                }
+            }
+        }
+    }
+
+    // Track `cls_vals` to fixpoint (bounded to 8 iterations).
+    let cv_iter: u64 = 0u64
+    let cv_changed = true
+    while cv_changed && cv_iter < 8u64 {
+        cv_changed = false
+        cv_iter += 1u64
+        for fi in 0u64..nfns {
+            let f = m.functions[fi]
+            let cls_cells: Map<u64, u64> = Map.new()
+            let load_src_slot: Map<u64, u64> = Map.new()
+            for b in f.blocks {
+                for inst in b.insts {
+                    if inst is .LoadLocal { dst, slot } {
+                        load_src_slot.insert(dst, slot)
+                    }
+                }
+            }
+            for b in f.blocks {
+                for inst in b.insts {
+                    let seed_opt: Option<(u64, u64)> = match inst {
+                        .MakeClosure { dst, fn_id, .. } => {
+                            match fn_id_to_idx.lookup(fn_id) {
+                                .Some(tfi) => match ctor_fi_to_cls.lookup(tfi) {
+                                    .Some(cidx) => .Some((dst, cidx)),
+                                    .None => .None,
+                                },
+                                .None => .None,
+                            }
+                        },
+                        .NewClass { dst, ctor_fn_id, .. } => {
+                            match fn_id_to_idx.lookup(ctor_fn_id) {
+                                .Some(tfi) => match ctor_fi_to_cls.lookup(tfi) {
+                                    .Some(cidx) => .Some((dst, cidx)),
+                                    .None => .None,
+                                },
+                                .None => .None,
+                            }
+                        },
+                        .IntrinsicCall { dst, intrinsic_id, args, .. }
+                            if intrinsic_id == 0x1000Du32 && !args.is_empty() =>
+                        {
+                            if !cls_val_mixed[fi].contains(args[0]) {
+                                match cls_vals[fi].lookup(args[0]) {
+                                    .Some(cidx) => .Some((dst, cidx)),
+                                    .None => .None,
+                                }
+                            } else { .None }
+                        },
+                        .ModuleGet { dst, binding_id, .. } => {
+                            if !mod_slot_mixed.contains(binding_id) && (mod_slot_writes.lookup(binding_id) ?? 0u64) == 1u64 {
+                                match mod_slot_cls.lookup(binding_id) {
+                                    .Some(cidx) => .Some((dst, cidx)),
+                                    .None => .None,
+                                }
+                            } else { .None }
+                        },
+                        .Narrow { dst, src, .. } | .RcDup { dst, src }
+                        | .BoxJsVal { dst, src } | .UnboxJsVal { dst, src, .. } => {
+                            if !cls_val_mixed[fi].contains(src) {
+                                match cls_vals[fi].lookup(src) {
+                                    .Some(cidx) => .Some((dst, cidx)),
+                                    .None => .None,
+                                }
+                            } else { .None }
+                        },
+                        .LoadLocal { dst, slot } => {
+                            match cls_slots[fi].lookup(slot) {
+                                .Some(cidx) => .Some((dst, cidx)),
+                                .None => .None,
+                            }
+                        },
+                        .CellNew { dst, init, .. } => {
+                            if !cls_val_mixed[fi].contains(init) {
+                                match cls_vals[fi].lookup(init) {
+                                    .Some(cidx) => { cls_cells.insert(dst, cidx); .Some((dst, cidx)) },
+                                    .None => .None,
+                                }
+                            } else { .None }
+                        },
+                        .CellGet { dst, cell } => {
+                            match cls_cells.lookup(cell) {
+                                .Some(cidx) => .Some((dst, cidx)),
+                                .None => match cls_vals[fi].lookup(cell) {
+                                    .Some(cidx) => .Some((dst, cidx)),
+                                    .None => .None,
+                                },
+                            }
+                        },
+                        _ => .None,
+                    }
+                    if seed_opt is .Some((dst, cidx)) {
+                        if !cls_val_mixed[fi].contains(dst) {
+                            match cls_vals[fi].lookup(dst) {
+                                .None => { cls_vals[fi].insert(dst, cidx); cv_changed = true },
+                                .Some(prev) if prev != cidx => {
+                                    cls_val_mixed[fi].insert(dst)
+                                    cls_vals[fi].remove(dst)
+                                    cv_changed = true
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                    match inst {
+                        .StoreLocal { slot, src } if !cls_val_mixed[fi].contains(src) => {
+                            if cls_vals[fi].lookup(src) is .Some(cidx) {
+                                match cls_slots[fi].lookup(slot) {
+                                    .None => { cls_slots[fi].insert(slot, cidx); cv_changed = true },
+                                    .Some(prev) if prev != cidx => {
+                                        cls_slots[fi].remove(slot)
+                                        classes[prev].disqualified = true
+                                        classes[cidx].disqualified = true
+                                    },
+                                    _ => {},
+                                }
+                            }
+                        },
+                        .CellSet { cell, val } if !cls_val_mixed[fi].contains(val) => {
+                            if cls_vals[fi].lookup(val) is .Some(cidx) {
+                                cls_cells.insert(cell, cidx)
+                                if cls_vals[fi].lookup(cell) is .None {
+                                    cls_vals[fi].insert(cell, cidx); cv_changed = true
+                                } else if cls_vals[fi].lookup(cell) is .Some(prev) && prev != cidx {
+                                    cls_val_mixed[fi].insert(cell)
+                                    cls_vals[fi].remove(cell)
+                                }
+                                if load_src_slot.lookup(cell) is .Some(sl) {
+                                    if cls_slots[fi].lookup(sl) is .None {
+                                        cls_slots[fi].insert(sl, cidx); cv_changed = true
+                                    }
+                                }
+                            }
+                        },
+                        .ModuleSet { binding_id, val } if !mod_slot_mixed.contains(binding_id) => {
+                            if cls_vals[fi].lookup(val) is .Some(cidx) {
+                                match mod_slot_cls.lookup(binding_id) {
+                                    .None => { mod_slot_cls.insert(binding_id, cidx); cv_changed = true },
+                                    .Some(prev) if prev != cidx => {
+                                        mod_slot_mixed.insert(binding_id)
+                                        mod_slot_cls.remove(binding_id)
+                                        classes[prev].disqualified = true
+                                        classes[cidx].disqualified = true
+                                    },
+                                    _ => {},
+                                }
+                            }
+                        },
+                        .MakeClosure { fn_id, captures, .. }
+                        | .MakeAsyncFrame { fn_id, captures, .. } => {
+                            if fn_id_to_idx.lookup(fn_id) is .Some(tfi) {
+                                let tf = m.functions[tfi]
+                                if !tf.blocks.is_empty() {
+                                    let cap_base = if tf.param_count >= tf.capture_count { tf.param_count - tf.capture_count } else { 0u64 }
+                                    for ci in 0u64..captures.len() {
+                                        if !cls_val_mixed[fi].contains(captures[ci]) {
+                                            if cls_vals[fi].lookup(captures[ci]) is .Some(cidx) {
+                                                let pi = cap_base + ci
+                                                if pi < tf.blocks[0].params.len() {
+                                                    let pv = tf.blocks[0].params[pi].val
+                                                    if !cls_val_mixed[tfi].contains(pv) {
+                                                        match cls_vals[tfi].lookup(pv) {
+                                                            .None => { cls_vals[tfi].insert(pv, cidx); cv_changed = true },
+                                                            .Some(prev) if prev != cidx => {
+                                                                cls_val_mixed[tfi].insert(pv)
+                                                                cls_vals[tfi].remove(pv)
+                                                                cv_changed = true
+                                                            },
+                                                            _ => {},
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+
+    // Track `super_fi`, `proto_vals`, `methods`, `accessors`, and disqualifying escapes.
+    let super_cls_map: Map<u64, u64> = Map.new() // child_cidx -> parent_cidx
+    for fi in 0u64..nfns {
+        let f = m.functions[fi]
+        let is_init = opt_arena_cls_is_init_fn(m, f.id)
+        let undef_vals: Set<u64> = Set.new()
+        let cstrs: Map<u64, str> = Map.new()
+        let obj_v: Set<u64> = Set.new()
+        let proto_v: Map<u64, u64> = Map.new() // val -> cidx
+        let cfn: Map<u64, u64> = Map.new() // val -> fn_idx
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .ConstUndef { dst } => { undef_vals.insert(dst) },
+                    .ConstStr { dst, str_id } if str_id < m.strings.len() => {
+                        cstrs.insert(dst, m.strings[str_id].clone())
+                    },
+                    .IntrinsicCall { dst, intrinsic_id, args, .. }
+                        if intrinsic_id == 0x10000u32 && args.len() == 1u64 =>
+                    {
+                        if cstrs.lookup(args[0]) == .Some("Object") { obj_v.insert(dst) }
+                    },
+                    .MakeClosure { dst, fn_id, .. } => {
+                        if fn_id_to_idx.lookup(fn_id) is .Some(tfi) { cfn.insert(dst, tfi) }
+                    },
+                    .IcGet { dst, obj, name_id, .. } => {
+                        if cls_vals[fi].lookup(obj) is .Some(cidx) {
+                            if is_init && name_id < m.strings.len() && m.strings[name_id] == "prototype" {
+                                proto_v.insert(dst, cidx)
+                            } else if !(name_id < m.strings.len() && m.strings[name_id] == "length") {
+                                classes[cidx].disqualified = true
+                            }
+                        }
+                    },
+                    .NewClass { ctor_fn_id, super_ctor, .. } => {
+                        if fn_id_to_idx.lookup(ctor_fn_id) is .Some(tfi) {
+                            if ctor_fi_to_cls.lookup(tfi) is .Some(cidx) {
+                                if !is_init {
+                                    classes[cidx].disqualified = true
+                                } else if super_ctor is .Some(sc) {
+                                    if undef_vals.contains(sc) {
+                                        // Base class.
+                                    } else if cls_vals[fi].lookup(sc) is .Some(pcidx) {
+                                        super_cls_map.insert(cidx, pcidx)
+                                    } else {
+                                        classes[cidx].disqualified = true
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .IntrinsicCall { intrinsic_id, args, .. } if intrinsic_id == 0x1000Du32 && args.len() >= 1u64 => {
+                        if cls_vals[fi].lookup(args[0]) is .Some(cidx) {
+                            if !is_init {
+                                classes[cidx].disqualified = true
+                            } else if args.len() >= 2u64 {
+                                let sc = args[1]
+                                if undef_vals.contains(sc) {
+                                    // Base class.
+                                } else if cls_vals[fi].lookup(sc) is .Some(pcidx) {
+                                    super_cls_map.insert(cidx, pcidx)
+                                } else {
+                                    classes[cidx].disqualified = true
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        // Check prototype mutations, method attachments, and class escapes.
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .NewObject { .. } | .ConstStr { .. } | .ConstUndef { .. }
+                    | .MakeClosure { .. } | .MakeAsyncFrame { .. }
+                    | .Narrow { .. } | .RcDup { .. } | .BoxJsVal { .. } | .UnboxJsVal { .. }
+                    | .StoreLocal { .. } | .LoadLocal { .. } | .CellNew { .. }
+                    | .CellSet { .. } | .CellGet { .. } | .ModuleSet { .. }
+                    | .ModuleGet { .. } | .RcFree { .. } | .NewClass { .. } => {},
+                    .IntrinsicCall { intrinsic_id, .. } if intrinsic_id == 0x1000Du32 => {},
+                    .Construct { ctor, args, .. } => {
+                        if cls_vals[fi].lookup(ctor) is .Some(cidx) {
+                            classes[cidx].has_construct_site = true
+                        }
+                        for a in args {
+                            if cls_vals[fi].lookup(a) is .Some(cidx) { classes[cidx].disqualified = true }
+                            if proto_v.lookup(a) is .Some(cidx) { classes[cidx].disqualified = true }
+                        }
+                    },
+                    .SuperCall { super_ctor, args, .. } => {
+                        if ctor_fi_to_cls.lookup(fi) is .Some(cidx) {
+                            if cls_vals[fi].lookup(super_ctor) is .Some(pcidx) {
+                                super_cls_map.insert(cidx, pcidx)
+                                classes[cidx].super_call_ok = true
+                            } else {
+                                classes[cidx].disqualified = true
+                            }
+                        }
+                        for a in args {
+                            if cls_vals[fi].lookup(a) is .Some(cidx) { classes[cidx].disqualified = true }
+                        }
+                    },
+                    .BinOp { op, lhs, rhs, .. } => {
+                        if op == .InstanceOf {
+                            if cls_vals[fi].lookup(lhs) is .Some(cidx) { classes[cidx].disqualified = true }
+                        } else if op == .StrictEq || op == .StrictNe {
+                            // Allowed non-mutating comparison (e.g. `inst.constructor === C`).
+                        } else {
+                            if cls_vals[fi].lookup(lhs) is .Some(cidx) { classes[cidx].disqualified = true }
+                            if cls_vals[fi].lookup(rhs) is .Some(cidx) { classes[cidx].disqualified = true }
+                        }
+                    },
+                    .IcGet { obj, name_id, .. } => {
+                        if cls_vals[fi].lookup(obj) is .Some(cidx) {
+                            if !(is_init && name_id < m.strings.len() && m.strings[name_id] == "prototype")
+                                && !(name_id < m.strings.len() && m.strings[name_id] == "length")
+                            {
+                                classes[cidx].disqualified = true
+                            }
+                        }
+                        if proto_v.lookup(obj) is .Some(cidx) {
+                            classes[cidx].disqualified = true
+                        }
+                    },
+                    .IcSet { obj, name_id, val, .. } => {
+                        if cls_vals[fi].lookup(obj) is .Some(cidx) {
+                            if !is_init { classes[cidx].disqualified = true }
+                            else if name_id < m.strings.len() && m.strings[name_id] == "prototype" {
+                                classes[cidx].disqualified = true
+                            }
+                        }
+                        if cls_vals[fi].lookup(val) is .Some(cidx) { classes[cidx].disqualified = true }
+                        if proto_v.lookup(val) is .Some(cidx) { classes[cidx].disqualified = true }
+                        if proto_v.lookup(obj) is .Some(cidx) {
+                            if !is_init || name_id >= m.strings.len() {
+                                classes[cidx].disqualified = true
+                            } else {
+                                let mn = m.strings[name_id]
+                                if classes[cidx].field_names.contains(mn) {
+                                    classes[cidx].disqualified = true
+                                } else if cfn.lookup(val) is .Some(mfi)
+                                    && (fn_clo_uses.lookup(mfi) ?? 0u64) == 1u64
+                                    && opt_arena_cls_is_eligible_method(m.functions[mfi])
+                                {
+                                    classes[cidx].own_methods.insert(mn.clone(), m.functions[mfi].id)
+                                    classes[cidx].own_method_list.push((mn.clone(), m.functions[mfi].id))
+                                } else {
+                                    if !classes[cidx].own_bad_methods.contains(mn) {
+                                        classes[cidx].own_bad_methods.insert(mn.clone())
+                                        classes[cidx].own_bad_list.push(mn.clone())
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .IcCallMethod { recv, name_id, args, .. } => {
+                        let is_defprop = is_init && obj_v.contains(recv)
+                            && name_id < m.strings.len() && m.strings[name_id] == "defineProperty"
+                            && args.len() >= 3u64
+                        if is_defprop {
+                            if proto_v.lookup(args[0]) is .Some(cidx) {
+                                if cstrs.lookup(args[1]) is .Some(pk) {
+                                    if !classes[cidx].accessor_props.contains(pk) {
+                                        classes[cidx].accessor_props.insert(pk.clone())
+                                        classes[cidx].accessor_prop_list.push(pk.clone())
+                                    }
+                                    if !classes[cidx].own_bad_methods.contains(pk) {
+                                        classes[cidx].own_bad_methods.insert(pk.clone())
+                                        classes[cidx].own_bad_list.push(pk.clone())
+                                    }
+                                } else {
+                                    classes[cidx].disqualified = true
+                                }
+                            }
+                        } else {
+                            if cls_vals[fi].lookup(recv) is .Some(cidx) { classes[cidx].disqualified = true }
+                            if proto_v.lookup(recv) is .Some(cidx) { classes[cidx].disqualified = true }
+                            for a in args {
+                                if cls_vals[fi].lookup(a) is .Some(cidx) { classes[cidx].disqualified = true }
+                                if proto_v.lookup(a) is .Some(cidx) { classes[cidx].disqualified = true }
+                            }
+                        }
+                    },
+                    _ => {
+                        let uses: Vec<u64> = []
+                        ssa_inst_uses(inst, mut uses)
+                        for u in uses {
+                            if cls_vals[fi].lookup(u) is .Some(cidx) { classes[cidx].disqualified = true }
+                            if proto_v.lookup(u) is .Some(cidx) { classes[cidx].disqualified = true }
+                        }
+                    },
+                }
+            }
+            let tuses: Vec<u64> = []
+            ssa_term_uses(b.term, mut tuses)
+            for u in tuses {
+                if cls_vals[fi].lookup(u) is .Some(cidx) { classes[cidx].disqualified = true }
+                if proto_v.lookup(u) is .Some(cidx) { classes[cidx].disqualified = true }
+            }
+        }
+    }
+
+    // Also disqualify any class whose `cls_val` was mixed in any function.
+    // Link `super_fi` and verify derived constructors have matching `super_cls_map` + `super_call_ok`.
+    for cidx in 0u64..classes.len() {
+        if classes[cidx].has_super_call && !classes[cidx].super_call_ok {
+            classes[cidx].disqualified = true
+        }
+        if super_cls_map.lookup(cidx) is .Some(pcidx) {
+            classes[cidx].super_fi = .Some(classes[pcidx].ctor_fi)
+            if !classes[cidx].has_super_call {
+                classes[cidx].disqualified = true
+            }
+        } else if classes[cidx].has_super_call {
+            classes[cidx].disqualified = true
+        }
+    }
+
+    // Propagate disqualifications & check cycle-free inheritance chains.
+    let prop_iter: u64 = 0u64
+    let prop_changed = true
+    while prop_changed && prop_iter < 8u64 {
+        prop_changed = false
+        prop_iter += 1u64
+        for cidx in 0u64..classes.len() {
+            if classes[cidx].disqualified { continue }
+            if super_cls_map.lookup(cidx) is .Some(pcidx) {
+                if pcidx == cidx || classes[pcidx].disqualified {
+                    classes[cidx].disqualified = true
+                    prop_changed = true
+                }
+            }
+        }
+    }
+
+    // Merge inherited methods and accessor props from parent -> child.
+    for cidx in 0u64..classes.len() {
+        if classes[cidx].disqualified { continue }
+        let chain: Vec<u64> = [] // child -> ... -> root
+        let cur: Option<u64> = .Some(cidx)
+        let depth: u64 = 0u64
+        let ok_chain = true
+        while cur is .Some(ci) {
+            if depth >= 16u64 { ok_chain = false; break }
+            chain.push(ci)
+            cur = super_cls_map.lookup(ci)
+            depth += 1u64
+        }
+        if !ok_chain {
+            classes[cidx].disqualified = true
+            continue
+        }
+        // Walk root -> child so child overrides parent.
+        let merged_methods: Map<str, u64> = Map.new()
+        let merged_keys: Vec<str> = []
+        let merged_keys_seen: Set<str> = Set.new()
+        let merged_acc_list: Vec<str> = []
+        let k = chain.len()
+        while k > 0u64 {
+            k -= 1u64
+            let ci = chain[k]
+            for ap in classes[ci].accessor_prop_list {
+                merged_acc_list.push(ap.clone())
+            }
+            for bm in classes[ci].own_bad_list {
+                merged_methods.remove(bm)
+            }
+            for (mn, fid) in classes[ci].own_method_list {
+                merged_methods.insert(mn.clone(), fid)
+                if !merged_keys_seen.contains(mn) {
+                    merged_keys_seen.insert(mn.clone())
+                    merged_keys.push(mn.clone())
+                }
+            }
+        }
+        // Disqualify if any inherited accessor collides with an own field name.
+        for ap in merged_acc_list {
+            if classes[cidx].field_names.contains(ap) {
+                classes[cidx].disqualified = true
+            }
+        }
+        classes[cidx].all_methods = move merged_methods
+        classes[cidx].all_method_keys = move merged_keys
+    }
+
+    // Build method dispatch table: `mname -> Vec<(shape_id, fn_id, js_param_count, has_this)>`
+    // only over non-disqualified classes with at least one `Construct` site.
+    let method_cands: Map<str, Vec<(u64, u64, u64, bool)>> = Map.new()
+    let eligible_count: u64 = 0u64
+    for cidx in 0u64..classes.len() {
+        if classes[cidx].disqualified { continue }
+        eligible_count += 1u64
+        if !classes[cidx].has_construct_site { continue }
+        let sid = classes[cidx].shape_id
+        for mn in classes[cidx].all_method_keys {
+            let fid = match classes[cidx].all_methods.lookup(mn) {
+                .Some(id) => id,
+                .None => continue,
+            }
+            if opt_arena_cls_skip_method_name(mn) { continue }
+            if classes[cidx].field_names.contains(mn) { continue }
+            let (js_pc, wants_this) = match fn_id_to_idx.lookup(fid) {
+                .Some(mfi) => (m.functions[mfi].js_param_count, m.functions[mfi].has_this),
+                .None => continue,
+            }
+            let list = match method_cands.lookup(mn) {
+                .Some(xs) => xs.clone(),
+                .None => [],
+            }
+            list.push((sid, fid, js_pc, wants_this))
+            method_cands.insert(mn.clone(), move list)
+        }
+    }
+    if eligible_count == 0u64 { return 0u64 }
+
+    let rewritten: u64 = 0u64
+    // 1. Rewrite derived class `SuperCall` -> `OPT_ARENA_SUPER_CALL_INTR(this, super_ctor, ...args)`.
+    for cidx in 0u64..classes.len() {
+        if classes[cidx].disqualified || !classes[cidx].has_super_call { continue }
+        let fi = classes[cidx].ctor_fi
+        let bi = classes[cidx].super_call_bb
+        let ii = classes[cidx].super_call_ii
+        let this_pv = m.functions[fi].blocks[0].params[0].val
+        match m.functions[fi].blocks[bi].insts[ii] {
+            .SuperCall { dst, super_ctor, args, tv } => {
+                let nargs: Vec<u64> = [this_pv, super_ctor]
+                for a in args { nargs.push(a) }
+                m.functions[fi].blocks[bi].insts[ii] = .IntrinsicCall {
+                    dst,
+                    intrinsic_id: OPT_ARENA_SUPER_CALL_INTR,
+                    args: move nargs,
+                    tv,
+                }
+                rewritten += 1u64
+            },
+            _ => {},
+        }
+    }
+
+    // 2. Rewrite non-init `Construct` -> `OPT_ARENA_CLS_NEW_BASE_INTR + shape_id`.
+    let any_cls_new = false
+    for fi in 0u64..nfns {
+        if opt_arena_cls_is_init_fn(m, m.functions[fi].id) { continue }
+        for bi in 0u64..m.functions[fi].blocks.len() {
+            for ii in 0u64..m.functions[fi].blocks[bi].insts.len() {
+                match m.functions[fi].blocks[bi].insts[ii] {
+                    .Construct { dst, ctor, args, tv } => {
+                        if !cls_val_mixed[fi].contains(ctor) {
+                            if cls_vals[fi].lookup(ctor) is .Some(cidx) {
+                                if !classes[cidx].disqualified {
+                                    let nargs: Vec<u64> = [ctor]
+                                    for a in args { nargs.push(a) }
+                                    m.functions[fi].blocks[bi].insts[ii] = .IntrinsicCall {
+                                        dst,
+                                        intrinsic_id: OPT_ARENA_CLS_NEW_BASE_INTR + classes[cidx].shape_id.to_u32(),
+                                        args: move nargs,
+                                        tv,
+                                    }
+                                    any_cls_new = true
+                                    rewritten += 1u64
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    if any_cls_new {
+        let _ = ssa_intern_string(mut m, "prototype")
+    }
+
+    // 3. Devirtualize eligible `IcCallMethod` sites (and single-use `IcGet` + `CallIndirect`
+    // method calls on the same receiver) via `IsShape` guards into `CallDirect`.
+    for fi in 0u64..nfns {
+        if opt_arena_cls_is_init_fn(m, m.functions[fi].id) { continue }
+        let use_counts = opt_shapes_count_val_uses(m.functions[fi])
+        let next_bb_id: u64 = 0u64
+        for b in m.functions[fi].blocks {
+            if b.id >= next_bb_id { next_bb_id = b.id + 1u64 }
+        }
+        // Track non-object scalar value defs conservatively so we don't emit dead guards on strings/numbers.
+        let scalar_vals: Set<u64> = Set.new()
+        for b in m.functions[fi].blocks {
+            for p in b.params {
+                if p.ty is .I32 | .F64 | .Bool | .Str | .Null | .Undefined {
+                    scalar_vals.insert(p.val)
+                }
+            }
+            for inst in b.insts {
+                if ssa_inst_def(inst) is .Some(dv) {
+                    let tv = ssa_inst_typed_val(inst)
+                    if tv.ty is .I32 | .F64 | .Bool | .Str | .Null | .Undefined {
+                        scalar_vals.insert(dv)
+                    }
+                }
+            }
+        }
+        // Walk blocks including split `cls.join` tails, skipping fallback `cls.fb` blocks.
+        let fb_bbs: Set<u64> = Set.new()
+        let bi: u64 = 0u64
+        while bi < m.functions[fi].blocks.len() {
+            if fb_bbs.contains(m.functions[fi].blocks[bi].id) {
+                bi += 1u64
+                continue
+            }
+            // Fold single-use `callee = ic.get #site recv."mname"` + `call.indirect callee(this=recv, args)`
+            // into `ic.call #site recv."mname"(args)` when intervening ops cannot mutate `recv`/prototype.
+            let n_insts = m.functions[fi].blocks[bi].insts.len()
+            let folded_any = false
+            for ci in 0u64..n_insts {
+                let cinst = m.functions[fi].blocks[bi].insts[ci]
+                if cinst is .CallIndirect { dst, callee, this_val, args, tv } {
+                    if !scalar_vals.contains(this_val) && (use_counts.lookup(callee) ?? 0u64) == 1u64 {
+                        let gi_opt: Option<(u64, u32, u64)> = .None
+                        let gi = ci
+                        while gi > 0u64 {
+                            gi -= 1u64
+                            let ginst = m.functions[fi].blocks[bi].insts[gi]
+                            if ginst is .IcGet { dst: gd, site_id, obj, name_id, .. } && gd == callee && obj == this_val {
+                                if name_id < m.strings.len() && method_cands.contains(m.strings[name_id]) {
+                                    gi_opt = .Some((gi, site_id, name_id))
+                                }
+                                break
+                            }
+                            let safe_between = match ginst {
+                                .ConstI32 { .. } | .ConstF64 { .. } | .ConstBool { .. }
+                                | .ConstStr { .. } | .ConstNull { .. } | .ConstUndef { .. }
+                                | .LoadLocal { .. } | .CellGet { .. } | .ModuleGet { .. }
+                                | .BinOp { .. } | .UnaryOp { .. }
+                                | .IcGetElem { .. } | .Narrow { .. } | .RcDup { .. }
+                                | .BoxJsVal { .. } | .UnboxJsVal { .. }
+                                | .ArrayNew { .. } => true,
+                                .ArrayPush { arr, .. } => arr != this_val,
+                                .IntrinsicCall { intrinsic_id, .. } => {
+                                    intrinsic_id >= OPT_ARENA_CLS_NEW_BASE_INTR
+                                        && intrinsic_id <= OPT_ARENA_CLS_NEW_BASE_INTR + OPT_ARENA_CLS_NEW_MAX_SHAPE.to_u32()
+                                },
+                                _ => false,
+                            }
+                            if !safe_between { break }
+                        }
+                        if gi_opt is .Some((found_gi, site_id, name_id)) {
+                            let new_insts: Vec<SsaInst> = []
+                            for k in 0u64..n_insts {
+                                if k == found_gi { continue }
+                                if k == ci {
+                                    new_insts.push(.IcCallMethod {
+                                        dst,
+                                        site_id,
+                                        recv: this_val,
+                                        name_id,
+                                        args: args.clone(),
+                                        tv,
+                                    })
+                                } else {
+                                    new_insts.push(m.functions[fi].blocks[bi].insts[k].clone())
+                                }
+                            }
+                            m.functions[fi].blocks[bi].insts = move new_insts
+                            folded_any = true
+                            break
+                        }
+                    }
+                }
+            }
+            if folded_any { continue }
+            let split_at: Option<(u64, Vec<(u64, u64, bool)>, SsaInst, u64, u64, Vec<u64>, SsaTypedVal)> = .None
+            for ii in 0u64..m.functions[fi].blocks[bi].insts.len() {
+                let inst = m.functions[fi].blocks[bi].insts[ii]
+                if inst is .IcCallMethod { dst, recv, name_id, args, tv, .. } {
+                    if !scalar_vals.contains(recv) && name_id < m.strings.len() {
+                        let mn = m.strings[name_id]
+                        if method_cands.lookup(mn) is .Some(all_cands) {
+                            let matched: Vec<(u64, u64, bool)> = []
+                            for (sid, fid, js_pc, wants_this) in all_cands {
+                                if js_pc == args.len() {
+                                    matched.push((sid, fid, wants_this))
+                                }
+                            }
+                            if matched.len() >= 1u64 && matched.len() <= 6u64 {
+                                split_at = .Some((ii, move matched, inst.clone(), dst, recv, args.clone(), tv))
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if split_at is .Some((ii, cands, orig_ic, dst, recv, args, tv)) {
+                opt_arena_cls_split_devirt(mut m.functions[fi], bi, ii, cands, orig_ic, dst, recv, args, tv, mut next_bb_id, mut fb_bbs)
+                rewritten += 1u64
+            }
+            bi += 1u64
+        }
+    }
+    rewritten
+}
+
 /// Rewrite IC property loads/stores on known shapes and contiguous union ranges
 /// into fixed-offset `FieldGet` / `FieldSet` ops guarded where provenance requires.
 pub fn opt_shapes_module(m: SsaModule, sema: SemaDb) -> (SsaModule, OptShapesStats) {
     let stats = opt_shapes_empty_stats()
     let m_pruned = m.clone()
     let _ = opt_shapes_elim_dead_ctor_stores(mut m_pruned)
+    let _ = opt_shapes_rewrite_arena_classes(mut m_pruned)
     let tbl = opt_shapes_build_table(m_pruned)
     let cat = build_intrinsic_catalog()
     let module_writes_math = opt_shapes_module_writes_math(m_pruned)
@@ -6281,6 +7432,7 @@ pub fn opt_shapes_module(m: SsaModule, sema: SemaDb) -> (SsaModule, OptShapesSta
         ic_site_count: m_pruned.ic_site_count,
         entry_fn_id: m_pruned.entry_fn_id,
         module_init_fn_id: m_pruned.module_init_fn_id,
+        module_init_fn_ids: m_pruned.module_init_fn_ids.clone(),
     }
     (move out, stats)
 }
