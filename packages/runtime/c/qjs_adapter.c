@@ -3039,6 +3039,7 @@ uint64_t jam_qjs_bridge_aot_rt_op(JamRequestCtx *req, uint32_t op, uint64_t a0, 
                 for (uint32_t j = 0u; j < nkeep; j++) {
                     if (ensure_req_handle_cap(q) != 0) {
                         for (uint32_t r = j; r < nkeep; r++) JS_FreeValue(c, keep[r]);
+                        req->has_exception = 1;
                         return JAM_DEOPT_SENTINEL;
                     }
                     size_t idx = q->req_handle_count++;
