@@ -2648,6 +2648,27 @@ priv fn opt_shapes_propagate_homog_array_gets(
     }
 }
 
+priv fn opt_shapes_fwd_val_ok(
+    val_tv: Map<u64, SsaTypedVal>,
+    proven_num: Map<u64, SsaType>,
+    fval: u64,
+) -> bool {
+    match val_tv.lookup(fval) {
+        .Some(ftv) => {
+            let is_scalar_ty = ftv.ty == .F64 || ftv.ty == .I32 || ftv.ty == .Bool
+            if !is_scalar_ty { return false }
+            if ftv.prov == .Proven && ftv.rc == .Unboxed {
+                return true
+            }
+            if proven_num.lookup(fval) is .Some(pt) {
+                return pt == ftv.ty || (pt == .I32 && ftv.ty == .F64)
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
 priv fn opt_shapes_transform_func(
     tbl: OptShapesTable,
     type_table: SsaTypeTable,
@@ -2877,11 +2898,7 @@ priv fn opt_shapes_transform_func(
                         if fwd_clean && otv.prov == .Proven && tv.ty == .Dynamic && tv.prov == .Dynamic && tv.rc == .Owned {
                             if fwd_fields.lookup(obj) is .Some(fm) {
                                 if fm.lookup(fname) is .Some(fval) {
-                                    let fval_ok = match val_tv.lookup(fval) {
-                                        .Some(ftv) => ftv.prov == .Proven && ftv.rc == .Unboxed && (ftv.ty == .F64 || ftv.ty == .I32 || ftv.ty == .Bool),
-                                        .None => false,
-                                    }
-                                    if fval_ok {
+                                    if opt_shapes_fwd_val_ok(val_tv, proven_num, fval) {
                                         cur_block.insts.push(.BoxJsVal { dst, src: fval })
                                         val_tv.insert(dst, SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned })
                                         box_src.insert(dst, fval)
@@ -3092,9 +3109,7 @@ priv fn opt_shapes_transform_func(
                                                 .Some(m0) => m0.clone(),
                                                 .None => Map.new(),
                                             }
-                                            if vtv.prov == .Proven && vtv.rc == .Unboxed
-                                                && (vtv.ty == .F64 || vtv.ty == .I32 || vtv.ty == .Bool)
-                                            {
+                                            if opt_shapes_fwd_val_ok(val_tv, proven_num, val) {
                                                 fm.insert(fname.clone(), val)
                                                 fwd_fields.insert(obj, move fm)
                                                 fwd_epoch.insert(obj, cur_mut_epoch)
@@ -3243,11 +3258,7 @@ priv fn opt_shapes_transform_func(
                             if nid < strings.len() {
                                 let nm = strings[nid]
                                 let fm2 = fm.clone()
-                                let v_ok = match val_tv.lookup(val) {
-                                    .Some(vtv) => vtv.prov == .Proven && vtv.rc == .Unboxed && (vtv.ty == .F64 || vtv.ty == .I32 || vtv.ty == .Bool),
-                                    .None => false,
-                                }
-                                if v_ok {
+                                if opt_shapes_fwd_val_ok(val_tv, proven_num, val) {
                                     fm2.insert(nm.clone(), val)
                                     fwd_list.push((obj, nm.clone(), val))
                                 } else {
@@ -3349,28 +3360,1699 @@ priv fn opt_shapes_transform_func(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Closed-world dead constructor property-store & redundant overwrite elimination.
+// ---------------------------------------------------------------------------
+
+priv fn opt_shapes_is_dyn_code_global(name: str) -> bool {
+    name == "eval" || name == "Function" || name == "Proxy"
+}
+
+priv fn opt_shapes_is_reserved_ctor_prop(name: str) -> bool {
+    name == "__proto__" || name == "prototype" || name == "constructor"
+        || name == "then" || name == "toString" || name == "valueOf" || name == "toJSON"
+}
+
+priv fn opt_shapes_module_has_dyn_code(m: SsaModule) -> bool {
+    for f in m.functions {
+        let cstrs: Map<u64, str> = Map.new()
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .EvalDynamic { .. } => return true,
+                    .ConstStr { dst, str_id } if str_id < m.strings.len() => {
+                        cstrs.insert(dst, m.strings[str_id].clone())
+                    },
+                    .IntrinsicCall { intrinsic_id, args, .. }
+                        if intrinsic_id == 0x10000u32 && args.len() == 1u64 =>
+                    {
+                        if cstrs.lookup(args[0]) is .Some(nm) && opt_shapes_is_dyn_code_global(nm) {
+                            return true
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn opt_shapes_is_object_hazard_method(name: str) -> bool {
+    name == "keys" || name == "values" || name == "entries" || name == "assign"
+        || name == "getOwnPropertyNames" || name == "getOwnPropertySymbols"
+        || name == "getOwnPropertyDescriptors" || name == "getOwnPropertyDescriptor"
+        || name == "getPrototypeOf" || name == "setPrototypeOf"
+        || name == "defineProperty" || name == "defineProperties"
+        || name == "freeze" || name == "seal" || name == "preventExtensions"
+        || name == "hasOwn"
+}
+
+priv fn opt_shapes_is_global_hazard_obj(name: str) -> bool {
+    name == "Reflect" || name == "JSON" || name == "console"
+        || name == "Response" || name == "Request" || name == "Headers"
+        || name == "URL" || name == "URLSearchParams" || name == "structuredClone"
+        || name == "WeakMap" || name == "WeakSet" || name == "Map" || name == "Set"
+}
+
+/// Collect property names that may have a setter defined via `Object.defineProperty`
+/// or `define_accessor`. Sets `has_dyn = true` if a dynamic key or `defineProperties` exists.
+priv fn opt_shapes_collect_setter_props(m: SsaModule) -> (Set<str>, bool) {
+    let setter_props: Set<str> = Set.new()
+    let has_dyn = false
+    for f in m.functions {
+        let cstrs: Map<u64, str> = Map.new()
+        let obj_ctors: Set<u64> = Set.new()
+        let desc_has_set: Set<u64> = Set.new()
+        let non_local_objs: Set<u64> = Set.new()
+        let local_objs: Set<u64> = Set.new()
+        let undef_vals: Set<u64> = Set.new()
+        for b in f.blocks {
+            for p in b.params { non_local_objs.insert(p.val) }
+            for inst in b.insts {
+                match inst {
+                    .ConstUndef { dst } => { undef_vals.insert(dst) },
+                    .ConstStr { dst, str_id } if str_id < m.strings.len() => {
+                        cstrs.insert(dst, m.strings[str_id].clone())
+                    },
+                    .NewObject { dst } | .NewAotObject { dst, .. } => {
+                        local_objs.insert(dst)
+                    },
+                    .IntrinsicCall { dst, intrinsic_id, args, .. }
+                        if intrinsic_id == 0x10000u32 && args.len() == 1u64 =>
+                    {
+                        if cstrs.lookup(args[0]) == .Some("Object") {
+                            obj_ctors.insert(dst)
+                        }
+                    },
+                    .IcSet { obj, name_id, .. } if name_id < m.strings.len() => {
+                        if m.strings[name_id] == "set" {
+                            desc_has_set.insert(obj)
+                        }
+                    },
+                    .FieldSet { obj, shape_id, field_idx, .. } => {
+                        if shape_id < m.shapes.len() && field_idx.to_u64() < m.shapes[shape_id].fields.len() {
+                            let nid = m.shapes[shape_id].fields[field_idx.to_u64()].name_id
+                            if nid < m.strings.len() && m.strings[nid] == "set" {
+                                desc_has_set.insert(obj)
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .IntrinsicCall { intrinsic_id, args, .. } if intrinsic_id == 0x1000Fu32 => {
+                        // `define_accessor(obj, key, getter, setter)`: getter-only (`setter === undef`) cannot intercept writes.
+                        if args.len() >= 4u64 && undef_vals.contains(args[3]) {
+                            // Getter-only namespace/accessor export; safe for writes.
+                        } else if args.len() >= 2u64 {
+                            if cstrs.lookup(args[1]) is .Some(pk) {
+                                setter_props.insert(pk.clone())
+                            } else {
+                                has_dyn = true
+                            }
+                        } else {
+                            has_dyn = true
+                        }
+                    },
+                    .IcCallMethod { recv, name_id, args, .. }
+                        if obj_ctors.contains(recv) && name_id < m.strings.len() =>
+                    {
+                        let mn = m.strings[name_id]
+                        if mn == "defineProperties" || mn == "setPrototypeOf" {
+                            has_dyn = true
+                        } else if mn == "defineProperty" {
+                            if args.len() >= 3u64 {
+                                let key_v = args[1]
+                                let desc_v = args[2]
+                                let is_safe_getter_only = local_objs.contains(desc_v)
+                                    && !non_local_objs.contains(desc_v)
+                                    && !desc_has_set.contains(desc_v)
+                                if !is_safe_getter_only {
+                                    if cstrs.lookup(key_v) is .Some(pk) {
+                                        setter_props.insert(pk.clone())
+                                    } else {
+                                        has_dyn = true
+                                    }
+                                }
+                            } else {
+                                has_dyn = true
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    (move setter_props, has_dyn)
+}
+
+priv fn opt_shapes_is_pure_dead_val_def(inst: SsaInst) -> bool {
+    match inst {
+        .ConstUndef { .. }
+        | .ConstNull { .. }
+        | .ConstBool { .. }
+        | .ConstI32 { .. }
+        | .ConstF64 { .. }
+        | .ConstStr { .. }
+        | .NewObject { .. }
+        | .MakeClosure { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn opt_shapes_sweep_dead_pure_defs(mut f: SsaFunc) -> u64 {
+    let removed: u64 = 0u64
+    let changed = true
+    let iter: u64 = 0u64
+    while changed && iter < 4u64 {
+        changed = false
+        iter += 1u64
+        let used: Set<u64> = Set.new()
+        let tuses: Vec<u64> = []
+        for b in f.blocks {
+            for inst in b.insts {
+                tuses = []
+                ssa_inst_uses(inst, mut tuses)
+                for u in tuses { used.insert(u) }
+            }
+            tuses = []
+            ssa_term_uses(b.term, mut tuses)
+            for u in tuses { used.insert(u) }
+        }
+        for bi in 0u64..f.blocks.len() {
+            let kept: Vec<SsaInst> = []
+            for inst in f.blocks[bi].insts {
+                let drop = match ssa_inst_def(inst) {
+                    .Some(d) => opt_shapes_is_pure_dead_val_def(inst) && !used.contains(d),
+                    .None => false,
+                }
+                if drop {
+                    removed += 1u64
+                    changed = true
+                } else {
+                    kept.push(inst.clone())
+                }
+            }
+            f.blocks[bi].insts = move kept
+        }
+    }
+    removed
+}
+
+/// Eliminate straight-line redundant `this.P = const/new {}` writes in constructors
+/// immediately overwritten by a later `this.P = val` with no intervening call, read,
+/// or escape of `this`.
+priv fn opt_shapes_local_ctor_overwrite_elim(
+    strings: Vec<str>,
+    mut f: SsaFunc,
+    setter_props: Set<str>,
+    has_dyn_setter: bool,
+) -> u64 {
+    if !f.is_ctor || !f.has_this || f.blocks.is_empty() || has_dyn_setter { return 0u64 }
+    if f.blocks[0].params.is_empty() { return 0u64 }
+    let this_v = f.blocks[0].params[0].val
+    let this_aliases: Set<u64> = Set.new()
+    this_aliases.insert(this_v)
+    let pure_const_or_obj: Set<u64> = Set.new()
+    let def_counts: Map<u64, u64> = Map.new()
+    let use_counts: Map<u64, u64> = Map.new()
+    let tuses: Vec<u64> = []
+    for b in f.blocks {
+        for inst in b.insts {
+            tuses = []
+            ssa_inst_uses(inst, mut tuses)
+            for u in tuses {
+                use_counts.insert(u, (use_counts.lookup(u) ?? 0u64) + 1u64)
+            }
+        }
+        tuses = []
+        ssa_term_uses(b.term, mut tuses)
+        for u in tuses {
+            use_counts.insert(u, (use_counts.lookup(u) ?? 0u64) + 1u64)
+        }
+    }
+    for inst in f.blocks[0].insts {
+        match inst {
+            .Narrow { dst, src, .. } | .RcDup { dst, src } => {
+                if this_aliases.contains(src) { this_aliases.insert(dst) }
+            },
+            .ConstUndef { dst } | .ConstNull { dst } | .ConstBool { dst, .. }
+            | .ConstI32 { dst, .. } | .ConstF64 { dst, .. } | .ConstStr { dst, .. } => {
+                pure_const_or_obj.insert(dst)
+            },
+            .NewObject { dst } => {
+                if (use_counts.lookup(dst) ?? 0u64) == 1u64 {
+                    pure_const_or_obj.insert(dst)
+                }
+            },
+            _ => {},
+        }
+        let _ = def_counts
+    }
+    let last_store: Map<str, u64> = Map.new()
+    let dead_iis: Set<u64> = Set.new()
+    let b0 = f.blocks[0]
+    for ii in 0u64..b0.insts.len() {
+        let inst = b0.insts[ii]
+        match inst {
+            .IcSet { obj, name_id, val, .. }
+                if this_aliases.contains(obj) && !this_aliases.contains(val) && name_id < strings.len() =>
+            {
+                let pn = strings[name_id]
+                if !setter_props.contains(pn) && !opt_shapes_is_reserved_ctor_prop(pn) {
+                    if last_store.lookup(pn) is .Some(prev_ii) {
+                        dead_iis.insert(prev_ii)
+                    }
+                    if pure_const_or_obj.contains(val) {
+                        last_store.insert(pn.clone(), ii)
+                    } else {
+                        last_store.remove(pn)
+                    }
+                }
+            },
+            .ConstUndef { .. } | .ConstNull { .. } | .ConstBool { .. }
+            | .ConstI32 { .. } | .ConstF64 { .. } | .ConstStr { .. }
+            | .NewObject { .. } | .CheckInterrupt => {},
+            .Narrow { src, .. } | .RcDup { src, .. } => {
+                if this_aliases.contains(src) {
+                    // Aliasing `this` only creates another handle; does not read fields.
+                }
+            },
+            .MakeClosure { .. } => {
+                // Creating a closure capturing `this` does not read or execute on `this`.
+            },
+            _ => {
+                last_store = Map.new()
+            },
+        }
+    }
+    if dead_iis.is_empty() { return 0u64 }
+    let kept: Vec<SsaInst> = []
+    let removed: u64 = 0u64
+    for ii in 0u64..b0.insts.len() {
+        if dead_iis.contains(ii) {
+            removed += 1u64
+        } else {
+            kept.push(b0.insts[ii].clone())
+        }
+    }
+    f.blocks[0].insts = move kept
+    let _ = opt_shapes_sweep_dead_pure_defs(mut f)
+    removed
+}
+
+priv fn opt_shapes_mark_ctor_set(
+    mut m_vals: Vec<Set<u64>>,
+    fi: u64,
+    v: u64,
+) -> bool {
+    if m_vals[fi].contains(v) { return false }
+    m_vals[fi].insert(v)
+    true
+}
+
+priv fn opt_shapes_resolve_field_name(m: SsaModule, shape_id: u64, field_idx: u32) -> Option<str> {
+    if shape_id >= m.shapes.len() { return .None }
+    let idx = field_idx.to_u64()
+    if idx >= m.shapes[shape_id].fields.len() { return .None }
+    let nid = m.shapes[shape_id].fields[idx].name_id
+    if nid >= m.strings.len() { return .None }
+    .Some(m.strings[nid].clone())
+}
+
+/// Closed-world dead constructor property-store elimination.
+/// Runs a fixpoint eliminating pure `this.P = const / MakeClosure / {}` stores on
+/// non-escaping class constructors whose property `P` is never read anywhere in live
+/// code (or never read on any value that may alias an instance of that class).
+priv fn opt_shapes_elim_dead_ctor_stores(mut m: SsaModule) -> u64 {
+    if m.functions.is_empty() { return 0u64 }
+    let (setter_props, has_dyn_setter) = opt_shapes_collect_setter_props(m)
+    let removed: u64 = 0u64
+    for fi in 0u64..m.functions.len() {
+        removed += opt_shapes_local_ctor_overwrite_elim(m.strings, mut m.functions[fi], setter_props, has_dyn_setter)
+    }
+    if has_dyn_setter || opt_shapes_module_has_dyn_code(m) {
+        return removed
+    }
+
+    let nfns = m.functions.len()
+    let fn_id_to_idx: Map<u64, u64> = Map.new()
+    let init_fn_ids: Set<u64> = Set.new()
+    if m.module_init_fn_id is .Some(mid) { init_fn_ids.insert(mid) }
+    for mid in m.module_init_fn_ids { init_fn_ids.insert(mid) }
+    if m.entry_fn_id is .Some(eid) { init_fn_ids.insert(eid) }
+    let ns_get_ids: Set<u64> = Set.new()
+    for fi in 0u64..nfns {
+        let f = m.functions[fi]
+        fn_id_to_idx.insert(f.id, fi)
+        if f.name.starts_with("__jam_ns_get_") {
+            ns_get_ids.insert(f.id)
+        } else if f.is_exported || f.name.starts_with("__jam_mod_") {
+            init_fn_ids.insert(f.id)
+        }
+    }
+    // Keep any `__jam_ns_get_*` live if referenced by a `define_accessor` whose target
+    // object is read with a matching prop name or escapes outside `mod_init`, or if
+    // referenced anywhere outside `define_accessor`.
+    let ns_getter_used: Set<u64> = Set.new()
+    for fi in 0u64..nfns {
+        let f = m.functions[fi]
+        let cstrs: Map<u64, str> = Map.new()
+        let cl_fn: Map<u64, u64> = Map.new()
+        let acc_cl: Set<u64> = Set.new()
+        let ns_objs: Set<u64> = Set.new()
+        let ns_prop_getter: Vec<(u64, str, u64)> = []
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .ConstStr { dst, str_id } if str_id < m.strings.len() => {
+                        cstrs.insert(dst, m.strings[str_id].clone())
+                    },
+                    .MakeClosure { dst, fn_id, .. } if ns_get_ids.contains(fn_id) => {
+                        cl_fn.insert(dst, fn_id)
+                    },
+                    .IntrinsicCall { intrinsic_id, args, .. }
+                        if intrinsic_id == 0x1000Fu32 && args.len() >= 3u64 =>
+                    {
+                        if cl_fn.lookup(args[2]) is .Some(gfn) {
+                            acc_cl.insert(args[2])
+                            ns_objs.insert(args[0])
+                            if cstrs.lookup(args[1]) is .Some(pn) {
+                                ns_prop_getter.push((args[0], pn.clone(), gfn))
+                            } else {
+                                ns_getter_used.insert(gfn)
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        // Any non-`define_accessor` use of a `__jam_ns_get_*` closure marks it live.
+        let tuses: Vec<u64> = []
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .IntrinsicCall { intrinsic_id, .. } && intrinsic_id == 0x1000Fu32 {
+                    continue
+                }
+                tuses = []
+                ssa_inst_uses(inst, mut tuses)
+                for u in tuses {
+                    if cl_fn.lookup(u) is .Some(gfn) { ns_getter_used.insert(gfn) }
+                }
+            }
+            tuses = []
+            ssa_term_uses(b.term, mut tuses)
+            for u in tuses {
+                if cl_fn.lookup(u) is .Some(gfn) { ns_getter_used.insert(gfn) }
+            }
+        }
+        // If an `ns_obj` is ever passed to `set_entry_obj` / `ret` / escaped outside `define_accessor`,
+        // conservatively mark all its getters live.
+        let ns_escaped: Set<u64> = Set.new()
+        let ns_read_props: Set<str> = Set.new()
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .IntrinsicCall { intrinsic_id, args, .. } if intrinsic_id == 0x1000Fu32 => {},
+                    .IcGet { obj, name_id, .. } | .IcCallMethod { recv: obj, name_id, .. }
+                        if ns_objs.contains(obj) =>
+                    {
+                        if name_id < m.strings.len() {
+                            ns_read_props.insert(m.strings[name_id].clone())
+                        } else {
+                            ns_escaped.insert(obj)
+                        }
+                    },
+                    .NewObject { .. } | .ConstStr { .. } | .MakeClosure { .. } => {},
+                    _ => {
+                        tuses = []
+                        ssa_inst_uses(inst, mut tuses)
+                        for u in tuses {
+                            if ns_objs.contains(u) { ns_escaped.insert(u) }
+                        }
+                    },
+                }
+            }
+            tuses = []
+            ssa_term_uses(b.term, mut tuses)
+            for u in tuses {
+                if ns_objs.contains(u) { ns_escaped.insert(u) }
+            }
+        }
+        for (nobj, pn, gfn) in ns_prop_getter {
+            if ns_escaped.contains(nobj) || ns_read_props.contains(pn) {
+                ns_getter_used.insert(gfn)
+            }
+        }
+        let _ = acc_cl
+    }
+    for fi in 0u64..nfns {
+        let fid = m.functions[fi].id
+        if ns_get_ids.contains(fid) && ns_getter_used.contains(fid) {
+            init_fn_ids.insert(fid)
+        }
+    }
+
+    // Track single-use pure value defs inside each constructor for safe removal.
+    let cand_ctors: Vec<u64> = []
+    for fi in 0u64..nfns {
+        let f = m.functions[fi]
+        if f.is_ctor && f.has_this && !f.is_exported && !f.blocks.is_empty() && !f.blocks[0].params.is_empty() {
+            cand_ctors.push(fi)
+        }
+    }
+    if cand_ctors.is_empty() { return removed }
+
+    // Map closure fn_id -> ctor class ownership when stored strictly on a prototype.
+    // Any fn stored on Object.prototype or into a non-proto slot is treated as general.
+    let cls_mod_slot: Map<u64, u64> = Map.new() // mod_slot -> ctor_fi
+    let proto_fn_owner: Map<u64, u64> = Map.new() // fn_idx -> ctor_fi (only if solely proto method)
+    let proto_fn_mixed: Set<u64> = Set.new()
+    let proto_setter_props_by_fn: Map<u64, Set<str>> = Map.new()
+    for fi in 0u64..nfns {
+        let f = m.functions[fi]
+        let cfn: Map<u64, u64> = Map.new()
+        let cls_v: Map<u64, u64> = Map.new()
+        let proto_v: Map<u64, u64> = Map.new()
+        let cstrs: Map<u64, str> = Map.new()
+        let obj_v: Set<u64> = Set.new()
+        let desc_fns: Map<u64, Vec<u64>> = Map.new()
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .ConstStr { dst, str_id } if str_id < m.strings.len() => {
+                        cstrs.insert(dst, m.strings[str_id].clone())
+                    },
+                    .IntrinsicCall { dst, intrinsic_id, args, .. }
+                        if intrinsic_id == 0x10000u32 && args.len() == 1u64 =>
+                    {
+                        if cstrs.lookup(args[0]) == .Some("Object") { obj_v.insert(dst) }
+                    },
+                    .MakeClosure { dst, fn_id, .. } => {
+                        if fn_id_to_idx.lookup(fn_id) is .Some(tfi) {
+                            cfn.insert(dst, tfi)
+                            if m.functions[tfi].is_ctor { cls_v.insert(dst, tfi) }
+                        }
+                    },
+                    .IntrinsicCall { dst, intrinsic_id, args, .. }
+                        if intrinsic_id == 0x1000Du32 && args.len() >= 1u64 =>
+                    {
+                        if cls_v.lookup(args[0]) is .Some(tfi) { cls_v.insert(dst, tfi) }
+                    },
+                    .NewClass { dst, ctor_fn_id, .. } => {
+                        if fn_id_to_idx.lookup(ctor_fn_id) is .Some(tfi) { cls_v.insert(dst, tfi) }
+                    },
+                    .IcGet { dst, obj, name_id, .. }
+                        if name_id < m.strings.len() && m.strings[name_id] == "prototype" =>
+                    {
+                        if cls_v.lookup(obj) is .Some(tfi) { proto_v.insert(dst, tfi) }
+                    },
+                    .ModuleSet { binding_id, val } => {
+                        if cls_v.lookup(val) is .Some(tfi) {
+                            if cls_mod_slot.lookup(binding_id) is .Some(prev) && prev != tfi {
+                                cls_mod_slot.remove(binding_id)
+                            } else {
+                                cls_mod_slot.insert(binding_id, tfi)
+                            }
+                        }
+                    },
+                    .ModuleGet { dst, binding_id, .. } => {
+                        if cls_mod_slot.lookup(binding_id) is .Some(tfi) { cls_v.insert(dst, tfi) }
+                    },
+                    .IcSet { obj, name_id, val, .. } if name_id < m.strings.len() => {
+                        let pn = m.strings[name_id]
+                        if (pn == "get" || pn == "set" || pn == "value") {
+                            if cfn.lookup(val) is .Some(mfi) {
+                                let list = match desc_fns.lookup(obj) {
+                                    .Some(xs) => xs.clone(),
+                                    .None => [],
+                                }
+                                list.push(mfi)
+                                desc_fns.insert(obj, move list)
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .IcCallMethod { recv, name_id, args, .. }
+                    && obj_v.contains(recv) && name_id < m.strings.len()
+                    && m.strings[name_id] == "defineProperty" && args.len() >= 3u64
+                {
+                    if proto_v.lookup(args[0]) is .Some(owner_fi) {
+                        if desc_fns.lookup(args[2]) is .Some(mfis) {
+                            for mfi in mfis {
+                                match proto_fn_owner.lookup(mfi) {
+                                    .None => proto_fn_owner.insert(mfi, owner_fi),
+                                    .Some(prev) if prev != owner_fi => { proto_fn_mixed.insert(mfi) },
+                                    _ => {},
+                                }
+                            }
+                        }
+                        if cstrs.lookup(args[1]) is .Some(pk) {
+                            let ps = match proto_setter_props_by_fn.lookup(owner_fi) {
+                                .Some(s0) => s0.clone(),
+                                .None => Set.new(),
+                            }
+                            ps.insert(pk.clone())
+                            proto_setter_props_by_fn.insert(owner_fi, move ps)
+                        }
+                    }
+                }
+                if inst is .IcSet { obj, val, .. } {
+                    if proto_v.lookup(obj) is .Some(owner_fi) {
+                        if cfn.lookup(val) is .Some(mfi) {
+                            match proto_fn_owner.lookup(mfi) {
+                                .None => proto_fn_owner.insert(mfi, owner_fi),
+                                .Some(prev) if prev != owner_fi => { proto_fn_mixed.insert(mfi) },
+                                _ => {},
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Check if any proto_fn_owner fn is also used in a non-proto MakeClosure (Wait: inside mod_init it's once).
+    let proto_fn_uses: Map<u64, u64> = Map.new()
+    for fi in 0u64..nfns {
+        for b in m.functions[fi].blocks {
+            for inst in b.insts {
+                if inst is .MakeClosure { fn_id, .. } {
+                    if fn_id_to_idx.lookup(fn_id) is .Some(tfi) {
+                        proto_fn_uses.insert(tfi, (proto_fn_uses.lookup(tfi) ?? 0u64) + 1u64)
+                    }
+                }
+            }
+        }
+    }
+    let clean_proto_owner: Map<u64, u64> = Map.new()
+    for fi in 0u64..nfns {
+        if !proto_fn_mixed.contains(fi) && (proto_fn_uses.lookup(fi) ?? 0u64) == 1u64 {
+            if proto_fn_owner.lookup(fi) is .Some(owner_fi) {
+                clean_proto_owner.insert(fi, owner_fi)
+            }
+        }
+    }
+
+    // Track which fn_ids are dead across fixpoint iterations.
+    let dead_fns: Set<u64> = Set.new()
+    let round: u64 = 0u64
+    let round_changed = true
+    while round_changed && round < 8u64 {
+        round_changed = false
+        round += 1u64
+
+        // 1. Collect live referenced functions from reachable/live code.
+        //    A closure/async_frame stored ONLY into ModuleSet slots that are never
+        //    ModuleGet-read by any live function does not keep its target fn alive.
+        let mod_slot_read: Set<u64> = Set.new()
+        for fi in 0u64..nfns {
+            if dead_fns.contains(fi) { continue }
+            for b in m.functions[fi].blocks {
+                for inst in b.insts {
+                    if inst is .ModuleGet { binding_id, .. } {
+                        mod_slot_read.insert(binding_id)
+                    }
+                }
+            }
+        }
+        let ref_fns: Set<u64> = Set.new()
+        for fi in 0u64..nfns {
+            let f = m.functions[fi]
+            if dead_fns.contains(fi) { continue }
+            if init_fn_ids.contains(f.id) { ref_fns.insert(fi) }
+            let cl_use_counts: Map<u64, u64> = Map.new()
+            let dead_mod_cl: Set<u64> = Set.new()
+            let tuses_r: Vec<u64> = []
+            for b in f.blocks {
+                for inst in b.insts {
+                    tuses_r = []
+                    ssa_inst_uses(inst, mut tuses_r)
+                    for u in tuses_r {
+                        cl_use_counts.insert(u, (cl_use_counts.lookup(u) ?? 0u64) + 1u64)
+                    }
+                }
+                tuses_r = []
+                ssa_term_uses(b.term, mut tuses_r)
+                for u in tuses_r {
+                    cl_use_counts.insert(u, (cl_use_counts.lookup(u) ?? 0u64) + 1u64)
+                }
+            }
+            for b in f.blocks {
+                for inst in b.insts {
+                    if inst is .ModuleSet { binding_id, val } {
+                        if !mod_slot_read.contains(binding_id) && (cl_use_counts.lookup(val) ?? 0u64) == 1u64 {
+                            dead_mod_cl.insert(val)
+                        }
+                    }
+                }
+            }
+            for b in f.blocks {
+                if b.term is .Invoke { fn_id, .. } {
+                    if fn_id_to_idx.lookup(fn_id) is .Some(tfi) { ref_fns.insert(tfi) }
+                }
+                for inst in b.insts {
+                    match inst {
+                        .MakeClosure { dst, fn_id, .. }
+                        | .MakeAsyncFrame { dst, fn_id, .. } => {
+                            if !dead_mod_cl.contains(dst) {
+                                if fn_id_to_idx.lookup(fn_id) is .Some(tfi) { ref_fns.insert(tfi) }
+                            }
+                        },
+                        .CallDirect { fn_id, .. } => {
+                            if fn_id_to_idx.lookup(fn_id) is .Some(tfi) { ref_fns.insert(tfi) }
+                        },
+                        .NewClass { ctor_fn_id, .. } => {
+                            if fn_id_to_idx.lookup(ctor_fn_id) is .Some(tfi) { ref_fns.insert(tfi) }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+        // Mark unreferenced non-init/non-exported functions dead.
+        for fi in 0u64..nfns {
+            if !dead_fns.contains(fi) && !ref_fns.contains(fi) && !init_fn_ids.contains(m.functions[fi].id) {
+                dead_fns.insert(fi)
+                round_changed = true
+            }
+        }
+
+        // 2. Collect global read props and global hazard props across live functions.
+        let global_read_props: Set<str> = Set.new()
+        for fi in 0u64..nfns {
+            if dead_fns.contains(fi) { continue }
+            let f = m.functions[fi]
+            let cstrs: Map<u64, str> = Map.new()
+            for b in f.blocks {
+                for inst in b.insts {
+                    match inst {
+                        .ConstStr { dst, str_id } if str_id < m.strings.len() => {
+                            cstrs.insert(dst, m.strings[str_id].clone())
+                        },
+                        .IcGet { name_id, .. } | .IcCallMethod { name_id, .. }
+                            if name_id < m.strings.len() =>
+                        {
+                            global_read_props.insert(m.strings[name_id].clone())
+                        },
+                        .FieldGet { shape_id, field_idx, .. } => {
+                            if opt_shapes_resolve_field_name(m, shape_id, field_idx) is .Some(pn) {
+                                global_read_props.insert(pn)
+                            }
+                        },
+                        .IcGetElem { key, .. } => {
+                            if cstrs.lookup(key) is .Some(pk) {
+                                global_read_props.insert(pk.clone())
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+
+        // 3. For each candidate constructor, run conservative alias/escape/read check.
+        for cfi in cand_ctors {
+            if dead_fns.contains(cfi) { continue }
+            let cf = m.functions[cfi]
+            let c_this = cf.blocks[0].params[0].val
+
+            // Identify single-use pure candidate stores on `this` in `cf`.
+            let c_use_counts: Map<u64, u64> = Map.new()
+            let tuses: Vec<u64> = []
+            for b in cf.blocks {
+                for inst in b.insts {
+                    tuses = []
+                    ssa_inst_uses(inst, mut tuses)
+                    for u in tuses { c_use_counts.insert(u, (c_use_counts.lookup(u) ?? 0u64) + 1u64) }
+                }
+                tuses = []
+                ssa_term_uses(b.term, mut tuses)
+                for u in tuses { c_use_counts.insert(u, (c_use_counts.lookup(u) ?? 0u64) + 1u64) }
+            }
+            let c_this_aliases: Set<u64> = Set.new()
+            c_this_aliases.insert(c_this)
+            let c_pure_def: Map<u64, bool> = Map.new()
+            let cand_props: Set<str> = Set.new()
+            let cand_prop_list: Vec<str> = []
+            for b in cf.blocks {
+                for inst in b.insts {
+                    match inst {
+                        .Narrow { dst, src, .. } | .RcDup { dst, src } => {
+                            if c_this_aliases.contains(src) { c_this_aliases.insert(dst) }
+                        },
+                        .ConstUndef { dst } | .ConstNull { dst } | .ConstBool { dst, .. }
+                        | .ConstI32 { dst, .. } | .ConstF64 { dst, .. } | .ConstStr { dst, .. } => {
+                            c_pure_def.insert(dst, true)
+                        },
+                        .MakeClosure { dst, .. } | .NewObject { dst } => {
+                            if (c_use_counts.lookup(dst) ?? 0u64) == 1u64 {
+                                c_pure_def.insert(dst, true)
+                            }
+                        },
+                        .IcSet { obj, name_id, val, .. }
+                            if c_this_aliases.contains(obj) && name_id < m.strings.len() =>
+                        {
+                            let pn = m.strings[name_id]
+                            if (c_pure_def.lookup(val) ?? false) && !setter_props.contains(pn) && !opt_shapes_is_reserved_ctor_prop(pn) {
+                                if !cand_props.contains(pn) {
+                                    cand_props.insert(pn.clone())
+                                    cand_prop_list.push(pn.clone())
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            if cand_prop_list.is_empty() { continue }
+
+            // Check whether ANY candidate prop is dead globally (fast path!).
+            let any_global_dead = false
+            for pn in cand_prop_list {
+                if !global_read_props.contains(pn) { any_global_dead = true }
+            }
+
+            // Build `tainted[fi]` = values that may alias an instance of `cfi`, and
+            // check for ANY hazard escape or read on tainted values.
+            let tainted: Vec<Set<u64>> = []
+            let deep_tainted: Vec<Set<u64>> = []
+            for _ in 0u64..nfns { tainted.push(Set.new()); deep_tainted.push(Set.new()) }
+            tainted[cfi].insert(c_this)
+            deep_tainted[cfi].insert(c_this)
+            let props_holding_c: Set<str> = Set.new()
+            let mod_slots_holding_c: Set<u64> = Set.new()
+            let arr_holding_c: Vec<Set<u64>> = []
+            for _ in 0u64..nfns { arr_holding_c.push(Set.new()) }
+            let cap_fns_tainted: Set<u64> = Set.new()
+            let param_fns_tainted: Set<u64> = Set.new()
+            let fn_returns_c: Set<u64> = Set.new()
+            let passed_to_unknown_cb = false
+            let disqualified = false
+
+            // Seed `Construct` sites of `cfi` and prototype methods owned by `cfi`.
+            // Propagate `cls_vals` across locals, cells, module slots, NewClass, and
+            // closure/async_frame captures so cell-captured classes (e.g. `export default { fetch() { new C() } }`)
+            // are tracked soundly. Disqualify `cfi` if its constructor value escapes into an
+            // untracked call/property/array/return.
+            let cls_vals: Vec<Set<u64>> = []
+            let cls_slots_all: Vec<Set<u64>> = []
+            for _ in 0u64..nfns { cls_vals.push(Set.new()); cls_slots_all.push(Set.new()) }
+            let cls_mod_slots: Set<u64> = Set.new()
+            let cv_iter: u64 = 0u64
+            let cv_changed = true
+            while cv_changed && cv_iter < 8u64 {
+                cv_changed = false
+                cv_iter += 1u64
+                for fi in 0u64..nfns {
+                    if dead_fns.contains(fi) { continue }
+                    let f = m.functions[fi]
+                    let cls_cells: Set<u64> = Set.new()
+                    let load_src_slot: Map<u64, u64> = Map.new()
+                    for b in f.blocks {
+                        for inst in b.insts {
+                            if inst is .LoadLocal { dst, slot } {
+                                load_src_slot.insert(dst, slot)
+                            }
+                        }
+                    }
+                    for b in f.blocks {
+                        for inst in b.insts {
+                            match inst {
+                                .MakeClosure { dst, fn_id, .. } if fn_id == cf.id => {
+                                    if opt_shapes_mark_ctor_set(mut cls_vals, fi, dst) { cv_changed = true }
+                                },
+                                .NewClass { dst, ctor_fn_id, .. } if ctor_fn_id == cf.id => {
+                                    if opt_shapes_mark_ctor_set(mut cls_vals, fi, dst) { cv_changed = true }
+                                },
+                                .ModuleGet { dst, binding_id, .. }
+                                    if cls_mod_slot.lookup(binding_id) == .Some(cfi) || cls_mod_slots.contains(binding_id) =>
+                                {
+                                    if opt_shapes_mark_ctor_set(mut cls_vals, fi, dst) { cv_changed = true }
+                                },
+                                .ModuleSet { binding_id, val } if cls_vals[fi].contains(val) => {
+                                    if !cls_mod_slots.contains(binding_id) {
+                                        cls_mod_slots.insert(binding_id)
+                                        cv_changed = true
+                                    }
+                                },
+                                .IntrinsicCall { dst, intrinsic_id, args, .. }
+                                    if intrinsic_id == 0x1000Du32 && args.len() >= 1u64 =>
+                                {
+                                    if cls_vals[fi].contains(args[0]) {
+                                        if opt_shapes_mark_ctor_set(mut cls_vals, fi, dst) { cv_changed = true }
+                                    }
+                                },
+                                .Narrow { dst, src, .. } | .RcDup { dst, src }
+                                | .BoxJsVal { dst, src } | .UnboxJsVal { dst, src, .. } => {
+                                    if cls_vals[fi].contains(src) {
+                                        if opt_shapes_mark_ctor_set(mut cls_vals, fi, dst) { cv_changed = true }
+                                    }
+                                },
+                                .StoreLocal { slot, src } if cls_vals[fi].contains(src) => {
+                                    if opt_shapes_mark_ctor_set(mut cls_slots_all, fi, slot) { cv_changed = true }
+                                },
+                                .LoadLocal { dst, slot } if cls_slots_all[fi].contains(slot) => {
+                                    if opt_shapes_mark_ctor_set(mut cls_vals, fi, dst) { cv_changed = true }
+                                },
+                                .CellNew { dst, init, .. } if cls_vals[fi].contains(init) => {
+                                    cls_cells.insert(dst)
+                                    if opt_shapes_mark_ctor_set(mut cls_vals, fi, dst) { cv_changed = true }
+                                },
+                                .CellSet { cell, val } if cls_vals[fi].contains(val) => {
+                                    cls_cells.insert(cell)
+                                    if opt_shapes_mark_ctor_set(mut cls_vals, fi, cell) { cv_changed = true }
+                                    if load_src_slot.lookup(cell) is .Some(sl) {
+                                        if opt_shapes_mark_ctor_set(mut cls_slots_all, fi, sl) { cv_changed = true }
+                                    }
+                                },
+                                .CellGet { dst, cell } if cls_cells.contains(cell) || cls_vals[fi].contains(cell) => {
+                                    if opt_shapes_mark_ctor_set(mut cls_vals, fi, dst) { cv_changed = true }
+                                },
+                                .MakeClosure { fn_id, captures, .. }
+                                | .MakeAsyncFrame { fn_id, captures, .. } => {
+                                    if fn_id_to_idx.lookup(fn_id) is .Some(tfi) {
+                                        let tf = m.functions[tfi]
+                                        if !tf.blocks.is_empty() {
+                                            let cap_base = if tf.param_count >= tf.capture_count { tf.param_count - tf.capture_count } else { 0u64 }
+                                            for ci in 0u64..captures.len() {
+                                                if cls_vals[fi].contains(captures[ci]) {
+                                                    let pi = cap_base + ci
+                                                    if pi < tf.blocks[0].params.len() {
+                                                        if opt_shapes_mark_ctor_set(mut cls_vals, tfi, tf.blocks[0].params[pi].val) {
+                                                            cv_changed = true
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                .Construct { dst, ctor, .. } if cls_vals[fi].contains(ctor) => {
+                                    tainted[fi].insert(dst)
+                                    deep_tainted[fi].insert(dst)
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                }
+            }
+            for fi in 0u64..nfns {
+                if dead_fns.contains(fi) { continue }
+                let f = m.functions[fi]
+                if clean_proto_owner.lookup(fi) == .Some(cfi) && f.has_this && !f.blocks.is_empty() && !f.blocks[0].params.is_empty() {
+                    tainted[fi].insert(f.blocks[0].params[0].val)
+                    deep_tainted[fi].insert(f.blocks[0].params[0].val)
+                }
+            }
+
+            // Propagate taint to fixpoint (bounded).
+            let tp_iter: u64 = 0u64
+            let tp_changed = true
+            while tp_changed && tp_iter < 12u64 && !disqualified {
+                tp_changed = false
+                tp_iter += 1u64
+                for fi in 0u64..nfns {
+                    if dead_fns.contains(fi) { continue }
+                    let f = m.functions[fi]
+                    let cstrs: Map<u64, str> = Map.new()
+                    let cints: Set<u64> = Set.new()
+                    let haz_obj_vals: Set<u64> = Set.new()
+                    let obj_ctor_vals: Set<u64> = Set.new()
+                    let slot_tainted: Set<u64> = Set.new()
+                    for b in f.blocks {
+                        for inst in b.insts {
+                            match inst {
+                                .ConstStr { dst, str_id } if str_id < m.strings.len() => {
+                                    cstrs.insert(dst, m.strings[str_id].clone())
+                                },
+                                .ConstI32 { dst, .. } => { cints.insert(dst) },
+                                .IntrinsicCall { dst, intrinsic_id, args, .. }
+                                    if intrinsic_id == 0x10000u32 && args.len() == 1u64 =>
+                                {
+                                    if cstrs.lookup(args[0]) is .Some(gn) {
+                                        if gn == "Object" { obj_ctor_vals.insert(dst) }
+                                        if opt_shapes_is_global_hazard_obj(gn) { haz_obj_vals.insert(dst) }
+                                    }
+                                },
+                                .StoreLocal { slot, src } if tainted[fi].contains(src) => {
+                                    slot_tainted.insert(slot)
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                    // Build local/cell taint inside `f`.
+                    let cell_tainted: Set<u64> = Set.new()
+                    for b in f.blocks {
+                        for inst in b.insts {
+                            match inst {
+                                .Narrow { dst, src, .. } | .RcDup { dst, src }
+                                | .BoxJsVal { dst, src } | .UnboxJsVal { dst, src, .. } => {
+                                    if tainted[fi].contains(src) {
+                                        if opt_shapes_mark_ctor_set(mut tainted, fi, dst) { tp_changed = true }
+                                    }
+                                },
+                                .LoadLocal { dst, slot } if slot_tainted.contains(slot) => {
+                                    if opt_shapes_mark_ctor_set(mut tainted, fi, dst) { tp_changed = true }
+                                },
+                                .CellNew { dst, init, .. } if tainted[fi].contains(init) => {
+                                    cell_tainted.insert(dst)
+                                    if opt_shapes_mark_ctor_set(mut tainted, fi, dst) { tp_changed = true }
+                                },
+                                .CellSet { cell, val } if tainted[fi].contains(val) => {
+                                    cell_tainted.insert(cell)
+                                    if opt_shapes_mark_ctor_set(mut tainted, fi, cell) { tp_changed = true }
+                                },
+                                .CellGet { dst, cell } if cell_tainted.contains(cell) || tainted[fi].contains(cell) => {
+                                    if opt_shapes_mark_ctor_set(mut tainted, fi, dst) { tp_changed = true }
+                                },
+                                .ModuleSet { binding_id, val } if tainted[fi].contains(val) => {
+                                    if !mod_slots_holding_c.contains(binding_id) {
+                                        mod_slots_holding_c.insert(binding_id)
+                                        tp_changed = true
+                                    }
+                                },
+                                .ModuleGet { dst, binding_id, .. } if mod_slots_holding_c.contains(binding_id) => {
+                                    if opt_shapes_mark_ctor_set(mut tainted, fi, dst) { tp_changed = true }
+                                },
+                                .IcSet { name_id, val, .. }
+                                    if name_id < m.strings.len() && tainted[fi].contains(val) =>
+                                {
+                                    let pn = m.strings[name_id]
+                                    if !props_holding_c.contains(pn) {
+                                        props_holding_c.insert(pn.clone())
+                                        tp_changed = true
+                                    }
+                                },
+                                .FieldSet { shape_id, field_idx, val, .. } if tainted[fi].contains(val) => {
+                                    if opt_shapes_resolve_field_name(m, shape_id, field_idx) is .Some(pn) {
+                                        if !props_holding_c.contains(pn) {
+                                            props_holding_c.insert(pn)
+                                            tp_changed = true
+                                        }
+                                    }
+                                },
+                                .IcGet { dst, name_id, .. }
+                                    if name_id < m.strings.len() && props_holding_c.contains(m.strings[name_id]) =>
+                                {
+                                    if opt_shapes_mark_ctor_set(mut tainted, fi, dst) { tp_changed = true }
+                                },
+                                .FieldGet { dst, shape_id, field_idx, .. } => {
+                                    if opt_shapes_resolve_field_name(m, shape_id, field_idx) is .Some(pn) {
+                                        if props_holding_c.contains(pn) {
+                                            if opt_shapes_mark_ctor_set(mut tainted, fi, dst) { tp_changed = true }
+                                        }
+                                    }
+                                },
+                                .ArrayPush { arr, val, .. } | .ArraySet { arr, val, .. }
+                                | .IcSetElem { obj: arr, val, .. } if tainted[fi].contains(val) => {
+                                    if !arr_holding_c[fi].contains(arr) {
+                                        arr_holding_c[fi].insert(arr)
+                                        tp_changed = true
+                                    }
+                                },
+                                .ArrayGet { dst, arr, .. } | .IcGetElem { dst, obj: arr, .. }
+                                    if arr_holding_c[fi].contains(arr) =>
+                                {
+                                    if opt_shapes_mark_ctor_set(mut tainted, fi, dst) { tp_changed = true }
+                                },
+                                .MakeClosure { fn_id, captures, .. }
+                                | .MakeAsyncFrame { fn_id, captures, .. } => {
+                                    if fn_id_to_idx.lookup(fn_id) is .Some(tfi) {
+                                        let tf = m.functions[tfi]
+                                        if !tf.blocks.is_empty() {
+                                            let cap_base = if tf.param_count >= tf.capture_count { tf.param_count - tf.capture_count } else { 0u64 }
+                                            for ci in 0u64..captures.len() {
+                                                if tainted[fi].contains(captures[ci]) {
+                                                    let pi = cap_base + ci
+                                                    if pi < tf.blocks[0].params.len() {
+                                                        if opt_shapes_mark_ctor_set(mut tainted, tfi, tf.blocks[0].params[pi].val) {
+                                                            cap_fns_tainted.insert(tfi)
+                                                            tp_changed = true
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                .CallDirect { dst, fn_id, args, .. } => {
+                                    if fn_id_to_idx.lookup(fn_id) is .Some(tfi) {
+                                        let tf = m.functions[tfi]
+                                        if !tf.blocks.is_empty() {
+                                            for ai in 0u64..args.len() {
+                                                if tainted[fi].contains(args[ai]) && ai < tf.blocks[0].params.len() {
+                                                    if opt_shapes_mark_ctor_set(mut tainted, tfi, tf.blocks[0].params[ai].val) {
+                                                        param_fns_tainted.insert(tfi)
+                                                        tp_changed = true
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if fn_returns_c.contains(tfi) {
+                                            if opt_shapes_mark_ctor_set(mut tainted, fi, dst) { tp_changed = true }
+                                        }
+                                    }
+                                },
+                                .CallIndirect { this_val, args, .. } => {
+                                    let passes_c = tainted[fi].contains(this_val)
+                                    for a in args { if tainted[fi].contains(a) { passes_c = true } }
+                                    if passes_c { passed_to_unknown_cb = true }
+                                },
+                                .IcCallMethod { recv, name_id, args, .. } => {
+                                    let passes_c = tainted[fi].contains(recv)
+                                    for a in args { if tainted[fi].contains(a) { passes_c = true } }
+                                    if passes_c {
+                                        if obj_ctor_vals.contains(recv) && name_id < m.strings.len()
+                                            && opt_shapes_is_object_hazard_method(m.strings[name_id])
+                                        {
+                                            disqualified = true
+                                        } else if haz_obj_vals.contains(recv) {
+                                            disqualified = true
+                                        } else {
+                                            passed_to_unknown_cb = true
+                                        }
+                                    }
+                                },
+                                .Construct { ctor, args, .. } => {
+                                    let passes_c = false
+                                    for a in args { if tainted[fi].contains(a) { passes_c = true } }
+                                    if passes_c && haz_obj_vals.contains(ctor) {
+                                        disqualified = true
+                                    }
+                                },
+                                .DeleteProp { obj, .. } if tainted[fi].contains(obj) => {
+                                    disqualified = true
+                                },
+                                .BinOp { op: .In, rhs, .. } if tainted[fi].contains(rhs) => {
+                                    disqualified = true
+                                },
+                                .IcGetElem { obj, key, .. } if tainted[fi].contains(obj) => {
+                                    if cstrs.lookup(key) is .None && !cints.contains(key) {
+                                        disqualified = true
+                                    }
+                                },
+                                .IntrinsicCall { intrinsic_id, args, .. } => {
+                                    let hits_c = false
+                                    for a in args { if tainted[fi].contains(a) { hits_c = true } }
+                                    if hits_c {
+                                        if intrinsic_id == 0x1001Fu32 && args.len() >= 3u64 && !tainted[fi].contains(args[2]) {
+                                            // `call_spread(callee, this_val, args_arr)`: passing `c` as callee/this is
+                                            // equivalent to an unknown callback call (not spreading `c` as args).
+                                            passed_to_unknown_cb = true
+                                        } else if intrinsic_id == 0x10014u32 // set_entry_obj
+                                            || intrinsic_id == 0x1000Cu32 // for_in_keys
+                                            || intrinsic_id == 0x1001Eu32 // obj_spread
+                                            || intrinsic_id == 0x1001Fu32 // call_spread
+                                            || intrinsic_id == 0x10020u32 // construct_spread
+                                            || intrinsic_id == 0x1004Bu32 // json_stringify_shape
+                                            || intrinsic_id == 0x10001u32 // global_set
+                                        {
+                                            disqualified = true
+                                        }
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                        match b.term {
+                            .Ret { val: .Some(rv) } if tainted[fi].contains(rv) => {
+                                if f.is_exported { disqualified = true }
+                                if !fn_returns_c.contains(fi) {
+                                    fn_returns_c.insert(fi)
+                                    tp_changed = true
+                                }
+                            },
+                            .Br { target, args } => {
+                                for tb in f.blocks {
+                                    if tb.id == target {
+                                        let k = if args.len() < tb.params.len() { args.len() } else { tb.params.len() }
+                                        for pi in 0u64..k {
+                                            if tainted[fi].contains(args[pi]) {
+                                                if opt_shapes_mark_ctor_set(mut tainted, fi, tb.params[pi].val) { tp_changed = true }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                                for tb in f.blocks {
+                                    if tb.id == then_bb {
+                                        let k = if then_args.len() < tb.params.len() { then_args.len() } else { tb.params.len() }
+                                        for pi in 0u64..k {
+                                            if tainted[fi].contains(then_args[pi]) {
+                                                if opt_shapes_mark_ctor_set(mut tainted, fi, tb.params[pi].val) { tp_changed = true }
+                                            }
+                                        }
+                                    }
+                                    if tb.id == else_bb {
+                                        let k = if else_args.len() < tb.params.len() { else_args.len() } else { tb.params.len() }
+                                        for pi in 0u64..k {
+                                            if tainted[fi].contains(else_args[pi]) {
+                                                if opt_shapes_mark_ctor_set(mut tainted, fi, tb.params[pi].val) { tp_changed = true }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            .Invoke { fn_id, args, .. } => {
+                                if fn_id_to_idx.lookup(fn_id) is .Some(tfi) {
+                                    let tf = m.functions[tfi]
+                                    if !tf.blocks.is_empty() {
+                                        for ai in 0u64..args.len() {
+                                            if tainted[fi].contains(args[ai]) && ai < tf.blocks[0].params.len() {
+                                                if opt_shapes_mark_ctor_set(mut tainted, tfi, tf.blocks[0].params[ai].val) {
+                                                    param_fns_tainted.insert(tfi)
+                                                    tp_changed = true
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    if disqualified { break }
+                }
+            }
+            let _ = cap_fns_tainted
+            let _ = param_fns_tainted
+            if disqualified { continue }
+
+            // Propagate `deep_tainted` conservatively through nested containers so
+            // `Response.json({ c })` / `JSON.stringify([c])` / `console.log({ a: { c } })`
+            // disqualify `cfi`!
+            if !disqualified {
+                for fi in 0u64..nfns {
+                    if dead_fns.contains(fi) { continue }
+                    deep_tainted[fi] = tainted[fi].clone()
+                }
+                let dt_iter: u64 = 0u64
+                let dt_changed = true
+                while dt_changed && dt_iter < 8u64 && !disqualified {
+                    dt_changed = false
+                    dt_iter += 1u64
+                    for fi in 0u64..nfns {
+                        if dead_fns.contains(fi) { continue }
+                        let f = m.functions[fi]
+                        let cstrs_d: Map<u64, str> = Map.new()
+                        let haz_d: Set<u64> = Set.new()
+                        let haz_fn_d: Set<u64> = Set.new()
+                        let obj_d: Set<u64> = Set.new()
+                        let dt_slots: Set<u64> = Set.new()
+                        let dt_cells: Set<u64> = Set.new()
+                        for b in f.blocks {
+                            for inst in b.insts {
+                                match inst {
+                                    .ConstStr { dst, str_id } if str_id < m.strings.len() => {
+                                        cstrs_d.insert(dst, m.strings[str_id].clone())
+                                    },
+                                    .IntrinsicCall { dst, intrinsic_id, args, .. }
+                                        if intrinsic_id == 0x10000u32 && args.len() == 1u64 =>
+                                    {
+                                        if cstrs_d.lookup(args[0]) is .Some(gn) {
+                                            if gn == "Object" { obj_d.insert(dst) }
+                                            if opt_shapes_is_global_hazard_obj(gn) { haz_d.insert(dst) }
+                                        }
+                                    },
+                                    .IcGet { dst, obj, name_id, .. } => {
+                                        if haz_d.contains(obj) {
+                                            haz_fn_d.insert(dst)
+                                        } else if obj_d.contains(obj) && name_id < m.strings.len()
+                                            && opt_shapes_is_object_hazard_method(m.strings[name_id])
+                                        {
+                                            haz_fn_d.insert(dst)
+                                        }
+                                    },
+                                    .StoreLocal { slot, src } if deep_tainted[fi].contains(src) => {
+                                        dt_slots.insert(slot)
+                                    },
+                                    _ => {},
+                                }
+                            }
+                        }
+                        for b in f.blocks {
+                            for inst in b.insts {
+                                match inst {
+                                    .Narrow { dst, src, .. } | .RcDup { dst, src }
+                                    | .BoxJsVal { dst, src } | .UnboxJsVal { dst, src, .. } => {
+                                        if deep_tainted[fi].contains(src) {
+                                            if opt_shapes_mark_ctor_set(mut deep_tainted, fi, dst) { dt_changed = true }
+                                        }
+                                    },
+                                    .LoadLocal { dst, slot } if dt_slots.contains(slot) => {
+                                        if opt_shapes_mark_ctor_set(mut deep_tainted, fi, dst) { dt_changed = true }
+                                    },
+                                    .CellNew { dst, init, .. } if deep_tainted[fi].contains(init) => {
+                                        dt_cells.insert(dst)
+                                        if opt_shapes_mark_ctor_set(mut deep_tainted, fi, dst) { dt_changed = true }
+                                    },
+                                    .CellSet { cell, val } if deep_tainted[fi].contains(val) => {
+                                        dt_cells.insert(cell)
+                                        if opt_shapes_mark_ctor_set(mut deep_tainted, fi, cell) { dt_changed = true }
+                                    },
+                                    .CellGet { dst, cell } if dt_cells.contains(cell) || deep_tainted[fi].contains(cell) => {
+                                        if opt_shapes_mark_ctor_set(mut deep_tainted, fi, dst) { dt_changed = true }
+                                    },
+                                    .IcSet { obj, val, .. } | .FieldSet { obj, val, .. } => {
+                                        if deep_tainted[fi].contains(val) {
+                                            if opt_shapes_mark_ctor_set(mut deep_tainted, fi, obj) { dt_changed = true }
+                                        }
+                                    },
+                                    .ArrayPush { arr, val, .. } | .ArraySet { arr, val, .. }
+                                    | .IcSetElem { obj: arr, val, .. } => {
+                                        if deep_tainted[fi].contains(val) {
+                                            if opt_shapes_mark_ctor_set(mut deep_tainted, fi, arr) { dt_changed = true }
+                                        }
+                                    },
+                                    .ArraySpread { dst_arr, src_iter, .. } => {
+                                        if deep_tainted[fi].contains(src_iter) {
+                                            if opt_shapes_mark_ctor_set(mut deep_tainted, fi, dst_arr) { dt_changed = true }
+                                        }
+                                    },
+                                    .IntrinsicCall { dst, intrinsic_id, args, .. } => {
+                                        let hits_d = false
+                                        for a in args { if deep_tainted[fi].contains(a) { hits_d = true } }
+                                        if hits_d {
+                                            if intrinsic_id == 0x1001Eu32 && args.len() >= 1u64 {
+                                                // obj_spread(dst_obj, src_obj)
+                                                if opt_shapes_mark_ctor_set(mut deep_tainted, fi, args[0]) { dt_changed = true }
+                                                if opt_shapes_mark_ctor_set(mut deep_tainted, fi, dst) { dt_changed = true }
+                                            } else if intrinsic_id == 0x1001Fu32 && args.len() >= 3u64 && !deep_tainted[fi].contains(args[2]) {
+                                                // `call_spread(callee, this_val, args_arr)` with non-tainted args array
+                                            } else if intrinsic_id == 0x10014u32 // set_entry_obj
+                                                || intrinsic_id == 0x1000Cu32 // for_in_keys
+                                                || intrinsic_id == 0x1001Fu32 // call_spread
+                                                || intrinsic_id == 0x10020u32 // construct_spread
+                                                || intrinsic_id == 0x1004Bu32 // json_stringify_shape
+                                                || intrinsic_id == 0x10001u32 // global_set
+                                            {
+                                                disqualified = true
+                                            }
+                                        }
+                                    },
+                                    .CallIndirect { callee, this_val, args, .. } => {
+                                        if haz_fn_d.contains(callee) || haz_d.contains(this_val) {
+                                            let passes_d = deep_tainted[fi].contains(this_val)
+                                            for a in args { if deep_tainted[fi].contains(a) { passes_d = true } }
+                                            if passes_d { disqualified = true }
+                                        }
+                                    },
+                                    .IcCallMethod { recv, name_id, args, .. } => {
+                                        let passes_d = deep_tainted[fi].contains(recv)
+                                        for a in args { if deep_tainted[fi].contains(a) { passes_d = true } }
+                                        if passes_d {
+                                            if obj_d.contains(recv) && name_id < m.strings.len()
+                                                && opt_shapes_is_object_hazard_method(m.strings[name_id])
+                                            {
+                                                disqualified = true
+                                            } else if haz_d.contains(recv) {
+                                                disqualified = true
+                                            }
+                                        }
+                                    },
+                                    .Construct { ctor, args, .. } => {
+                                        let passes_d = false
+                                        for a in args { if deep_tainted[fi].contains(a) { passes_d = true } }
+                                        if passes_d && haz_d.contains(ctor) {
+                                            disqualified = true
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                            }
+                            if b.term is .Ret { val: .Some(rv) } && deep_tainted[fi].contains(rv) && f.is_exported {
+                                disqualified = true
+                            }
+                        }
+                        if disqualified { break }
+                    }
+                }
+            }
+            if disqualified { continue }
+
+            // Check if any array receiving a `tainted` instance escapes its function.
+            for fi in 0u64..nfns {
+                if dead_fns.contains(fi) { continue }
+                let ah = arr_holding_c[fi]
+                if ah.is_empty() { continue }
+                let tu_a: Vec<u64> = []
+                for b in m.functions[fi].blocks {
+                    for inst in b.insts {
+                        match inst {
+                            .ArrayPush { arr, .. } | .ArraySet { arr, .. }
+                            | .IcSetElem { obj: arr, .. } | .ArrayGet { arr, .. }
+                            | .IcGetElem { obj: arr, .. } | .ArrayLen { arr, .. } => {
+                                let _ = arr
+                            },
+                            _ => {
+                                tu_a = []
+                                ssa_inst_uses(inst, mut tu_a)
+                                for u in tu_a {
+                                    if ah.contains(u) { disqualified = true }
+                                }
+                            },
+                        }
+                    }
+                    tu_a = []
+                    ssa_term_uses(b.term, mut tu_a)
+                    for u in tu_a {
+                        if ah.contains(u) { disqualified = true }
+                    }
+                }
+            }
+            if disqualified { continue }
+
+            // Identify closures strictly owned by `cfi` (single MakeClosure stored onto `this.M`).
+            let ctor_own_methods: Map<u64, str> = Map.new() // method_fi -> prop_name
+            let ctor_own_method_list: Vec<(u64, str)> = []
+            for b in cf.blocks {
+                let cl_def: Map<u64, u64> = Map.new()
+                for inst in b.insts {
+                    match inst {
+                        .MakeClosure { dst, fn_id, .. } => {
+                            if (c_use_counts.lookup(dst) ?? 0u64) == 1u64 {
+                                if fn_id_to_idx.lookup(fn_id) is .Some(mfi) { cl_def.insert(dst, mfi) }
+                            }
+                        },
+                        .IcSet { obj, name_id, val, .. }
+                            if c_this_aliases.contains(obj) && name_id < m.strings.len() =>
+                        {
+                            if cl_def.lookup(val) is .Some(mfi) {
+                                if (proto_fn_uses.lookup(mfi) ?? 0u64) == 1u64 {
+                                    ctor_own_methods.insert(mfi, m.strings[name_id].clone())
+                                    ctor_own_method_list.push((mfi, m.strings[name_id].clone()))
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            // Verify no `tainted[cfi]` value is passed as an argument to `c.M(...)` or
+            // to an unknown `CallIndirect` where callee came from `.M`.
+            let unsafe_own_methods: Set<u64> = Set.new()
+            for (mfi, mprop) in ctor_own_method_list {
+                for fi in 0u64..nfns {
+                    if dead_fns.contains(fi) { continue }
+                    let mgets: Set<u64> = Set.new()
+                    for b in m.functions[fi].blocks {
+                        for inst in b.insts {
+                            match inst {
+                                .IcGet { dst, name_id, .. }
+                                    if name_id < m.strings.len() && m.strings[name_id] == mprop =>
+                                {
+                                    mgets.insert(dst)
+                                },
+                                .IcCallMethod { name_id, args, .. }
+                                    if name_id < m.strings.len() && m.strings[name_id] == mprop =>
+                                {
+                                    for a in args {
+                                        if tainted[fi].contains(a) { unsafe_own_methods.insert(mfi) }
+                                    }
+                                },
+                                .CallIndirect { callee, args, .. } if mgets.contains(callee) => {
+                                    for a in args {
+                                        if tainted[fi].contains(a) { unsafe_own_methods.insert(mfi) }
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Collect all properties read on ANY value that may be `cfi`.
+            let read_on_c: Set<str> = Set.new()
+            let cb_disq = false
+            for fi in 0u64..nfns {
+                if dead_fns.contains(fi) { continue }
+                let f = m.functions[fi]
+                let is_non_cb_proto = match clean_proto_owner.lookup(fi) {
+                    .Some(owner_fi) => owner_fi != cfi,
+                    .None => false,
+                }
+                let is_safe_own = ctor_own_methods.contains(fi) && !unsafe_own_methods.contains(fi)
+                let is_cb_cand = passed_to_unknown_cb
+                    && !f.is_ctor
+                    && !init_fn_ids.contains(f.id)
+                    && !is_non_cb_proto
+                    && !is_safe_own
+                let cb_tainted: Set<u64> = Set.new()
+                if is_cb_cand && !f.blocks.is_empty() {
+                    let start_p: u64 = if f.has_this { 1u64 } else { 0u64 }
+                    for pi in start_p..f.param_count {
+                        if pi < f.blocks[0].params.len() {
+                            cb_tainted.insert(f.blocks[0].params[pi].val)
+                        }
+                    }
+                }
+                // Propagate cb_tainted one simple step through Narrow/RcDup/LoadLocal/StoreLocal/Cell.
+                let cb_slots: Set<u64> = Set.new()
+                let cb_cells: Set<u64> = Set.new()
+                let cstrs: Map<u64, str> = Map.new()
+                let cints: Set<u64> = Set.new()
+                let haz_obj_vals: Set<u64> = Set.new()
+                let obj_ctor_vals: Set<u64> = Set.new()
+                if is_cb_cand {
+                    let cb_changed = true
+                    let cb_iter: u64 = 0u64
+                    while cb_changed && cb_iter < 6u64 {
+                        cb_changed = false
+                        cb_iter += 1u64
+                        for b in f.blocks {
+                            for inst in b.insts {
+                                match inst {
+                                    .ConstStr { dst, str_id } if str_id < m.strings.len() => {
+                                        cstrs.insert(dst, m.strings[str_id].clone())
+                                    },
+                                    .ConstI32 { dst, .. } => { cints.insert(dst) },
+                                    .IntrinsicCall { dst, intrinsic_id, args, .. }
+                                        if intrinsic_id == 0x10000u32 && args.len() == 1u64 =>
+                                    {
+                                        if cstrs.lookup(args[0]) is .Some(gn) {
+                                            if gn == "Object" { obj_ctor_vals.insert(dst) }
+                                            if opt_shapes_is_global_hazard_obj(gn) { haz_obj_vals.insert(dst) }
+                                        }
+                                    },
+                                    .StoreLocal { slot, src } if cb_tainted.contains(src) => {
+                                        if !cb_slots.contains(slot) { cb_slots.insert(slot); cb_changed = true }
+                                    },
+                                    .LoadLocal { dst, slot } if cb_slots.contains(slot) => {
+                                        if !cb_tainted.contains(dst) { cb_tainted.insert(dst); cb_changed = true }
+                                    },
+                                    .CellNew { dst, init, .. } if cb_tainted.contains(init) => {
+                                        if !cb_cells.contains(dst) { cb_cells.insert(dst); cb_changed = true }
+                                    },
+                                    .CellSet { cell, val } if cb_tainted.contains(val) => {
+                                        if !cb_cells.contains(cell) { cb_cells.insert(cell); cb_changed = true }
+                                    },
+                                    .CellGet { dst, cell } if cb_cells.contains(cell) => {
+                                        if !cb_tainted.contains(dst) { cb_tainted.insert(dst); cb_changed = true }
+                                    },
+                                    .Narrow { dst, src, .. } | .RcDup { dst, src }
+                                    | .BoxJsVal { dst, src } | .UnboxJsVal { dst, src, .. } => {
+                                        if cb_tainted.contains(src) && !cb_tainted.contains(dst) {
+                                            cb_tainted.insert(dst); cb_changed = true
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                            }
+                            match b.term {
+                                .Br { target, args } => {
+                                    for tb in f.blocks {
+                                        if tb.id == target {
+                                            let k = if args.len() < tb.params.len() { args.len() } else { tb.params.len() }
+                                            for pi in 0u64..k {
+                                                if cb_tainted.contains(args[pi]) && !cb_tainted.contains(tb.params[pi].val) {
+                                                    cb_tainted.insert(tb.params[pi].val); cb_changed = true
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                                    for tb in f.blocks {
+                                        if tb.id == then_bb {
+                                            let k = if then_args.len() < tb.params.len() { then_args.len() } else { tb.params.len() }
+                                            for pi in 0u64..k {
+                                                if cb_tainted.contains(then_args[pi]) && !cb_tainted.contains(tb.params[pi].val) {
+                                                    cb_tainted.insert(tb.params[pi].val); cb_changed = true
+                                                }
+                                            }
+                                        }
+                                        if tb.id == else_bb {
+                                            let k = if else_args.len() < tb.params.len() { else_args.len() } else { tb.params.len() }
+                                            for pi in 0u64..k {
+                                                if cb_tainted.contains(else_args[pi]) && !cb_tainted.contains(tb.params[pi].val) {
+                                                    cb_tainted.insert(tb.params[pi].val); cb_changed = true
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                .Switch { cases, default_bb, default_args, .. } => {
+                                    for sc in cases {
+                                        for tb in f.blocks {
+                                            if tb.id == sc.target {
+                                                let k = if sc.args.len() < tb.params.len() { sc.args.len() } else { tb.params.len() }
+                                                for pi in 0u64..k {
+                                                    if cb_tainted.contains(sc.args[pi]) && !cb_tainted.contains(tb.params[pi].val) {
+                                                        cb_tainted.insert(tb.params[pi].val); cb_changed = true
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    for tb in f.blocks {
+                                        if tb.id == default_bb {
+                                            let k = if default_args.len() < tb.params.len() { default_args.len() } else { tb.params.len() }
+                                            for pi in 0u64..k {
+                                                if cb_tainted.contains(default_args[pi]) && !cb_tainted.contains(tb.params[pi].val) {
+                                                    cb_tainted.insert(tb.params[pi].val); cb_changed = true
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                }
+                for b in f.blocks {
+                    for inst in b.insts {
+                        match inst {
+                            .IcGet { obj, name_id, .. } if name_id < m.strings.len() => {
+                                if tainted[fi].contains(obj) || cb_tainted.contains(obj) {
+                                    read_on_c.insert(m.strings[name_id].clone())
+                                }
+                            },
+                            .IcCallMethod { recv, name_id, args, .. } if name_id < m.strings.len() => {
+                                if tainted[fi].contains(recv) || cb_tainted.contains(recv) {
+                                    read_on_c.insert(m.strings[name_id].clone())
+                                }
+                                if is_cb_cand {
+                                    let passes_cb = cb_tainted.contains(recv)
+                                    for a in args { if cb_tainted.contains(a) { passes_cb = true } }
+                                    if passes_cb && obj_ctor_vals.contains(recv) && opt_shapes_is_object_hazard_method(m.strings[name_id]) {
+                                        cb_disq = true
+                                    }
+                                    if passes_cb && haz_obj_vals.contains(recv) {
+                                        cb_disq = true
+                                    }
+                                }
+                            },
+                            .FieldGet { obj, shape_id, field_idx, .. } => {
+                                if tainted[fi].contains(obj) || cb_tainted.contains(obj) {
+                                    if opt_shapes_resolve_field_name(m, shape_id, field_idx) is .Some(pn) {
+                                        read_on_c.insert(pn)
+                                    }
+                                }
+                            },
+                            .DeleteProp { obj, .. } if cb_tainted.contains(obj) => { cb_disq = true },
+                            .BinOp { op: .In, rhs, .. } if cb_tainted.contains(rhs) => { cb_disq = true },
+                            .IcGetElem { obj, key, .. } if cb_tainted.contains(obj) => {
+                                if cstrs.lookup(key) is .None && !cints.contains(key) { cb_disq = true }
+                            },
+                            .IntrinsicCall { intrinsic_id, args, .. } if is_cb_cand => {
+                                let hits_cb = false
+                                for a in args { if cb_tainted.contains(a) { hits_cb = true } }
+                                if hits_cb && (intrinsic_id == 0x10014u32 || intrinsic_id == 0x1000Cu32
+                                    || intrinsic_id == 0x1001Eu32 || intrinsic_id == 0x1004Bu32)
+                                {
+                                    cb_disq = true
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            }
+            if cb_disq && !any_global_dead { continue }
+
+            // Drop dead stores on `this` inside `m.functions[cfi]`!
+            let dead_for_c: Set<str> = Set.new()
+            for pn in cand_prop_list {
+                if !global_read_props.contains(pn) || (!cb_disq && !read_on_c.contains(pn)) {
+                    dead_for_c.insert(pn.clone())
+                }
+            }
+            if dead_for_c.is_empty() { continue }
+
+            let c_mut = m.functions[cfi].clone()
+            let dropped_any = false
+            for bi in 0u64..c_mut.blocks.len() {
+                let kept: Vec<SsaInst> = []
+                for inst in c_mut.blocks[bi].insts {
+                    let drop = match inst {
+                        .IcSet { obj, name_id, val, .. } => {
+                            c_this_aliases.contains(obj)
+                                && name_id < m.strings.len()
+                                && dead_for_c.contains(m.strings[name_id])
+                                && (c_pure_def.lookup(val) ?? false)
+                        },
+                        _ => false,
+                    }
+                    if drop {
+                        removed += 1u64
+                        dropped_any = true
+                    } else {
+                        kept.push(inst.clone())
+                    }
+                }
+                c_mut.blocks[bi].insts = move kept
+            }
+            if dropped_any {
+                let _ = opt_shapes_sweep_dead_pure_defs(mut c_mut)
+                m.functions[cfi] = move c_mut
+                round_changed = true
+            }
+        }
+    }
+    removed
+}
+
 /// Rewrite IC property loads/stores on known shapes and contiguous union ranges
 /// into fixed-offset `FieldGet` / `FieldSet` ops guarded where provenance requires.
 pub fn opt_shapes_module(m: SsaModule, sema: SemaDb) -> (SsaModule, OptShapesStats) {
     let stats = opt_shapes_empty_stats()
-    let tbl = opt_shapes_build_table(m)
+    let m_pruned = m.clone()
+    let _ = opt_shapes_elim_dead_ctor_stores(mut m_pruned)
+    let tbl = opt_shapes_build_table(m_pruned)
     let cat = build_intrinsic_catalog()
-    let module_writes_math = opt_shapes_module_writes_math(m)
+    let module_writes_math = opt_shapes_module_writes_math(m_pruned)
     let out_fns: Vec<SsaFunc> = []
-    for fi in 0..m.functions.len() {
-        out_fns.push(opt_shapes_transform_func(tbl, m.type_table, m.strings, sema, cat, module_writes_math, m.functions[fi], mut stats))
+    for fi in 0..m_pruned.functions.len() {
+        out_fns.push(opt_shapes_transform_func(tbl, m_pruned.type_table, m_pruned.strings, sema, cat, module_writes_math, m_pruned.functions[fi], mut stats))
     }
     let out = SsaModule {
-        file_name: m.file_name.clone(),
-        type_table: m.type_table.clone(),
-        shapes: m.shapes.clone(),
-        strings: m.strings.clone(),
-        string_index: m.string_index.clone(),
+        file_name: m_pruned.file_name.clone(),
+        type_table: m_pruned.type_table.clone(),
+        shapes: m_pruned.shapes.clone(),
+        strings: m_pruned.strings.clone(),
+        string_index: m_pruned.string_index.clone(),
         functions: move out_fns,
-        frames: m.frames.clone(),
-        ic_site_count: m.ic_site_count,
-        entry_fn_id: m.entry_fn_id,
-        module_init_fn_id: m.module_init_fn_id,
+        frames: m_pruned.frames.clone(),
+        ic_site_count: m_pruned.ic_site_count,
+        entry_fn_id: m_pruned.entry_fn_id,
+        module_init_fn_id: m_pruned.module_init_fn_id,
     }
     (move out, stats)
 }
