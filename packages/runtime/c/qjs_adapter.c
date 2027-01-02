@@ -142,7 +142,7 @@ struct JamQjsContext {
     JSValue cache_deliver_fn;
     uint32_t wait_until_stream_id, wait_until_pending;
     /* Tamper-proof hidden JS helpers & module entry (never stored on globalThis). */
-    JSValue add_fn, entry_obj, dispatch_fn, extract_fn, pending_aot_exc, empty_str, get_str, post_str, inbound_req_proto, inbound_ctx_proto, fast_res_arr, active_inbound_ctx, eval_error_ctor;
+    JSValue add_fn, entry_obj, dispatch_fn, extract_fn, pending_aot_exc, empty_str, get_str, post_str, inbound_req_proto, inbound_ctx_proto, fast_res_arr, active_inbound_ctx, eval_error_ctor, json_obj;
     JSAtom inbound_atoms[12];
     /* Flat owned ESM module binding cells (O(1) direct reads in rt_op 18). */
     JSValue *mod_cell_vals;
@@ -304,6 +304,7 @@ static JSValue aot_closure_trampoline(JSContext *c, JSValueConst tv, int ac, JSV
 extern int32_t jam_web_aot_arena_obj_assign(uint64_t ctx, uint64_t dst_val, uint64_t src_val);
 extern uint64_t jam_web_aot_arena_arr_slice_from(uint64_t ctx, uint64_t arr_val, int64_t start);
 extern uint32_t jam_web_aot_arena_arr_spread(uint64_t ctx, uint64_t dst_val, uint64_t src_val);
+extern uint64_t jam_web_aot_json_parse_arena(uint64_t ctx, const uint8_t *src, size_t src_len);
 
 static int ensure_handle_vec_cap(JamQjsContext *q, JSValue **vec, size_t *cap, size_t count) {
     if (count < *cap) return 0;
@@ -1695,7 +1696,7 @@ static JamQjsContext *qjs_context_new_impl(JamQjsRuntime *rt, int install_web_gl
     wrap->rt_wrap = rt;
     wrap->rt = rt->rt;
     wrap->ctx = ctx;
-    wrap->add_fn = wrap->entry_obj = wrap->dispatch_fn = wrap->extract_fn = wrap->pending_aot_exc = wrap->empty_str = wrap->get_str = wrap->post_str = wrap->inbound_req_proto = wrap->inbound_ctx_proto = wrap->fast_res_arr = wrap->active_inbound_ctx = wrap->eval_error_ctor = JS_UNDEFINED;
+    wrap->add_fn = wrap->entry_obj = wrap->dispatch_fn = wrap->extract_fn = wrap->pending_aot_exc = wrap->empty_str = wrap->get_str = wrap->post_str = wrap->inbound_req_proto = wrap->inbound_ctx_proto = wrap->fast_res_arr = wrap->active_inbound_ctx = wrap->eval_error_ctor = wrap->json_obj = JS_UNDEFINED;
     wrap->fetch_deliver_fn = JS_UNDEFINED;
     wrap->ws_deliver_fn = JS_UNDEFINED;
     wrap->cache_deliver_fn = JS_UNDEFINED;
@@ -1717,6 +1718,12 @@ static JamQjsContext *qjs_context_new_impl(JamQjsRuntime *rt, int install_web_gl
     if (install_web_globals && freeze_builtins && jam_qjs_freeze_builtins(ctx) != 0) {
         jam_qjs_context_free(wrap);
         return NULL;
+    }
+    if (install_web_globals && freeze_builtins) {
+        JSValue g = JS_GetGlobalObject(ctx);
+        wrap->json_obj = JS_GetPropertyStr(ctx, g, "JSON");
+        JS_FreeValue(ctx, g);
+        if (JS_IsException(wrap->json_obj)) { clear_exc(ctx); wrap->json_obj = JS_UNDEFINED; }
     }
     JS_AotProtoEpochSeal(ctx);
     const char *pgo_out = getenv("JAM_PGO_OUT");
@@ -1753,9 +1760,9 @@ void jam_qjs_context_free(JamQjsContext *ctx) {
         for (size_t i = 0; i < ctx->init_regexp_len; i++) JS_FreeValue(ctx->ctx, ctx->init_regexps[i]);
         ctx->post_init_snapped = 0u;
         JS_FreeValue(ctx->ctx, ctx->pending_aot_exc); JS_FreeValue(ctx->ctx, ctx->empty_str); JS_FreeValue(ctx->ctx, ctx->get_str); JS_FreeValue(ctx->ctx, ctx->post_str);
-        JS_FreeValue(ctx->ctx, ctx->inbound_req_proto); JS_FreeValue(ctx->ctx, ctx->inbound_ctx_proto); JS_FreeValue(ctx->ctx, ctx->fast_res_arr); JS_FreeValue(ctx->ctx, ctx->active_inbound_ctx); JS_FreeValue(ctx->ctx, ctx->eval_error_ctor);
+        JS_FreeValue(ctx->ctx, ctx->inbound_req_proto); JS_FreeValue(ctx->ctx, ctx->inbound_ctx_proto); JS_FreeValue(ctx->ctx, ctx->fast_res_arr); JS_FreeValue(ctx->ctx, ctx->active_inbound_ctx); JS_FreeValue(ctx->ctx, ctx->eval_error_ctor); JS_FreeValue(ctx->ctx, ctx->json_obj);
         for (int i = 0; i < 12; i++) if (ctx->inbound_atoms[i] != JS_ATOM_NULL) { JS_FreeAtom(ctx->ctx, ctx->inbound_atoms[i]); ctx->inbound_atoms[i] = JS_ATOM_NULL; }
-        ctx->add_fn = ctx->entry_obj = ctx->dispatch_fn = ctx->extract_fn = ctx->fetch_deliver_fn = ctx->ws_deliver_fn = ctx->cache_deliver_fn = ctx->promise_rejection_hook = ctx->microtask_checkpoint_hook = ctx->error_report_hook = ctx->pending_aot_exc = ctx->empty_str = ctx->get_str = ctx->post_str = ctx->inbound_req_proto = ctx->inbound_ctx_proto = ctx->fast_res_arr = ctx->active_inbound_ctx = ctx->eval_error_ctor = JS_UNDEFINED;
+        ctx->add_fn = ctx->entry_obj = ctx->dispatch_fn = ctx->extract_fn = ctx->fetch_deliver_fn = ctx->ws_deliver_fn = ctx->cache_deliver_fn = ctx->promise_rejection_hook = ctx->microtask_checkpoint_hook = ctx->error_report_hook = ctx->pending_aot_exc = ctx->empty_str = ctx->get_str = ctx->post_str = ctx->inbound_req_proto = ctx->inbound_ctx_proto = ctx->fast_res_arr = ctx->active_inbound_ctx = ctx->eval_error_ctor = ctx->json_obj = JS_UNDEFINED;
         for (size_t i = 0; i < ctx->timer_payload_len; i++) free_timer_slot(ctx, &ctx->timer_payloads[i]);
         for (size_t i = ctx->rej_head; i < ctx->rej_len; i++) {
             JS_FreeValue(ctx->ctx, ctx->rej_events[i].promise);
@@ -3541,6 +3548,25 @@ uint64_t jam_qjs_bridge_aot_ic_call_method(JamRequestCtx *req, uint32_t site_id,
     if (argc && (!argv || argc > 65535u)) return JAM_DEOPT_SENTINEL;
     JSContext *c = req->qjs_ctx->ctx;
     if (req->proto_epoch_ptr && *req->proto_epoch_ptr == 1u && name) {
+        if (!req->in_module_init && !req->has_exception && name_len == 5u && memcmp(name, "parse", 5u) == 0 && argc == 1u &&
+            JS_IsObject(req->qjs_ctx->json_obj) && recv == (uint64_t)req->qjs_ctx->json_obj) {
+            const uint8_t *src = NULL;
+            size_t src_len = 0u;
+            const char *cstr = NULL;
+            if ((uint32_t)(argv[0] >> 48) == JAM_TAG_ARENA_STR) {
+                const JamArenaStr *s = (const JamArenaStr *)jam_arena_val_ptr(argv[0]);
+                if (s) { src = (const uint8_t *)(s + 1); src_len = (size_t)s->byte_len; }
+            } else if (argv[0] != JAM_DEOPT_SENTINEL && JS_IsString((JSValue)argv[0])) {
+                cstr = JS_ToCStringLen(c, &src_len, (JSValue)argv[0]);
+                if (cstr) src = (const uint8_t *)cstr;
+                else clear_exc(c);
+            }
+            if (src) {
+                uint64_t pv = jam_web_aot_json_parse_arena((uint64_t)(uintptr_t)req, src, src_len);
+                if (cstr) JS_FreeCString(c, cstr);
+                if (pv != JAM_DEOPT_SENTINEL && !req->has_exception) return pv;
+            }
+        }
         if ((uint32_t)(recv >> 48) == JAM_TAG_ARENA_ARR) {
             const JamArenaArr *a = (const JamArenaArr *)jam_arena_val_ptr(recv);
             if (a && a->qjs_mat == 0u) {
