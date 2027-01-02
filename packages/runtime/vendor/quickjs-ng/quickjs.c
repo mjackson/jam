@@ -1267,6 +1267,7 @@ struct JSObject {
     uint8_t tmp_mark : 1; /* used in JS_WriteObjectRec() */
     uint8_t is_HTMLDDA : 1; /* specific annex B IsHtmlDDA behavior */
     uint8_t inline_prop : 1; /* prop points to JS_INLINE_PROP_COUNT trailing slots */
+    uint8_t is_frozen_builtin : 1; /* Jam: frozen built-in prototype exempt from JS override mistake */
     uint16_t class_id; /* see JS_CLASS_x */
     /* byte offsets: 16/24 */
     JSShape *shape; /* prototype and property names + flag */
@@ -6836,6 +6837,7 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
     p->tmp_mark = 0;
     p->is_HTMLDDA = 0;
     p->inline_prop = use_inline ? 1 : 0;
+    p->is_frozen_builtin = 0;
     p->is_prototype = 0;
     p->first_weak_ref = NULL;
     p->u.opaque = NULL;
@@ -11837,8 +11839,11 @@ retry:
                                 return ret;
                             } else {
                                 JS_FreeValue(ctx, desc.value);
-                                if (!(desc.flags & JS_PROP_WRITABLE))
+                                if (!(desc.flags & JS_PROP_WRITABLE)) {
+                                    if (p && p != p1 && p1->is_frozen_builtin)
+                                        break;
                                     goto read_only_prop;
+                                }
                                 if (likely(p == p1)) {
                                     ret = JS_DefineProperty(ctx, this_obj, prop, val,
                                                             JS_UNDEFINED, JS_UNDEFINED,
@@ -11870,6 +11875,8 @@ retry:
                     return -1;
                 goto retry2;
             } else if (!(prs->flags & JS_PROP_WRITABLE)) {
+                if (p && p != p1 && p1->is_frozen_builtin)
+                    break;
                 goto read_only_prop;
             } else {
                 break;
@@ -13178,6 +13185,12 @@ bool JS_SetConstructorBit(JSContext *ctx, JSValueConst func_obj, bool val)
     p = JS_VALUE_GET_OBJ(func_obj);
     p->is_constructor = val;
     return true;
+}
+
+void JS_MarkFrozenBuiltin(JSValueConst val)
+{
+    if (JS_VALUE_GET_TAG(val) == JS_TAG_OBJECT)
+        JS_VALUE_GET_OBJ(val)->is_frozen_builtin = 1;
 }
 
 bool JS_IsRegExp(JSValueConst val)

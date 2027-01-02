@@ -1026,6 +1026,218 @@ priv fn fn_scan_module_direct_safety(text: str, tree: jam_ts.SyntaxTree, root: j
     (move unsafe_set, has_eval_with)
 }
 
+/// Enforce Jam's strict closed-world ESM dialect rules:
+/// - `with (...)` is disallowed everywhere (first-party and `/node_modules/`).
+/// - Direct/indirect `eval(...)`, `new Function(...)`, and `Function(...)` (when unshadowed)
+///   are rejected at compile time in first-party worker modules (paths outside `/node_modules/`).
+///   Third-party `/node_modules/` modules with dead/guarded references compile and throw
+///   `EvalError` at runtime because dynamic codegen is disabled in `jam_qjs_freeze_builtins`.
+priv fn fn_dialect_is_node_modules(path: str) -> bool {
+    path.contains("/node_modules/") || path.contains("\\node_modules\\") || path.starts_with("node_modules/")
+}
+
+priv fn fn_dialect_unwrap_callee(tree: jam_ts.SyntaxTree, node: jam_ts.NodeId) -> jam_ts.NodeId {
+    let cur = node
+    while true {
+        let k = jam_ts.node_kind(tree, cur)
+        if k == .ParenthesizedExpression && jam_ts.node_has_children(tree, cur) {
+            cur = jam_ts.node_first_child(tree, cur)
+        } else if k == .BinaryExpression && jam_ts.node_child_count(tree, cur) >= 3u64
+            && jam_ts.node_kind(tree, jam_ts.node_child(tree, cur, 1u64)) == .CommaToken
+        {
+            cur = jam_ts.node_child(tree, cur, jam_ts.node_child_count(tree, cur) - 1u64)
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+priv fn fn_dialect_bind_if_target(nm: str, mut shadow: Set<str>, mut undo: Vec<str>) {
+    if (nm == "eval" || nm == "Function") && !shadow.contains(nm) {
+        shadow.insert(nm.clone())
+        undo.push(nm.clone())
+    }
+}
+
+priv fn fn_dialect_bind_pattern(text: str, tree: jam_ts.SyntaxTree, pat: jam_ts.NodeId, mut shadow: Set<str>, mut undo: Vec<str>) {
+    let pk = jam_ts.node_kind(tree, pat)
+    if pk == .Identifier {
+        fn_dialect_bind_if_target(jam_ts.node_spelling(text, tree, pat), mut shadow, mut undo)
+    } else if pk is .ObjectBindingPattern | .ArrayBindingPattern | .BindingElement | .Parameter {
+        for ch in jam_ts.node_children(tree, pat) {
+            let ck = jam_ts.node_kind(tree, ch)
+            if ck == .Identifier || ck is .ObjectBindingPattern | .ArrayBindingPattern | .BindingElement {
+                fn_dialect_bind_pattern(text, tree, ch, mut shadow, mut undo)
+            }
+        }
+    }
+}
+
+priv fn fn_dialect_collect_var_decls(text: str, tree: jam_ts.SyntaxTree, root: jam_ts.NodeId, mut shadow: Set<str>, mut undo: Vec<str>) {
+    let stack: Vec<jam_ts.NodeId> = [root]
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? break
+        let k = jam_ts.node_kind(tree, cur)
+        if k == .VariableDeclarationList && jam_ts.node_op(tree, cur) == .Var {
+            for decl in jam_ts.node_children(tree, cur) {
+                if jam_ts.node_kind(tree, decl) == .VariableDeclaration && jam_ts.node_has_children(tree, decl) {
+                    fn_dialect_bind_pattern(text, tree, jam_ts.node_child(tree, decl, 0u64), mut shadow, mut undo)
+                }
+            }
+        } else if k is .FunctionDeclaration | .FunctionExpression && jam_ts.node_has_children(tree, cur) {
+            for ch in jam_ts.node_children(tree, cur) {
+                if jam_ts.node_kind(tree, ch) == .Identifier {
+                    fn_dialect_bind_if_target(jam_ts.node_spelling(text, tree, ch), mut shadow, mut undo)
+                    break
+                }
+            }
+            if cur == root {
+                for ch in jam_ts.node_children(tree, cur) { stack.push(ch) }
+            }
+            continue
+        } else if cur != root && k is .ArrowFunction | .MethodDeclaration | .GetAccessor | .SetAccessor | .Constructor | .ClassStaticBlockDeclaration {
+            continue
+        }
+        for ch in jam_ts.node_children(tree, cur) { stack.push(ch) }
+    }
+}
+
+priv fn fn_dialect_collect_lex_decls(text: str, tree: jam_ts.SyntaxTree, block: jam_ts.NodeId, mut shadow: Set<str>, mut undo: Vec<str>) {
+    for st in jam_ts.node_children(tree, block) {
+        let sk = jam_ts.node_kind(tree, st)
+        if sk == .VariableStatement {
+            for vc in jam_ts.node_children(tree, st) {
+                if jam_ts.node_kind(tree, vc) == .VariableDeclarationList && jam_ts.node_op(tree, vc) != .Var {
+                    for decl in jam_ts.node_children(tree, vc) {
+                        if jam_ts.node_kind(tree, decl) == .VariableDeclaration && jam_ts.node_has_children(tree, decl) {
+                            fn_dialect_bind_pattern(text, tree, jam_ts.node_child(tree, decl, 0u64), mut shadow, mut undo)
+                        }
+                    }
+                }
+            }
+        } else if sk is .ClassDeclaration | .FunctionDeclaration {
+            for ch in jam_ts.node_children(tree, st) {
+                if jam_ts.node_kind(tree, ch) == .Identifier {
+                    fn_dialect_bind_if_target(jam_ts.node_spelling(text, tree, ch), mut shadow, mut undo)
+                    break
+                }
+            }
+        } else if sk == .ImportDeclaration {
+            for ch in jam_ts.node_children(tree, st) {
+                let ck = jam_ts.node_kind(tree, ch)
+                if ck == .Identifier {
+                    fn_dialect_bind_if_target(jam_ts.node_spelling(text, tree, ch), mut shadow, mut undo)
+                } else if ck == .ImportClause {
+                    for ic in jam_ts.node_children(tree, ch) {
+                        if jam_ts.node_kind(tree, ic) == .Identifier {
+                            fn_dialect_bind_if_target(jam_ts.node_spelling(text, tree, ic), mut shadow, mut undo)
+                        } else if jam_ts.node_kind(tree, ic) is .NamespaceImport | .NamedImports {
+                            for sp in jam_ts.node_children(tree, ic) {
+                                if jam_ts.node_kind(tree, sp) == .Identifier {
+                                    fn_dialect_bind_if_target(jam_ts.node_spelling(text, tree, sp), mut shadow, mut undo)
+                                } else if jam_ts.node_kind(tree, sp) == .ImportSpecifier {
+                                    let sc = jam_ts.node_child_count(tree, sp)
+                                    if sc > 0u64 {
+                                        let last = jam_ts.node_child(tree, sp, sc - 1u64)
+                                        if jam_ts.node_kind(tree, last) == .Identifier {
+                                            fn_dialect_bind_if_target(jam_ts.node_spelling(text, tree, last), mut shadow, mut undo)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn fn_dialect_pop_undo(mut shadow: Set<str>, mut undo: Vec<str>, mark: u64) {
+    while undo.len() > mark {
+        let nm = undo.pop() ?? break
+        let _ = shadow.remove(nm)
+    }
+}
+
+priv fn fn_dialect_walk(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    node: jam_ts.NodeId,
+    check_eval_fn: bool,
+    mut shadow: Set<str>,
+    mut undo: Vec<str>,
+) -> Option<str> {
+    let k = jam_ts.node_kind(tree, node)
+    if k == .WithStatement {
+        return .Some("eval, new Function, and with are disallowed in Jam workers (strict closed-world ESM)")
+    }
+    if check_eval_fn && (k == .CallExpression || k == .NewExpression) && jam_ts.node_has_children(tree, node) {
+        let cal = fn_dialect_unwrap_callee(tree, jam_ts.node_first_child(tree, node))
+        if jam_ts.node_kind(tree, cal) == .Identifier {
+            let nm = jam_ts.node_spelling(text, tree, cal)
+            if (nm == "eval" && k == .CallExpression && !shadow.contains("eval"))
+                || (nm == "Function" && !shadow.contains("Function"))
+            {
+                return .Some("eval, new Function, and with are disallowed in Jam workers (strict closed-world ESM)")
+            }
+        }
+    }
+    let mark = undo.len()
+    if k is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration | .GetAccessor | .SetAccessor | .Constructor | .ClassStaticBlockDeclaration {
+        for ch in jam_ts.node_children(tree, node) {
+            let ck = jam_ts.node_kind(tree, ch)
+            if ck == .Parameter {
+                fn_dialect_bind_pattern(text, tree, ch, mut shadow, mut undo)
+            } else if ck == .Identifier && k is .FunctionDeclaration | .FunctionExpression {
+                fn_dialect_bind_if_target(jam_ts.node_spelling(text, tree, ch), mut shadow, mut undo)
+            } else if ck == .Block {
+                fn_dialect_collect_var_decls(text, tree, ch, mut shadow, mut undo)
+                fn_dialect_collect_lex_decls(text, tree, ch, mut shadow, mut undo)
+            }
+        }
+    } else if k == .Block {
+        fn_dialect_collect_lex_decls(text, tree, node, mut shadow, mut undo)
+    } else if k == .CatchClause && jam_ts.node_has_children(tree, node) {
+        fn_dialect_bind_pattern(text, tree, jam_ts.node_first_child(tree, node), mut shadow, mut undo)
+    } else if k is .ForStatement | .ForInStatement | .ForOfStatement && jam_ts.node_has_children(tree, node) {
+        let first = jam_ts.node_first_child(tree, node)
+        if jam_ts.node_kind(tree, first) == .VariableDeclarationList && jam_ts.node_op(tree, first) != .Var {
+            for decl in jam_ts.node_children(tree, first) {
+                if jam_ts.node_kind(tree, decl) == .VariableDeclaration && jam_ts.node_has_children(tree, decl) {
+                    fn_dialect_bind_pattern(text, tree, jam_ts.node_child(tree, decl, 0u64), mut shadow, mut undo)
+                }
+            }
+        }
+    } else if k is .ClassDeclaration | .ClassExpression {
+        for ch in jam_ts.node_children(tree, node) {
+            if jam_ts.node_kind(tree, ch) == .Identifier {
+                fn_dialect_bind_if_target(jam_ts.node_spelling(text, tree, ch), mut shadow, mut undo)
+                break
+            }
+        }
+    }
+    for ch in jam_ts.node_children(tree, node) {
+        if fn_dialect_walk(text, tree, ch, check_eval_fn, mut shadow, mut undo) is .Some(err) {
+            fn_dialect_pop_undo(mut shadow, mut undo, mark)
+            return .Some(err)
+        }
+    }
+    fn_dialect_pop_undo(mut shadow, mut undo, mark)
+    .None
+}
+
+pub fn fn_check_dialect_bans(path: str, text: str, tree: jam_ts.SyntaxTree, root: jam_ts.NodeId) -> Option<str> {
+    let check_eval_fn = !fn_dialect_is_node_modules(path)
+    let shadow: Set<str> = Set.new()
+    let undo: Vec<str> = []
+    fn_dialect_collect_var_decls(text, tree, root, mut shadow, mut undo)
+    fn_dialect_collect_lex_decls(text, tree, root, mut shadow, mut undo)
+    let res = fn_dialect_walk(text, tree, root, check_eval_fn, mut shadow, mut undo)
+    res
+}
+
 /// Initialize module-top `unsafe_direct_fns` and `has_eval_or_with` before hoisting top-level functions.
 pub fn fn_init_module_direct_safety(text: str, tree: jam_ts.SyntaxTree, root: jam_ts.NodeId, mut env: SsaFnEnv) {
     let (us, ew) = fn_scan_module_direct_safety(text, tree, root)

@@ -1297,10 +1297,15 @@ JamWorkerRt *jam_worker_rt_open(
             rt->ctx.ic_table = rt->ic_table; rt->ctx.ic_site_count = rt->desc->ic_site_count;
             rt->ctx.shape_table = rt->desc->shape_table; rt->ctx.shape_count = rt->desc->shape_count;
             rt->ctx.interrupt_flag = &g_worker_interrupt_flag; rt->ctx.sched_outbox = rt->sched_outbox;
+            rt->ctx.in_module_init = 1u;
             int32_t irc = rt->desc->module_init_fn(&rt->ctx);
             if (irc == 0 && !rt->ctx.has_exception) {
                 (void)jam_qjs_pump_pending_jobs(rt->qjs_ctx, &rt->ctx);
             }
+            if (irc == 0 && !rt->ctx.has_exception) {
+                jam_qjs_snapshot_post_init(rt->qjs_ctx);
+            }
+            rt->ctx.in_module_init = 0u;
             jam_qjs_release_request_handles(rt->qjs_ctx);
             jam_qjs_set_active_req(rt->qjs_ctx, NULL);
             if (irc != 0 || rt->ctx.has_exception) {

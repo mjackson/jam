@@ -21,6 +21,7 @@ void jam_qjs_immortalize_prefork(JamQjsRuntime *rt);
 void jam_qjs_runtime_free(JamQjsRuntime *rt);
 JamQjsContext *jam_qjs_context_new(JamQjsRuntime *rt);
 JamQjsContext *jam_qjs_context_new_bare(JamQjsRuntime *rt);
+JamQjsContext *jam_qjs_context_new_unfrozen_for_wpt(JamQjsRuntime *rt);
 void jam_qjs_context_free(JamQjsContext *ctx);
 
 /* Evaluation helpers (zero-leak: all intermediate JSValues freed before return) */
@@ -43,6 +44,8 @@ int32_t jam_qjs_eval_utf8(
 /* Request-scoped deterministic JSValue handle tracking & AOT bridge */
 void jam_qjs_set_active_req(JamQjsContext *ctx, JamRequestCtx *req);
 void jam_qjs_release_request_handles(JamQjsContext *ctx);
+void jam_qjs_snapshot_post_init(JamQjsContext *ctx);
+void jam_qjs_restore_post_init(JamQjsContext *ctx);
 void jam_qjs_detach_awaits(JamQjsContext *ctx);
 uint64_t jam_qjs_active_handle_count(const JamQjsContext *ctx);
 size_t jam_qjs_req_handle_peak(const JamQjsContext *qctx);

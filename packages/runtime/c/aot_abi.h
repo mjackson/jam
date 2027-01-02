@@ -18,6 +18,61 @@ extern "C" {
 #define JAM_WORKER_FLAG_ESM_BUNDLE   (1u << 2)
 #define JAM_WORKER_FLAG_AOT_TOTAL    (1u << 4)
 
+/* Canonical 64-bit NaN-boxing JamArena tags (hi = val >> 48 in 0x7FF9..0x7FFF).
+ * Low 48 bits hold an 8-byte aligned JamArena pointer. Canonical IEEE-754 JS_NAN is
+ * 0x7FF8000000000000ULL; QuickJS refcounted tags are 0xFFF1..0xFFFF (65521..65535),
+ * so RcDup/RcFree (hi - 65521 <= 6) is automatically a no-op for all JamArena tags. */
+#define JAM_TAG_ARENA_FIRST   0x7FF9u
+#define JAM_TAG_ARENA_OBJ     0x7FF9u
+#define JAM_TAG_ARENA_ARR     0x7FFAu
+#define JAM_TAG_ARENA_STR     0x7FFBu
+#define JAM_TAG_ARENA_CLO     0x7FFCu
+#define JAM_TAG_ARENA_MAP     0x7FFDu
+#define JAM_TAG_ARENA_PROMISE 0x7FFEu
+#define JAM_TAG_ARENA_CELL    0x7FFFu
+
+typedef struct JamArenaCell {
+    uint64_t val;             /* +0: NaN-boxed JSValue/JamVal */
+} JamArenaCell;
+
+typedef struct JamArenaClo {
+    void    *fn_ptr;          /* +0: aot_entry_<fn> */
+    uint32_t fn_id;           /* +8: function id in JamWorkerDescriptor */
+    uint32_t cap_count;       /* +12: inline uint64_t caps[cap_count] at +24 */
+    uint64_t qjs_mat;         /* +16: 0 until lazily materialized into QuickJS JSFunction */
+} JamArenaClo;
+
+typedef struct JamArenaStr {
+    uint32_t byte_len;        /* +0: UTF-8 byte length */
+    uint32_t utf16_flags;     /* +4: bit 31 = is_ascii; bits 0..30 = UTF-16 code-unit len */
+    uint64_t qjs_mat;         /* +8: 0 until lazily materialized into QuickJS JSString */
+    /* +16: uint8_t bytes[byte_len + 1] inline (NUL-terminated) */
+} JamArenaStr;
+
+typedef struct JamArenaArr {
+    uint64_t *data;           /* +0: arena-allocated uint64_t[cap] */
+    uint32_t  len;            /* +8: current length */
+    uint32_t  cap;            /* +12: allocated capacity */
+    uint64_t  qjs_mat;        /* +16: 0 until lazily materialized into QuickJS JSArray */
+} JamArenaArr;
+
+typedef struct JamArenaPropKey {
+    const uint8_t *name_ptr;  /* +0: UTF-8 key bytes (rodata or arena) */
+    uint32_t       name_len;  /* +8: byte length */
+    uint32_t       name_hash; /* +12: FNV-1a 32-bit hash */
+} JamArenaPropKey;
+
+typedef struct JamArenaObj {
+    uint32_t         shape_id;   /* +0: static AOT shape_id, or 0xFFFFFFFFu for dynamic dict */
+    uint32_t         prop_len;   /* +4: live own properties */
+    uint32_t         prop_cap;   /* +8: capacity of keys_ptr[] / vals_ptr[] */
+    uint32_t         class_tag;  /* +12: 0 = plain Object; >0 = user class id */
+    uint64_t         proto_val;  /* +16: 0 = Object.prototype; else tagged prototype value */
+    uint64_t         qjs_mat;    /* +24: 0 until lazily materialized into QuickJS JSObject */
+    JamArenaPropKey *keys_ptr;   /* +32: own property key table */
+    uint64_t        *vals_ptr;   /* +40: own property value slots (may point inline at +48) */
+} JamArenaObj;
+
 typedef struct JamArena JamArena;
 typedef struct JamRequestCtx JamRequestCtx;
 typedef struct JamHostApi JamHostApi;
@@ -369,7 +424,10 @@ struct JamRequestCtx {
     uint32_t cached_shape_count, pgo_site_count, abi_v7_flags, pad3; /* fields 48..51 (576, 580, 584, 588) */
     uint64_t *mod_cell_vals; /* field 52 (offset 592) */
     uint32_t mod_cell_len;   /* field 53 (offset 600) */
-    uint32_t pad4;           /* field 54 (offset 604) */
+    uint8_t in_module_init;  /* field 54 (offset 604) */
+    uint8_t pad4_b1;         /* field 55 (offset 605) */
+    uint8_t pad4_b2;         /* field 56 (offset 606) */
+    uint8_t pad4_b3;         /* field 57 (offset 607) */
 };
 typedef struct JamWorkerDescriptor {
     uint32_t abi_version, flags; const char *entry_name; const JamFrameEntry *frames; uint32_t frame_count;

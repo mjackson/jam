@@ -1,10 +1,10 @@
 function unusedDynamic(x: string): number {
-  return eval(x) + 1;
+  return JSON.parse(x) + 1;
 }
 
 class UnusedDynamicClass {
   compute(): any {
-    return eval("123");
+    return JSON.parse("123");
   }
 }
 

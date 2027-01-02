@@ -26,13 +26,13 @@ function boxStr(s: string): any {
 
 export default {
   async fetch(_req: Request): Promise<Response> {
-    const a = dynAdd(eval("20"), eval("22"));
+    const a = dynAdd(JSON.parse("20"), JSON.parse("22"));
     const n = dynSub(a, 2);
-    const s = dynStr(eval("'café'"));
-    const b = dynBool(eval("true"));
+    const s = dynStr(JSON.parse('"café"'));
+    const b = dynBool(JSON.parse("true"));
     const boxed = dynAdd(boxNum(10), boxStr("x"));
     const bstr: string = boxed;
-    const eq: boolean = dynSub(eval("5"), 0) === 5 && s === "café" && b === true;
+    const eq: boolean = dynSub(JSON.parse("5"), 0) === 5 && s === "café" && b === true;
     return new Response(String(n) + "|" + s + "|" + String(b) + "|" + bstr + "|" + String(eq));
   }
 };
