@@ -3018,14 +3018,37 @@ uint64_t jam_qjs_bridge_aot_rt_op(JamRequestCtx *req, uint32_t op, uint64_t a0, 
     }
     if (op == 37u) {
         if (!req->has_exception && a0 != 0xFFFFFFFFULL) {
+            if (argc > 8u || (argc > 0u && !argv)) return (uint64_t)JS_UNDEFINED;
             size_t mark = (size_t)a0;
-            while (q->req_handle_count > mark) {
-                JSValue owned = q->req_handles[--q->req_handle_count] & ~1ULL;
-                q->req_handles[q->req_handle_count] = JS_UNDEFINED;
-                if (q->req_handle_active > 0u) q->req_handle_active--;
-                JS_FreeValue(c, owned);
+            if (mark < q->req_handle_count) {
+                JSValue keep[8];
+                uint32_t nkeep = 0u;
+                for (uint32_t k = 0u; k < argc; k++) {
+                    JSValue kv = lookup_jsval(q, argv[k]);
+                    if (JS_VALUE_HAS_REF_COUNT(kv)) {
+                        keep[nkeep++] = JS_DupValue(c, kv);
+                    }
+                }
+                while (q->req_handle_count > mark) {
+                    JSValue owned = q->req_handles[--q->req_handle_count] & ~1ULL;
+                    q->req_handles[q->req_handle_count] = JS_UNDEFINED;
+                    if (q->req_handle_active > 0u) q->req_handle_active--;
+                    JS_FreeValue(c, owned);
+                }
+                if (mark < q->req_handle_mark_hi) q->req_handle_mark_hi = mark;
+                for (uint32_t j = 0u; j < nkeep; j++) {
+                    if (ensure_req_handle_cap(q) != 0) {
+                        for (uint32_t r = j; r < nkeep; r++) JS_FreeValue(c, keep[r]);
+                        return JAM_DEOPT_SENTINEL;
+                    }
+                    size_t idx = q->req_handle_count++;
+                    q->req_handles[idx] = keep[j];
+                    q->req_handle_active++;
+                    if (q->req_handle_active > q->req_handle_peak) q->req_handle_peak = q->req_handle_active;
+                }
+            } else if (mark < q->req_handle_mark_hi) {
+                q->req_handle_mark_hi = mark;
             }
-            if (mark < q->req_handle_mark_hi) q->req_handle_mark_hi = mark;
         }
         return (uint64_t)JS_UNDEFINED;
     }

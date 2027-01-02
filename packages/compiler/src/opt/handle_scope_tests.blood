@@ -127,12 +127,35 @@ test "opt_handle_scope_skips_pure_scalar_loop" {
     assert(st.skipped_no_alloc == 1u64)
 }
 
-test "opt_handle_scope_skips_boxed_phi_and_live_out_boxed" {
+test "opt_handle_scope_retains_boxed_phi_and_skips_live_out_boxed" {
     let m1 = opt_hs_t_make_alloc_loop_mod(true, true, false)
     let (out1, st1) = opt_handle_scope_module(m1)
     assert(verify_ssa_module(out1).is_empty())
-    assert(st1.loops_wrapped == 0u64)
-    assert(st1.skipped_phi_type == 1u64)
+    assert(st1.loops_wrapped == 1u64)
+    assert(st1.releases_inserted >= 2u64)
+    // Preheader `entry` (block 0) receives HANDLE_MARK so refcounted phis stay O(1).
+    assert(opt_hs_count_intr(out1.functions[0], SSA_INTR_HANDLE_MARK) == 1u64)
+    let mark_in_entry = false
+    for inst in out1.functions[0].blocks[0].insts {
+        if inst is .IntrinsicCall { intrinsic_id, .. } && intrinsic_id == SSA_INTR_HANDLE_MARK {
+            mark_in_entry = true
+        }
+    }
+    assert(mark_in_entry)
+    // Every HANDLE_RELEASE carries the kept phi value (`args.len() == 2`).
+    let rel_seen = 0u64
+    for b in out1.functions[0].blocks {
+        for inst in b.insts {
+            if inst is .IntrinsicCall { intrinsic_id, args, .. } && intrinsic_id == SSA_INTR_HANDLE_RELEASE {
+                assert(args.len() == 2u64)
+                rel_seen += 1u64
+            }
+        }
+    }
+    assert(rel_seen >= 2u64)
+    let ir1 = emit_ssa_llvm_ir(out1)
+    assert(ir1.contains("i32 36,"))
+    assert(ir1.contains("i32 37,"))
 
     let m2 = opt_hs_t_make_alloc_loop_mod(true, false, true)
     let (out2, st2) = opt_handle_scope_module(m2)
@@ -261,8 +284,14 @@ test "opt_handle_scope_wraps_nested_loops_lifo_and_skips_unwind" {
 
     let (out, st) = opt_handle_scope_module(m)
     assert(verify_ssa_module(out).is_empty())
-    assert(st.loops_wrapped == 2u64)
-    assert(opt_hs_count_intr(out.functions[0], SSA_INTR_HANDLE_MARK) == 2u64)
+    // Outermost eligible loop ONLY: inner loop has zero HANDLE_MARK/HANDLE_RELEASE.
+    assert(st.loops_wrapped == 1u64)
+    assert(opt_hs_count_intr(out.functions[0], SSA_INTR_HANDLE_MARK) == 1u64)
+    assert(opt_hs_count_intr(out.functions[0], SSA_INTR_HANDLE_RELEASE) >= 1u64)
+    // Inner header `ih` must not receive a HANDLE_MARK.
+    for inst in out.functions[0].blocks[ih].insts {
+        assert(!(inst is .IntrinsicCall { intrinsic_id, .. } && intrinsic_id == SSA_INTR_HANDLE_MARK))
+    }
     // Landing pad `lp` must never receive a HANDLE_RELEASE.
     assert(out.functions[0].blocks[lp].insts.len() == 1u64)
 }
@@ -530,7 +559,8 @@ test "opt_handle_scope_nested_shared_br_exit_is_strictly_lifo" {
     m.functions.push(move f)
     let (out, st) = opt_handle_scope_module(m)
     assert(verify_ssa_module(out).is_empty())
-    assert(st.loops_wrapped == 2u64)
+    // Outermost eligible loop ONLY: only outer header gets HANDLE_MARK.
+    assert(st.loops_wrapped == 1u64)
 
     let m_out: u64 = 0u64
     let m_in: u64 = 0u64
@@ -540,15 +570,8 @@ test "opt_handle_scope_nested_shared_br_exit_is_strictly_lifo" {
     for inst in out.functions[0].blocks[ih].insts {
         if inst is .IntrinsicCall { dst, intrinsic_id, .. } && intrinsic_id == SSA_INTR_HANDLE_MARK { m_in = dst }
     }
-    assert(m_out != 0u64 && m_in != 0u64 && m_out != m_in)
-    // Follow the true (exit) branch from `ib`: must execute RELEASE(m_in) before RELEASE(m_out) before `ex`.
-    // Note: when both outgoing edges of `ib` leave/restart L_in, RELEASE(m_in) is emitted at the end of `ib.insts`.
+    assert(m_out != 0u64 && m_in == 0u64)
     let rels: Vec<u64> = []
-    for inst in out.functions[0].blocks[ib].insts {
-        if inst is .IntrinsicCall { intrinsic_id, args, .. } && intrinsic_id == SSA_INTR_HANDLE_RELEASE {
-            rels.push(args[0])
-        }
-    }
     let cur_id = match out.functions[0].blocks[ib].term {
         .CondBr { then_bb, .. } => then_bb,
         _ => { assert(false); 0u64 },
@@ -574,7 +597,337 @@ test "opt_handle_scope_nested_shared_br_exit_is_strictly_lifo" {
         cur_id = next_id
     }
     assert(cur_id == out.functions[0].blocks[ex].id)
-    assert(rels.len() == 2u64)
-    assert(rels[0] == m_in)
-    assert(rels[1] == m_out)
+    assert(rels.len() == 1u64)
+    assert(rels[0] == m_out)
+}
+
+test "opt_handle_scope_skips_pure_arena_and_emits_inline_arena_rewind" {
+    let i32_tv = SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed }
+    let bool_tv = SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed }
+    let m = SsaModule { file_name: "/hs_arena.ts" }
+    m.shapes.push(SsaShapeDesc {
+        id: 0u64,
+        name: "Vec3",
+        fields: [SsaShapeFieldDesc { name_id: 0u64, kind_tag: 1u8, offset: 8u32, size: 4u32 }],
+        byte_size: 16u32,
+        is_sealed: true,
+    })
+    let f = SsaFunc { id: 0u64, name: "arena_only", param_count: 1u64, ret_ty: .I32, ret_prov: .Proven, ret_rc: .Unboxed }
+    let e = ssa_add_block(mut f, "entry")
+    let h = ssa_add_block(mut f, "hdr")
+    let b = ssa_add_block(mut f, "body")
+    let ex = ssa_add_block(mut f, "exit")
+    let n = ssa_alloc_val(mut f)
+    let c0 = ssa_alloc_val(mut f)
+    let c1 = ssa_alloc_val(mut f)
+    let ih = ssa_alloc_val(mut f)
+    let acc = ssa_alloc_val(mut f)
+    let cond = ssa_alloc_val(mut f)
+    let ao = ssa_alloc_val(mut f)
+    let aa = ssa_alloc_val(mut f)
+    let push_v = ssa_alloc_val(mut f)
+    let afg = ssa_alloc_val(mut f)
+    let bscalar = ssa_alloc_val(mut f)
+    let inx = ssa_alloc_val(mut f)
+    let anx = ssa_alloc_val(mut f)
+    f.blocks[e].params.push(SsaBlockParam { val: n, ty: .I32, prov: .Proven, rc: .Unboxed })
+    f.blocks[e].insts.push(.ConstI32 { dst: c0, val: 0 })
+    f.blocks[e].insts.push(.ConstI32 { dst: c1, val: 1 })
+    f.blocks[e].term = .Br { target: f.blocks[h].id, args: [c0, c0] }
+    f.blocks[h].params.push(SsaBlockParam { val: ih, ty: .I32, prov: .Proven, rc: .Unboxed })
+    f.blocks[h].params.push(SsaBlockParam { val: acc, ty: .I32, prov: .Proven, rc: .Unboxed })
+    f.blocks[h].insts.push(.BinOp { dst: cond, op: .Lt, lhs: ih, rhs: n, tv: bool_tv })
+    f.blocks[h].term = .CondBr { cond, then_bb: f.blocks[b].id, then_args: [], else_bb: f.blocks[ex].id, else_args: [] }
+    f.blocks[b].insts.push(.NewAotObject { dst: ao, shape_id: 0u64, tier: .RequestArena })
+    f.blocks[b].insts.push(.ArrayNew { dst: aa, elem: .I32, init_cap: 4u64, tier: .RequestArena })
+    f.blocks[b].insts.push(.ArrayPush { dst: push_v, arr: aa, val: c1 })
+    f.blocks[b].insts.push(.IntrinsicCall { dst: afg, intrinsic_id: SSA_INTR_ARENA_FIELD_GET, args: [ao, c0, c0], tv: i32_tv })
+    f.blocks[b].insts.push(.BoxJsVal { dst: bscalar, src: c1 })
+    f.blocks[b].insts.push(.BinOp { dst: inx, op: .Add, lhs: ih, rhs: c1, tv: i32_tv })
+    f.blocks[b].insts.push(.BinOp { dst: anx, op: .Add, lhs: acc, rhs: afg, tv: i32_tv })
+    f.blocks[b].term = .Br { target: f.blocks[h].id, args: [inx, anx] }
+    f.blocks[ex].term = .Ret { val: .Some(acc) }
+    m.functions.push(move f)
+
+    let (out, st) = opt_handle_scope_module(m)
+    assert(verify_ssa_module(out).is_empty())
+    assert(st.loops_wrapped == 0u64)
+    assert(st.arena_loops_wrapped == 1u64)
+    assert(st.arena_rewinds_inserted >= 2u64)
+    assert(opt_hs_count_intr(out.functions[0], SSA_INTR_HANDLE_MARK) == 0u64)
+    assert(opt_hs_count_intr(out.functions[0], SSA_INTR_ARENA_MARK) == 1u64)
+    assert(opt_hs_count_intr(out.functions[0], SSA_INTR_ARENA_REWIND) >= 2u64)
+    let ir = emit_ssa_llvm_ir(out)
+    assert(!ir.contains("i32 36,"))
+    assert(!ir.contains("i32 37,"))
+    assert(ir.contains("%am_c_"))
+    assert(ir.contains("%am_s_"))
+    assert(ir.contains("arw_nc"))
+}
+
+test "opt_handle_scope_allows_readonly_load_local_and_rejects_store_local" {
+    let i32_tv = SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed }
+    let bool_tv = SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed }
+    let dyn_tv = SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+    let m = SsaModule { file_name: "/hs_loc.ts" }
+    let f = SsaFunc { id: 0u64, name: "ro_loc", param_count: 1u64, ret_ty: .I32, ret_prov: .Proven, ret_rc: .Unboxed }
+    f.locals.push(SsaLocal { name: "schema", ty: .Dynamic, prov: .Dynamic, rc: .Owned, tier: .QuickJsHeap })
+    let e = ssa_add_block(mut f, "entry")
+    let h = ssa_add_block(mut f, "hdr")
+    let b = ssa_add_block(mut f, "body")
+    let ex = ssa_add_block(mut f, "exit")
+    let n = ssa_alloc_val(mut f)
+    let schema0 = ssa_alloc_val(mut f)
+    let c0 = ssa_alloc_val(mut f)
+    let c1 = ssa_alloc_val(mut f)
+    let ih = ssa_alloc_val(mut f)
+    let cond = ssa_alloc_val(mut f)
+    let sc = ssa_alloc_val(mut f)
+    let tmp = ssa_alloc_val(mut f)
+    let inx = ssa_alloc_val(mut f)
+    f.blocks[e].params.push(SsaBlockParam { val: n, ty: .I32, prov: .Proven, rc: .Unboxed })
+    f.blocks[e].insts.push(.NewObject { dst: schema0 })
+    f.blocks[e].insts.push(.StoreLocal { slot: 0u64, src: schema0 })
+    f.blocks[e].insts.push(.ConstI32 { dst: c0, val: 0 })
+    f.blocks[e].insts.push(.ConstI32 { dst: c1, val: 1 })
+    f.blocks[e].term = .Br { target: f.blocks[h].id, args: [c0] }
+    f.blocks[h].params.push(SsaBlockParam { val: ih, ty: .I32, prov: .Proven, rc: .Unboxed })
+    f.blocks[h].insts.push(.BinOp { dst: cond, op: .Lt, lhs: ih, rhs: n, tv: bool_tv })
+    f.blocks[h].term = .CondBr { cond, then_bb: f.blocks[b].id, then_args: [], else_bb: f.blocks[ex].id, else_args: [] }
+    f.blocks[b].insts.push(.LoadLocal { dst: sc, slot: 0u64, tv: dyn_tv })
+    f.blocks[b].insts.push(.NewObject { dst: tmp })
+    f.blocks[b].insts.push(.BinOp { dst: inx, op: .Add, lhs: ih, rhs: c1, tv: i32_tv })
+    f.blocks[b].term = .Br { target: f.blocks[h].id, args: [inx] }
+    f.blocks[ex].term = .Ret { val: .Some(ih) }
+    m.functions.push(move f)
+
+    let (out1, st1) = opt_handle_scope_module(m)
+    assert(verify_ssa_module(out1).is_empty())
+    assert(st1.loops_wrapped == 1u64)
+
+    // Adding a StoreLocal inside the loop must reject wrapping.
+    let m2 = m.clone()
+    let f2 = m2.functions[0].clone()
+    let sl_tmp = ssa_alloc_val(mut f2)
+    f2.blocks[2].insts.push(.NewObject { dst: sl_tmp })
+    f2.blocks[2].insts.push(.StoreLocal { slot: 0u64, src: sl_tmp })
+    m2.functions[0] = move f2
+    let (out2, st2) = opt_handle_scope_module(m2)
+    assert(verify_ssa_module(out2).is_empty())
+    assert(st2.loops_wrapped == 0u64)
+    assert(st2.skipped_effect == 1u64)
+}
+
+test "opt_handle_scope_skips_9_boxed_phis" {
+    let i32_tv = SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed }
+    let bool_tv = SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed }
+    let m = SsaModule { file_name: "/hs_9phi.ts" }
+    let f = SsaFunc { id: 0u64, name: "nine_phis", param_count: 1u64, ret_ty: .I32, ret_prov: .Proven, ret_rc: .Unboxed }
+    let e = ssa_add_block(mut f, "entry")
+    let h = ssa_add_block(mut f, "hdr")
+    let b = ssa_add_block(mut f, "body")
+    let ex = ssa_add_block(mut f, "exit")
+    let n = ssa_alloc_val(mut f)
+    let c0 = ssa_alloc_val(mut f)
+    let c1 = ssa_alloc_val(mut f)
+    let ih = ssa_alloc_val(mut f)
+    let cond = ssa_alloc_val(mut f)
+    let inx = ssa_alloc_val(mut f)
+    f.blocks[e].params.push(SsaBlockParam { val: n, ty: .I32, prov: .Proven, rc: .Unboxed })
+    f.blocks[e].insts.push(.ConstI32 { dst: c0, val: 0 })
+    f.blocks[e].insts.push(.ConstI32 { dst: c1, val: 1 })
+    let init_args: Vec<u64> = [c0]
+    let back_args: Vec<u64> = [inx]
+    f.blocks[h].params.push(SsaBlockParam { val: ih, ty: .I32, prov: .Proven, rc: .Unboxed })
+    for _ in 0..9 {
+        let eo = ssa_alloc_val(mut f)
+        let pv = ssa_alloc_val(mut f)
+        let bo = ssa_alloc_val(mut f)
+        f.blocks[e].insts.push(.NewObject { dst: eo })
+        init_args.push(eo)
+        f.blocks[h].params.push(SsaBlockParam { val: pv, ty: .Dynamic, prov: .Dynamic, rc: .Owned })
+        f.blocks[b].insts.push(.NewObject { dst: bo })
+        back_args.push(bo)
+    }
+    f.blocks[e].term = .Br { target: f.blocks[h].id, args: move init_args }
+    f.blocks[h].insts.push(.BinOp { dst: cond, op: .Lt, lhs: ih, rhs: n, tv: bool_tv })
+    f.blocks[h].term = .CondBr { cond, then_bb: f.blocks[b].id, then_args: [], else_bb: f.blocks[ex].id, else_args: [] }
+    f.blocks[b].insts.push(.BinOp { dst: inx, op: .Add, lhs: ih, rhs: c1, tv: i32_tv })
+    f.blocks[b].term = .Br { target: f.blocks[h].id, args: move back_args }
+    f.blocks[ex].term = .Ret { val: .Some(ih) }
+    m.functions.push(move f)
+
+    let (out, st) = opt_handle_scope_module(m)
+    assert(verify_ssa_module(out).is_empty())
+    assert(st.loops_wrapped == 0u64)
+    assert(st.skipped_phi_type == 1u64)
+}
+
+test "opt_handle_scope_rejects_arena_rewind_on_str_pu_live_out_and_tainted_dyn" {
+    let i32_tv = SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed }
+    let bool_tv = SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed }
+    let str_tv = SsaTypedVal { ty: .Str, prov: .Proven, rc: .Unboxed }
+
+    // 1. Live-out Str.P.U slice from SSA_INTR_STR_CAT must reject ARENA_REWIND.
+    let m1 = SsaModule { file_name: "/hs_ar_str.ts" }
+    m1.strings.push("a")
+    let f1 = SsaFunc { id: 0u64, name: "str_lo", param_count: 1u64, ret_ty: .Str, ret_prov: .Proven, ret_rc: .Unboxed }
+    let e1 = ssa_add_block(mut f1, "entry")
+    let h1 = ssa_add_block(mut f1, "hdr")
+    let b1 = ssa_add_block(mut f1, "body")
+    let ex1 = ssa_add_block(mut f1, "exit")
+    let n1 = ssa_alloc_val(mut f1)
+    let c0 = ssa_alloc_val(mut f1)
+    let c1 = ssa_alloc_val(mut f1)
+    let s0 = ssa_alloc_val(mut f1)
+    let ih = ssa_alloc_val(mut f1)
+    let cond = ssa_alloc_val(mut f1)
+    let sc = ssa_alloc_val(mut f1)
+    let inx = ssa_alloc_val(mut f1)
+    let ex_s = ssa_alloc_val(mut f1)
+    f1.blocks[e1].params.push(SsaBlockParam { val: n1, ty: .I32, prov: .Proven, rc: .Unboxed })
+    f1.blocks[e1].insts.push(.ConstI32 { dst: c0, val: 0 })
+    f1.blocks[e1].insts.push(.ConstI32 { dst: c1, val: 1 })
+    f1.blocks[e1].insts.push(.ConstStr { dst: s0, str_id: 0u64 })
+    f1.blocks[e1].term = .Br { target: f1.blocks[h1].id, args: [c0] }
+    f1.blocks[h1].params.push(SsaBlockParam { val: ih, ty: .I32, prov: .Proven, rc: .Unboxed })
+    f1.blocks[h1].insts.push(.BinOp { dst: cond, op: .Lt, lhs: ih, rhs: n1, tv: bool_tv })
+    f1.blocks[h1].insts.push(.IntrinsicCall { dst: sc, intrinsic_id: SSA_INTR_STR_CAT, args: [s0, s0], tv: str_tv })
+    f1.blocks[h1].term = .CondBr { cond, then_bb: f1.blocks[b1].id, then_args: [], else_bb: f1.blocks[ex1].id, else_args: [sc] }
+    f1.blocks[b1].insts.push(.BinOp { dst: inx, op: .Add, lhs: ih, rhs: c1, tv: i32_tv })
+    f1.blocks[b1].term = .Br { target: f1.blocks[h1].id, args: [inx] }
+    f1.blocks[ex1].params.push(SsaBlockParam { val: ex_s, ty: .Str, prov: .Proven, rc: .Unboxed })
+    f1.blocks[ex1].term = .Ret { val: .Some(ex_s) }
+    m1.functions.push(move f1)
+    let (out1, st1) = opt_handle_scope_module(m1)
+    assert(verify_ssa_module(out1).is_empty())
+    assert(st1.arena_loops_wrapped == 0u64)
+
+    // 2. BoxJsVal(arena_ptr) producing a Dynamic live-out must be tainted and reject ARENA_REWIND.
+    let m2 = SsaModule { file_name: "/hs_ar_dyn.ts" }
+    m2.shapes.push(SsaShapeDesc {
+        id: 0u64,
+        name: "S",
+        fields: [SsaShapeFieldDesc { name_id: 0u64, kind_tag: 1u8, offset: 8u32, size: 4u32 }],
+        byte_size: 16u32,
+        is_sealed: true,
+    })
+    let f2 = SsaFunc { id: 0u64, name: "dyn_lo", param_count: 1u64, ret_ty: .Dynamic, ret_prov: .Dynamic, ret_rc: .Owned }
+    let e2 = ssa_add_block(mut f2, "entry")
+    let h2 = ssa_add_block(mut f2, "hdr")
+    let b2 = ssa_add_block(mut f2, "body")
+    let ex2 = ssa_add_block(mut f2, "exit")
+    let n2 = ssa_alloc_val(mut f2)
+    let c02 = ssa_alloc_val(mut f2)
+    let c12 = ssa_alloc_val(mut f2)
+    let ih2 = ssa_alloc_val(mut f2)
+    let cond2 = ssa_alloc_val(mut f2)
+    let ap2 = ssa_alloc_val(mut f2)
+    let bx2 = ssa_alloc_val(mut f2)
+    let inx2 = ssa_alloc_val(mut f2)
+    let ex2v = ssa_alloc_val(mut f2)
+    f2.blocks[e2].params.push(SsaBlockParam { val: n2, ty: .I32, prov: .Proven, rc: .Unboxed })
+    f2.blocks[e2].insts.push(.ConstI32 { dst: c02, val: 0 })
+    f2.blocks[e2].insts.push(.ConstI32 { dst: c12, val: 1 })
+    f2.blocks[e2].term = .Br { target: f2.blocks[h2].id, args: [c02] }
+    f2.blocks[h2].params.push(SsaBlockParam { val: ih2, ty: .I32, prov: .Proven, rc: .Unboxed })
+    f2.blocks[h2].insts.push(.BinOp { dst: cond2, op: .Lt, lhs: ih2, rhs: n2, tv: bool_tv })
+    f2.blocks[h2].insts.push(.NewAotObject { dst: ap2, shape_id: 0u64, tier: .RequestArena })
+    f2.blocks[h2].insts.push(.BoxJsVal { dst: bx2, src: ap2 })
+    f2.blocks[h2].term = .CondBr { cond: cond2, then_bb: f2.blocks[b2].id, then_args: [], else_bb: f2.blocks[ex2].id, else_args: [bx2] }
+    f2.blocks[b2].insts.push(.BinOp { dst: inx2, op: .Add, lhs: ih2, rhs: c12, tv: i32_tv })
+    f2.blocks[b2].term = .Br { target: f2.blocks[h2].id, args: [inx2] }
+    f2.blocks[ex2].params.push(SsaBlockParam { val: ex2v, ty: .Dynamic, prov: .Dynamic, rc: .Owned })
+    f2.blocks[ex2].term = .Ret { val: .Some(ex2v) }
+    m2.functions.push(move f2)
+    let (out2, st2) = opt_handle_scope_module(m2)
+    assert(verify_ssa_module(out2).is_empty())
+    assert(st2.arena_loops_wrapped == 0u64)
+
+    // 3. Storing an arena ptr into a LoadLocal outer container must reject ARENA_REWIND.
+    let m3 = SsaModule { file_name: "/hs_ar_loc.ts" }
+    m3.shapes.push(SsaShapeDesc {
+        id: 0u64,
+        name: "Node",
+        fields: [SsaShapeFieldDesc { name_id: 0u64, kind_tag: 4u8, offset: 8u32, size: 8u32 }],
+        byte_size: 16u32,
+        is_sealed: true,
+    })
+    let f3 = SsaFunc { id: 0u64, name: "outer_loc_ptr", param_count: 1u64, ret_ty: .I32, ret_prov: .Proven, ret_rc: .Unboxed }
+    f3.locals.push(SsaLocal { name: "root", ty: .Shape { shape_id: 0u64 }, prov: .Proven, rc: .Unboxed, tier: .RequestArena })
+    let e3 = ssa_add_block(mut f3, "entry")
+    let h3 = ssa_add_block(mut f3, "hdr")
+    let b3 = ssa_add_block(mut f3, "body")
+    let ex3 = ssa_add_block(mut f3, "exit")
+    let n3 = ssa_alloc_val(mut f3)
+    let r0 = ssa_alloc_val(mut f3)
+    let c03 = ssa_alloc_val(mut f3)
+    let c13 = ssa_alloc_val(mut f3)
+    let ih3 = ssa_alloc_val(mut f3)
+    let cond3 = ssa_alloc_val(mut f3)
+    let rl = ssa_alloc_val(mut f3)
+    let child = ssa_alloc_val(mut f3)
+    let fs_d = ssa_alloc_val(mut f3)
+    let inx3 = ssa_alloc_val(mut f3)
+    f3.blocks[e3].params.push(SsaBlockParam { val: n3, ty: .I32, prov: .Proven, rc: .Unboxed })
+    f3.blocks[e3].insts.push(.NewAotObject { dst: r0, shape_id: 0u64, tier: .RequestArena })
+    f3.blocks[e3].insts.push(.StoreLocal { slot: 0u64, src: r0 })
+    f3.blocks[e3].insts.push(.ConstI32 { dst: c03, val: 0 })
+    f3.blocks[e3].insts.push(.ConstI32 { dst: c13, val: 1 })
+    f3.blocks[e3].term = .Br { target: f3.blocks[h3].id, args: [c03] }
+    f3.blocks[h3].params.push(SsaBlockParam { val: ih3, ty: .I32, prov: .Proven, rc: .Unboxed })
+    f3.blocks[h3].insts.push(.BinOp { dst: cond3, op: .Lt, lhs: ih3, rhs: n3, tv: bool_tv })
+    f3.blocks[h3].term = .CondBr { cond: cond3, then_bb: f3.blocks[b3].id, then_args: [], else_bb: f3.blocks[ex3].id, else_args: [] }
+    f3.blocks[b3].insts.push(.LoadLocal { dst: rl, slot: 0u64, tv: SsaTypedVal { ty: .Shape { shape_id: 0u64 }, prov: .Proven, rc: .Unboxed } })
+    f3.blocks[b3].insts.push(.NewAotObject { dst: child, shape_id: 0u64, tier: .RequestArena })
+    f3.blocks[b3].insts.push(.IntrinsicCall { dst: fs_d, intrinsic_id: SSA_INTR_ARENA_FIELD_SET, args: [rl, child, c03, c03], tv: i32_tv })
+    f3.blocks[b3].insts.push(.BinOp { dst: inx3, op: .Add, lhs: ih3, rhs: c13, tv: i32_tv })
+    f3.blocks[b3].term = .Br { target: f3.blocks[h3].id, args: [inx3] }
+    f3.blocks[ex3].term = .Ret { val: .Some(ih3) }
+    m3.functions.push(move f3)
+    let (out3, st3) = opt_handle_scope_module(m3)
+    assert(verify_ssa_module(out3).is_empty())
+    assert(st3.arena_loops_wrapped == 0u64)
+}
+
+test "opt_handle_scope_skips_non_qjs_excluded_intrinsics" {
+    let i32_tv = SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed }
+    let bool_tv = SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed }
+    let m = SsaModule { file_name: "/hs_excl.ts" }
+    let f = SsaFunc { id: 0u64, name: "excl", param_count: 1u64, ret_ty: .I32, ret_prov: .Proven, ret_rc: .Unboxed }
+    let e = ssa_add_block(mut f, "entry")
+    let h = ssa_add_block(mut f, "hdr")
+    let b = ssa_add_block(mut f, "body")
+    let ex = ssa_add_block(mut f, "exit")
+    let n = ssa_alloc_val(mut f)
+    let c0 = ssa_alloc_val(mut f)
+    let c1 = ssa_alloc_val(mut f)
+    let ih = ssa_alloc_val(mut f)
+    let cond = ssa_alloc_val(mut f)
+    let r1 = ssa_alloc_val(mut f)
+    let r2 = ssa_alloc_val(mut f)
+    let r3 = ssa_alloc_val(mut f)
+    let bx = ssa_alloc_val(mut f)
+    let inx = ssa_alloc_val(mut f)
+    f.blocks[e].params.push(SsaBlockParam { val: n, ty: .I32, prov: .Proven, rc: .Unboxed })
+    f.blocks[e].insts.push(.ConstI32 { dst: c0, val: 0 })
+    f.blocks[e].insts.push(.ConstI32 { dst: c1, val: 1 })
+    f.blocks[e].term = .Br { target: f.blocks[h].id, args: [c0] }
+    f.blocks[h].params.push(SsaBlockParam { val: ih, ty: .I32, prov: .Proven, rc: .Unboxed })
+    f.blocks[h].insts.push(.BinOp { dst: cond, op: .Lt, lhs: ih, rhs: n, tv: bool_tv })
+    f.blocks[h].term = .CondBr { cond, then_bb: f.blocks[b].id, then_args: [], else_bb: f.blocks[ex].id, else_args: [] }
+    f.blocks[b].insts.push(.IntrinsicCall { dst: r1, intrinsic_id: SSA_INTR_REGEX_EXEC_STATIC, args: [c0, c0], tv: i32_tv })
+    f.blocks[b].insts.push(.IntrinsicCall { dst: r2, intrinsic_id: SSA_INTR_DATAVIEW_GET, args: [c0, c0], tv: i32_tv })
+    f.blocks[b].insts.push(.IntrinsicCall { dst: r3, intrinsic_id: SSA_INTR_ARRAY_FAST_GET, args: [c0, c0], tv: i32_tv })
+    f.blocks[b].insts.push(.BoxJsVal { dst: bx, src: r1 })
+    f.blocks[b].insts.push(.BinOp { dst: inx, op: .Add, lhs: ih, rhs: c1, tv: i32_tv })
+    f.blocks[b].term = .Br { target: f.blocks[h].id, args: [inx] }
+    f.blocks[ex].term = .Ret { val: .Some(ih) }
+    m.functions.push(move f)
+
+    let (out, st) = opt_handle_scope_module(m)
+    assert(verify_ssa_module(out).is_empty())
+    assert(st.loops_wrapped == 0u64)
+    assert(st.arena_loops_wrapped == 0u64)
+    assert(st.skipped_no_alloc == 1u64)
 }
