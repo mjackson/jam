@@ -167,6 +167,7 @@ uint64_t jam_qjs_bridge_box_bool(JamRequestCtx *req, int32_t val);
 uint64_t jam_qjs_bridge_call_export(JamRequestCtx *req, const uint8_t *name_ptr, uint64_t name_len, uint32_t argc, const uint64_t *argv);
 int32_t jam_qjs_bridge_dispatch_fetch(JamRequestCtx *req);
 uint64_t jam_qjs_bridge_aot_rt_op(JamRequestCtx *req, uint32_t op, uint64_t a0, uint64_t a1, uint32_t argc, const uint64_t *argv);
+uint64_t jam_qjs_pin_arena_val(JamRequestCtx *req, uint64_t val);
 void jam_qjs_format_merged_stack(JamRequestCtx *req, const char *js_exc_msg, const char *js_stack);
 
 /* Telemetry */

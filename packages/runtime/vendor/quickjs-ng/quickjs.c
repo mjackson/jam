@@ -67835,6 +67835,11 @@ const uint16_t *JS_AotProtoEpochPtr(JSContext *ctx) {
     return (ctx && ctx->rt) ? &ctx->rt->aot_proto_epoch : NULL;
 }
 
+const void *JS_AotClassProtoPtr(JSContext *ctx) {
+    _Static_assert(sizeof(JSValue) == 8u, "JSValue stride in class_proto must be 8 bytes");
+    return ctx ? (const void *)ctx->class_proto : NULL;
+}
+
 void JS_AotProtoEpochSeal(JSContext *ctx) {
     if (ctx && ctx->rt && ctx->std_array_prototype) {
         /* Ensure primitive/built-in prototype and Math/Object mutations bump

@@ -101,6 +101,64 @@ JamArena *jam_arena_create(size_t initial_bytes, size_t max_bytes) {
     return arena;
 }
 
+static JamArenaChunk *arena_append_chunk(JamArena *arena, JamArenaChunk *tail, size_t size, size_t align) {
+    if (size > arena->max_bytes || align > arena->max_bytes - size) {
+        arena->oom_hit = 1;
+        return NULL;
+    }
+    size_t min_needed = size + align;
+    size_t next_cap = tail->capacity <= (SIZE_MAX / 2) ? (tail->capacity * 2) : arena->max_bytes;
+    if (next_cap < min_needed) {
+        next_cap = align_up(min_needed, 4096);
+    }
+    if (arena->total_capacity >= arena->max_bytes) {
+        arena->oom_hit = 1;
+        return NULL;
+    }
+    size_t remaining = arena->max_bytes - arena->total_capacity;
+    if (next_cap > remaining) {
+        next_cap = remaining;
+        if (next_cap < min_needed) {
+            arena->oom_hit = 1;
+            return NULL;
+        }
+    }
+    JamArenaChunk *fresh = alloc_chunk(next_cap);
+    if (!fresh) {
+        arena->oom_hit = 1;
+        return NULL;
+    }
+    tail->next = fresh;
+    arena->total_capacity += next_cap;
+    return fresh;
+}
+
+static int jam_arena_ensure_room(JamArena *arena, size_t need) {
+    if (!arena || !arena->current || need == 0u) {
+        return 0;
+    }
+    JamArenaChunk *chunk = arena->current;
+    chunk->used = (size_t)(arena->cur - chunk->data);
+    while (chunk->next != NULL) {
+        chunk = chunk->next;
+        size_t off = chunk_aligned_offset(chunk, 8u);
+        if (off <= chunk->capacity && need <= chunk->capacity - off) {
+            arena->current = chunk;
+            arena->cur = chunk->data + off;
+            arena->end = chunk->data + chunk->capacity;
+            return 1;
+        }
+    }
+    JamArenaChunk *fresh = arena_append_chunk(arena, chunk, need, 8u);
+    if (!fresh) {
+        return 0;
+    }
+    arena->current = fresh;
+    arena->cur = fresh->data;
+    arena->end = fresh->data + fresh->capacity;
+    return 1;
+}
+
 void *jam_arena_alloc(JamArena *arena, size_t size, size_t align) {
     if (!arena || size == 0 || !arena->current) {
         return NULL;
@@ -135,35 +193,10 @@ void *jam_arena_alloc(JamArena *arena, size_t size, size_t align) {
         }
     }
 
-    if (size > arena->max_bytes || align > arena->max_bytes - size) {
-        arena->oom_hit = 1;
-        return NULL;
-    }
-    size_t min_needed = size + align;
-    size_t next_cap = chunk->capacity <= (SIZE_MAX / 2) ? (chunk->capacity * 2) : arena->max_bytes;
-    if (next_cap < min_needed) {
-        next_cap = align_up(min_needed, 4096);
-    }
-    if (arena->total_capacity >= arena->max_bytes) {
-        arena->oom_hit = 1;
-        return NULL;
-    }
-    size_t remaining = arena->max_bytes - arena->total_capacity;
-    if (next_cap > remaining) {
-        next_cap = remaining;
-        if (next_cap < min_needed) {
-            arena->oom_hit = 1;
-            return NULL;
-        }
-    }
-
-    JamArenaChunk *fresh = alloc_chunk(next_cap);
+    JamArenaChunk *fresh = arena_append_chunk(arena, chunk, size, align);
     if (!fresh) {
-        arena->oom_hit = 1;
         return NULL;
     }
-    chunk->next = fresh;
-    arena->total_capacity += next_cap;
     size_t offset = chunk_aligned_offset(fresh, align);
     if (offset > fresh->capacity || size > fresh->capacity - offset) {
         arena->oom_hit = 1;
@@ -1004,6 +1037,160 @@ static int32_t host_web_aot_op(JamRequestCtx *ctx, uint32_t op, double arg_num, 
     return run_blood_web_op(ctx ? ctx->arena : NULL, ctx, op, arg_num, a_ptr, a_len, b_ptr, b_len, c_ptr, c_len, out_ptr, out_len);
 }
 
+/* Pure-Blood JamArena dynamic JS runtime primitives (single source of truth in web_aot_arena.blood). */
+extern uint64_t jam_web_aot_arena_obj_new(uint64_t ctx, uint32_t shape_id, uint32_t init_cap, uint32_t class_tag, uint64_t proto_val);
+extern uint64_t jam_web_aot_arena_obj_get_str(uint64_t ctx, uint64_t obj_val, uint64_t key_ptr, uint32_t key_len, uint32_t key_hash);
+extern int32_t jam_web_aot_arena_obj_set_str(uint64_t ctx, uint64_t obj_val, uint64_t key_ptr, uint32_t key_len, uint32_t key_hash, uint64_t val);
+extern int32_t jam_web_aot_arena_obj_has_str(uint64_t ctx, uint64_t obj_val, uint64_t key_ptr, uint32_t key_len, uint32_t key_hash);
+extern int32_t jam_web_aot_arena_obj_delete_str(uint64_t ctx, uint64_t obj_val, uint64_t key_ptr, uint32_t key_len, uint32_t key_hash);
+extern uint64_t jam_web_aot_arena_arr_new(uint64_t ctx, uint32_t init_cap);
+extern uint32_t jam_web_aot_arena_arr_push(uint64_t ctx, uint64_t arr_val, uint64_t val);
+extern uint64_t jam_web_aot_arena_arr_pop(uint64_t ctx, uint64_t arr_val);
+extern uint64_t jam_web_aot_arena_arr_get(uint64_t ctx, uint64_t arr_val, uint32_t idx);
+extern int32_t jam_web_aot_arena_arr_set(uint64_t ctx, uint64_t arr_val, uint32_t idx, uint64_t val);
+extern uint64_t jam_web_aot_arena_arr_slice(uint64_t ctx, uint64_t arr_val, int64_t start, int64_t end);
+extern uint64_t jam_web_aot_arena_str_new(uint64_t ctx, uint64_t src_ptr, uint32_t byte_len);
+extern uint64_t jam_web_aot_arena_str_concat(uint64_t ctx, uint64_t a_ptr, uint32_t a_len, uint64_t b_ptr, uint32_t b_len);
+extern int32_t jam_web_aot_arena_str_eq(uint64_t a_val, uint64_t b_val);
+extern uint64_t jam_web_aot_arena_str_slice(uint64_t ctx, uint64_t str_val, int64_t start_u16, int64_t end_u16);
+
+static inline const void *arena_untag_checked(uint64_t val, uint32_t expected_tag) {
+    if ((uint32_t)(val >> 48) != expected_tag) return NULL;
+    uintptr_t p = (uintptr_t)(val & 0x0000FFFFFFFFFFFFULL);
+    if (p == 0u || (p & 7u) != 0u) return NULL;
+    return (const void *)p;
+}
+
+static uint64_t host_arena_obj_new(JamRequestCtx *ctx, uint32_t shape_id, uint32_t init_cap, uint32_t class_tag, uint64_t proto_val) {
+    if (!ctx || !ctx->arena || init_cap > 1048576u) return 0u;
+    uint64_t c = (uint64_t)(uintptr_t)ctx;
+    uint64_t r = jam_web_aot_arena_obj_new(c, shape_id, init_cap, class_tag, proto_val);
+    if (r != 0u) return r;
+    size_t need = sizeof(JamArenaObj) + (size_t)init_cap * (sizeof(JamArenaPropKey) + sizeof(uint64_t)) + 24u;
+    return jam_arena_ensure_room(ctx->arena, need) ? jam_web_aot_arena_obj_new(c, shape_id, init_cap, class_tag, proto_val) : 0u;
+}
+
+static uint64_t host_arena_obj_get_str(JamRequestCtx *ctx, uint64_t obj_val, const uint8_t *key_ptr, uint32_t key_len, uint32_t key_hash) {
+    return jam_web_aot_arena_obj_get_str((uint64_t)(uintptr_t)ctx, obj_val, (uint64_t)(uintptr_t)key_ptr, key_len, key_hash);
+}
+
+static int32_t host_arena_obj_set_str(JamRequestCtx *ctx, uint64_t obj_val, const uint8_t *key_ptr, uint32_t key_len, uint32_t key_hash, uint64_t val) {
+    const JamArenaObj *o = (const JamArenaObj *)arena_untag_checked(obj_val, JAM_TAG_ARENA_OBJ);
+    if (!ctx || !ctx->arena || !o || (key_len > 0u && !key_ptr) || key_len > 16777216u) return -1;
+    uint64_t pinned = jam_qjs_pin_arena_val(ctx, val);
+    if (pinned == JAM_DEOPT_SENTINEL && val != JAM_DEOPT_SENTINEL) return -1;
+    uint64_t c = (uint64_t)(uintptr_t)ctx;
+    uint64_t kp = (uint64_t)(uintptr_t)key_ptr;
+    int32_t r = jam_web_aot_arena_obj_set_str(c, obj_val, kp, key_len, key_hash, pinned);
+    if (r == 0 || o->prop_len >= 1048576u) return r;
+    uint32_t grown = o->prop_cap == 0u ? 4u : (o->prop_cap >= 524288u ? 1048576u : o->prop_cap * 2u);
+    size_t grow_bytes = (o->prop_len == o->prop_cap) ? ((size_t)grown * (sizeof(JamArenaPropKey) + sizeof(uint64_t))) : 0u;
+    size_t need = grow_bytes + (size_t)key_len + 32u;
+    return jam_arena_ensure_room(ctx->arena, need) ? jam_web_aot_arena_obj_set_str(c, obj_val, kp, key_len, key_hash, pinned) : -1;
+}
+
+static int32_t host_arena_obj_has_str(JamRequestCtx *ctx, uint64_t obj_val, const uint8_t *key_ptr, uint32_t key_len, uint32_t key_hash) {
+    return jam_web_aot_arena_obj_has_str((uint64_t)(uintptr_t)ctx, obj_val, (uint64_t)(uintptr_t)key_ptr, key_len, key_hash);
+}
+
+static int32_t host_arena_obj_delete_str(JamRequestCtx *ctx, uint64_t obj_val, const uint8_t *key_ptr, uint32_t key_len, uint32_t key_hash) {
+    return jam_web_aot_arena_obj_delete_str((uint64_t)(uintptr_t)ctx, obj_val, (uint64_t)(uintptr_t)key_ptr, key_len, key_hash);
+}
+
+static uint64_t host_arena_arr_new(JamRequestCtx *ctx, uint32_t init_cap) {
+    if (!ctx || !ctx->arena || init_cap > 1048576u) return 0u;
+    uint64_t c = (uint64_t)(uintptr_t)ctx;
+    uint64_t r = jam_web_aot_arena_arr_new(c, init_cap);
+    if (r != 0u) return r;
+    size_t need = sizeof(JamArenaArr) + (size_t)init_cap * sizeof(uint64_t) + 16u;
+    return jam_arena_ensure_room(ctx->arena, need) ? jam_web_aot_arena_arr_new(c, init_cap) : 0u;
+}
+
+static uint32_t host_arena_arr_push(JamRequestCtx *ctx, uint64_t arr_val, uint64_t val) {
+    const JamArenaArr *a = (const JamArenaArr *)arena_untag_checked(arr_val, JAM_TAG_ARENA_ARR);
+    if (!ctx || !ctx->arena || !a || a->len >= 1048576u) return UINT32_MAX;
+    uint64_t pinned = jam_qjs_pin_arena_val(ctx, val);
+    if (pinned == JAM_DEOPT_SENTINEL && val != JAM_DEOPT_SENTINEL) return UINT32_MAX;
+    uint64_t c = (uint64_t)(uintptr_t)ctx;
+    uint32_t r = jam_web_aot_arena_arr_push(c, arr_val, pinned);
+    if (r != UINT32_MAX) return r;
+    uint32_t grown = a->cap == 0u ? 8u : (a->cap >= 524288u ? 1048576u : a->cap * 2u);
+    size_t need = (size_t)grown * sizeof(uint64_t) + 16u;
+    return jam_arena_ensure_room(ctx->arena, need) ? jam_web_aot_arena_arr_push(c, arr_val, pinned) : UINT32_MAX;
+}
+
+static uint64_t host_arena_arr_pop(JamRequestCtx *ctx, uint64_t arr_val) {
+    return jam_web_aot_arena_arr_pop((uint64_t)(uintptr_t)ctx, arr_val);
+}
+
+static uint64_t host_arena_arr_get(JamRequestCtx *ctx, uint64_t arr_val, uint32_t idx) {
+    return jam_web_aot_arena_arr_get((uint64_t)(uintptr_t)ctx, arr_val, idx);
+}
+
+static int32_t host_arena_arr_set(JamRequestCtx *ctx, uint64_t arr_val, uint32_t idx, uint64_t val) {
+    const JamArenaArr *a = (const JamArenaArr *)arena_untag_checked(arr_val, JAM_TAG_ARENA_ARR);
+    if (!ctx || !ctx->arena || !a || idx >= 1048576u) return -1;
+    uint64_t pinned = jam_qjs_pin_arena_val(ctx, val);
+    if (pinned == JAM_DEOPT_SENTINEL && val != JAM_DEOPT_SENTINEL) return -1;
+    uint64_t c = (uint64_t)(uintptr_t)ctx;
+    int32_t r = jam_web_aot_arena_arr_set(c, arr_val, idx, pinned);
+    if (r == 0) return 0;
+    uint64_t need64 = (uint64_t)idx + 1u;
+    uint64_t grown64 = a->cap == 0u ? 8u : (uint64_t)a->cap;
+    while (grown64 < need64) {
+        if (grown64 >= 524288u) { grown64 = 1048576u; break; }
+        grown64 *= 2u;
+    }
+    size_t need = (size_t)grown64 * sizeof(uint64_t) + 16u;
+    return jam_arena_ensure_room(ctx->arena, need) ? jam_web_aot_arena_arr_set(c, arr_val, idx, pinned) : -1;
+}
+
+static uint64_t host_arena_arr_slice(JamRequestCtx *ctx, uint64_t arr_val, int64_t start, int64_t end) {
+    const JamArenaArr *a = (const JamArenaArr *)arena_untag_checked(arr_val, JAM_TAG_ARENA_ARR);
+    if (!ctx || !ctx->arena || !a) return 0u;
+    uint64_t c = (uint64_t)(uintptr_t)ctx;
+    uint64_t r = jam_web_aot_arena_arr_slice(c, arr_val, start, end);
+    if (r != 0u) return r;
+    size_t cap_ub = a->len <= 1048576u ? (size_t)a->len : 1048576u;
+    size_t need = sizeof(JamArenaArr) + cap_ub * sizeof(uint64_t) + 16u;
+    return jam_arena_ensure_room(ctx->arena, need) ? jam_web_aot_arena_arr_slice(c, arr_val, start, end) : 0u;
+}
+
+static uint64_t host_arena_str_new(JamRequestCtx *ctx, const uint8_t *src_ptr, uint32_t byte_len) {
+    if (!ctx || !ctx->arena || byte_len > 16777216u || (byte_len > 0u && !src_ptr)) return 0u;
+    uint64_t c = (uint64_t)(uintptr_t)ctx;
+    uint64_t sp = (uint64_t)(uintptr_t)src_ptr;
+    uint64_t r = jam_web_aot_arena_str_new(c, sp, byte_len);
+    if (r != 0u) return r;
+    size_t need = sizeof(JamArenaStr) + (size_t)byte_len + 1u + 8u;
+    return jam_arena_ensure_room(ctx->arena, need) ? jam_web_aot_arena_str_new(c, sp, byte_len) : 0u;
+}
+
+static uint64_t host_arena_str_concat(JamRequestCtx *ctx, const uint8_t *a_ptr, uint32_t a_len, const uint8_t *b_ptr, uint32_t b_len) {
+    if (!ctx || !ctx->arena || a_len > 16777216u || b_len > 16777216u - a_len || (a_len > 0u && !a_ptr) || (b_len > 0u && !b_ptr)) return 0u;
+    uint64_t c = (uint64_t)(uintptr_t)ctx;
+    uint64_t ap = (uint64_t)(uintptr_t)a_ptr;
+    uint64_t bp = (uint64_t)(uintptr_t)b_ptr;
+    uint64_t r = jam_web_aot_arena_str_concat(c, ap, a_len, bp, b_len);
+    if (r != 0u) return r;
+    size_t need = sizeof(JamArenaStr) + (size_t)a_len + (size_t)b_len + 1u + 8u;
+    return jam_arena_ensure_room(ctx->arena, need) ? jam_web_aot_arena_str_concat(c, ap, a_len, bp, b_len) : 0u;
+}
+
+static int32_t host_arena_str_eq(uint64_t a_val, uint64_t b_val) {
+    return jam_web_aot_arena_str_eq(a_val, b_val);
+}
+
+static uint64_t host_arena_str_slice(JamRequestCtx *ctx, uint64_t str_val, int64_t start_u16, int64_t end_u16) {
+    const JamArenaStr *s = (const JamArenaStr *)arena_untag_checked(str_val, JAM_TAG_ARENA_STR);
+    if (!ctx || !ctx->arena || !s || s->byte_len > 16777216u) return 0u;
+    uint64_t c = (uint64_t)(uintptr_t)ctx;
+    uint64_t r = jam_web_aot_arena_str_slice(c, str_val, start_u16, end_u16);
+    if (r != 0u) return r;
+    size_t need = sizeof(JamArenaStr) + (size_t)s->byte_len + 1u + 16u;
+    return jam_arena_ensure_room(ctx->arena, need) ? jam_web_aot_arena_str_slice(c, str_val, start_u16, end_u16) : 0u;
+}
+
 typedef struct JamAotProfileCounters {
     uint64_t aot_ic_get, aot_ic_set, aot_ic_call_method, aot_obj_new, aot_closure_new;
     uint64_t aot_jsval_dup, aot_jsval_free, aot_js_binop, aot_js_unop, aot_js_call;
@@ -1051,7 +1238,15 @@ static uint64_t prof_aot_rt_op(JamRequestCtx *c, uint32_t op, uint64_t a0, uint6
     .str_transform = host_str_transform, .str_split_arena = host_str_split_arena, \
     .arena_array_push = host_arena_array_push, .qjs_guard_str = jam_qjs_bridge_guard_str, \
     .qjs_guard_bool = jam_qjs_bridge_guard_bool, .qjs_box_bool = jam_qjs_bridge_box_bool, \
-    .qjs_call_export = jam_qjs_bridge_call_export, .suspend_fetch = host_suspend_fetch
+    .qjs_call_export = jam_qjs_bridge_call_export, .suspend_fetch = host_suspend_fetch, \
+    .arena_obj_new = host_arena_obj_new, .arena_obj_get_str = host_arena_obj_get_str, \
+    .arena_obj_set_str = host_arena_obj_set_str, .arena_obj_has_str = host_arena_obj_has_str, \
+    .arena_obj_delete_str = host_arena_obj_delete_str, \
+    .arena_arr_new = host_arena_arr_new, .arena_arr_push = host_arena_arr_push, \
+    .arena_arr_pop = host_arena_arr_pop, .arena_arr_get = host_arena_arr_get, \
+    .arena_arr_set = host_arena_arr_set, .arena_arr_slice = host_arena_arr_slice, \
+    .arena_str_new = host_arena_str_new, .arena_str_concat = host_arena_str_concat, \
+    .arena_str_eq = host_arena_str_eq, .arena_str_slice = host_arena_str_slice
 
 static const JamHostApi g_default_host_api = {
     JAM_HOST_API_COMMON_SLOTS,
@@ -1172,10 +1367,25 @@ _Static_assert(offsetof(JamHostApi, qjs_box_bool) == 328u, "JamHostApi.qjs_box_b
 _Static_assert(offsetof(JamHostApi, web_aot_op) == 336u, "JamHostApi.web_aot_op offset drift");
 _Static_assert(offsetof(JamHostApi, qjs_call_export) == 344u, "JamHostApi.qjs_call_export offset drift");
 _Static_assert(offsetof(JamHostApi, suspend_fetch) == 352u, "JamHostApi.suspend_fetch offset drift");
-_Static_assert(sizeof(JamHostApi) == 448u, "JamHostApi size drift");
+_Static_assert(sizeof(JamHostApi) == 568u, "JamHostApi size drift");
 _Static_assert(offsetof(JamHostApi, aot_ic_get) == 360u, "JamHostApi.aot_ic_get offset drift");
 _Static_assert(offsetof(JamHostApi, aot_js_call) == 432u, "JamHostApi.aot_js_call offset drift");
 _Static_assert(offsetof(JamHostApi, aot_rt_op) == 440u, "JamHostApi.aot_rt_op offset drift");
+_Static_assert(offsetof(JamHostApi, arena_obj_new) == 448u, "JamHostApi.arena_obj_new offset drift");
+_Static_assert(offsetof(JamHostApi, arena_obj_get_str) == 456u, "JamHostApi.arena_obj_get_str offset drift");
+_Static_assert(offsetof(JamHostApi, arena_obj_set_str) == 464u, "JamHostApi.arena_obj_set_str offset drift");
+_Static_assert(offsetof(JamHostApi, arena_obj_has_str) == 472u, "JamHostApi.arena_obj_has_str offset drift");
+_Static_assert(offsetof(JamHostApi, arena_obj_delete_str) == 480u, "JamHostApi.arena_obj_delete_str offset drift");
+_Static_assert(offsetof(JamHostApi, arena_arr_new) == 488u, "JamHostApi.arena_arr_new offset drift");
+_Static_assert(offsetof(JamHostApi, arena_arr_push) == 496u, "JamHostApi.arena_arr_push offset drift");
+_Static_assert(offsetof(JamHostApi, arena_arr_pop) == 504u, "JamHostApi.arena_arr_pop offset drift");
+_Static_assert(offsetof(JamHostApi, arena_arr_get) == 512u, "JamHostApi.arena_arr_get offset drift");
+_Static_assert(offsetof(JamHostApi, arena_arr_set) == 520u, "JamHostApi.arena_arr_set offset drift");
+_Static_assert(offsetof(JamHostApi, arena_arr_slice) == 528u, "JamHostApi.arena_arr_slice offset drift");
+_Static_assert(offsetof(JamHostApi, arena_str_new) == 536u, "JamHostApi.arena_str_new offset drift");
+_Static_assert(offsetof(JamHostApi, arena_str_concat) == 544u, "JamHostApi.arena_str_concat offset drift");
+_Static_assert(offsetof(JamHostApi, arena_str_eq) == 552u, "JamHostApi.arena_str_eq offset drift");
+_Static_assert(offsetof(JamHostApi, arena_str_slice) == 560u, "JamHostApi.arena_str_slice offset drift");
 _Static_assert(offsetof(JamRequestCtx, arena) == 0u, "JamRequestCtx.arena offset drift");
 _Static_assert(offsetof(JamRequestCtx, api) == 8u, "JamRequestCtx.api offset drift");
 _Static_assert(offsetof(JamRequestCtx, url_ptr) == 32u, "JamRequestCtx.url_ptr offset drift");
@@ -1190,9 +1400,9 @@ _Static_assert(offsetof(JamRequestCtx, req_headers_ptr) == 480u, "JamRequestCtx.
 _Static_assert(offsetof(JamRequestCtx, req_headers_len) == 488u, "JamRequestCtx.req_headers_len offset drift");
 _Static_assert(offsetof(JamRequestCtx, res_headers_ptr) == 496u, "JamRequestCtx.res_headers_ptr offset drift");
 _Static_assert(offsetof(JamRequestCtx, res_headers_len) == 504u, "JamRequestCtx.res_headers_len offset drift");
-_Static_assert(sizeof(JamRequestCtx) == 608u && offsetof(JamRequestCtx, aot_trampoline_ptr) == 536u && offsetof(JamRequestCtx, proto_epoch_ptr) == 544u && offsetof(JamRequestCtx, stack_limit) == 552u, "JamRequestCtx v8 size drift");
+_Static_assert(sizeof(JamRequestCtx) == 616u && offsetof(JamRequestCtx, aot_trampoline_ptr) == 536u && offsetof(JamRequestCtx, proto_epoch_ptr) == 544u && offsetof(JamRequestCtx, stack_limit) == 552u, "JamRequestCtx v8 size drift");
 _Static_assert(offsetof(JamRequestCtx, cached_shapes) == 560u && offsetof(JamRequestCtx, pgo_sites) == 568u && offsetof(JamRequestCtx, cached_shape_count) == 576u && offsetof(JamRequestCtx, pgo_site_count) == 580u && offsetof(JamRequestCtx, abi_v7_flags) == 584u && offsetof(JamRequestCtx, pad3) == 588u, "JamRequestCtx v7 field offset drift");
-_Static_assert(offsetof(JamRequestCtx, mod_cell_vals) == 592u && offsetof(JamRequestCtx, mod_cell_len) == 600u && offsetof(JamRequestCtx, in_module_init) == 604u, "JamRequestCtx v8 field offset drift");
+_Static_assert(offsetof(JamRequestCtx, mod_cell_vals) == 592u && offsetof(JamRequestCtx, mod_cell_len) == 600u && offsetof(JamRequestCtx, in_module_init) == 604u && offsetof(JamRequestCtx, class_proto_ptr) == 608u, "JamRequestCtx v8 field offset drift");
 _Static_assert(sizeof(JamArenaCell) == 8u && offsetof(JamArenaCell, val) == 0u, "JamArenaCell layout drift");
 _Static_assert(sizeof(JamArenaClo) == 24u && offsetof(JamArenaClo, fn_ptr) == 0u && offsetof(JamArenaClo, cflags) == 8u && offsetof(JamArenaClo, cap_count) == 12u && offsetof(JamArenaClo, qjs_mat) == 16u, "JamArenaClo layout drift");
 _Static_assert(sizeof(JamArenaStr) == 16u && offsetof(JamArenaStr, byte_len) == 0u && offsetof(JamArenaStr, utf16_flags) == 4u && offsetof(JamArenaStr, qjs_mat) == 8u, "JamArenaStr layout drift");

@@ -370,6 +370,22 @@ struct JamHostApi {
     uint64_t (*aot_js_unop)(JamRequestCtx *ctx, uint32_t op, uint64_t src); /* 54 */
     uint64_t (*aot_js_call)(JamRequestCtx *ctx, uint64_t callee, uint64_t this_val, uint32_t argc, const uint64_t *argv); /* 55 */
     uint64_t (*aot_rt_op)(JamRequestCtx *ctx, uint32_t op, uint64_t a0, uint64_t a1, uint32_t argc, const uint64_t *argv); /* 56 */
+    /* Pure-Blood JamArena dynamic JS runtime helpers (fields 57-71) */
+    uint64_t (*arena_obj_new)(JamRequestCtx *ctx, uint32_t shape_id, uint32_t init_cap, uint32_t class_tag, uint64_t proto_val); /* 57 */
+    uint64_t (*arena_obj_get_str)(JamRequestCtx *ctx, uint64_t obj_val, const uint8_t *key_ptr, uint32_t key_len, uint32_t key_hash); /* 58 */
+    int32_t (*arena_obj_set_str)(JamRequestCtx *ctx, uint64_t obj_val, const uint8_t *key_ptr, uint32_t key_len, uint32_t key_hash, uint64_t val); /* 59 */
+    int32_t (*arena_obj_has_str)(JamRequestCtx *ctx, uint64_t obj_val, const uint8_t *key_ptr, uint32_t key_len, uint32_t key_hash); /* 60 */
+    int32_t (*arena_obj_delete_str)(JamRequestCtx *ctx, uint64_t obj_val, const uint8_t *key_ptr, uint32_t key_len, uint32_t key_hash); /* 61 */
+    uint64_t (*arena_arr_new)(JamRequestCtx *ctx, uint32_t init_cap); /* 62 */
+    uint32_t (*arena_arr_push)(JamRequestCtx *ctx, uint64_t arr_val, uint64_t val); /* 63 */
+    uint64_t (*arena_arr_pop)(JamRequestCtx *ctx, uint64_t arr_val); /* 64 */
+    uint64_t (*arena_arr_get)(JamRequestCtx *ctx, uint64_t arr_val, uint32_t idx); /* 65 */
+    int32_t (*arena_arr_set)(JamRequestCtx *ctx, uint64_t arr_val, uint32_t idx, uint64_t val); /* 66 */
+    uint64_t (*arena_arr_slice)(JamRequestCtx *ctx, uint64_t arr_val, int64_t start, int64_t end); /* 67 */
+    uint64_t (*arena_str_new)(JamRequestCtx *ctx, const uint8_t *src_ptr, uint32_t byte_len); /* 68 */
+    uint64_t (*arena_str_concat)(JamRequestCtx *ctx, const uint8_t *a_ptr, uint32_t a_len, const uint8_t *b_ptr, uint32_t b_len); /* 69 */
+    int32_t (*arena_str_eq)(uint64_t a_val, uint64_t b_val); /* 70 */
+    uint64_t (*arena_str_slice)(JamRequestCtx *ctx, uint64_t str_val, int64_t start_u16, int64_t end_u16); /* 71 */
 };
 
 /* Fixed-offset layout shared between C runtime and emitted LLVM IR. */
@@ -428,6 +444,7 @@ struct JamRequestCtx {
     uint8_t pad4_b1;         /* field 55 (offset 605) */
     uint8_t pad4_b2;         /* field 56 (offset 606) */
     uint8_t pad4_b3;         /* field 57 (offset 607) */
+    const void *class_proto_ptr; /* field 58 (offset 608): JSContext->class_proto (JSValue[class_id], stride 8) */
 };
 typedef struct JamWorkerDescriptor {
     uint32_t abi_version, flags; const char *entry_name; const JamFrameEntry *frames; uint32_t frame_count;
