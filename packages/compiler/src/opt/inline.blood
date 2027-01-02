@@ -786,8 +786,12 @@ priv fn opt_inline_collect_imm_cells(
                 .CellNew { dst, .. } => {
                     let orig = (f.id << 32u64) | (dst & 0xFFFFFFFFu64)
                     seed.insert(dst, orig)
-                    cell_new_pos.insert(orig, (f.id, 0u64, ii))
-                    all_imm_cells.insert(orig)
+                    if ii < pure_prefix_end {
+                        cell_new_pos.insert(orig, (f.id, 0u64, ii))
+                        all_imm_cells.insert(orig)
+                    } else {
+                        poisoned_origs.insert(orig)
+                    }
                 },
                 .MakeClosure { dst, fn_id, captures, .. } => {
                     bb0_closures.insert(dst, (fn_id, captures.clone()))
@@ -889,7 +893,6 @@ priv fn opt_inline_collect_imm_cells(
                         match fn_to_idx.lookup(fn_id) {
                             .Some(tfi) => {
                                 if m.functions[tfi].capture_count != captures.len() {
-                                    assert(fn_id != 1u64)
                                     bad_targets.insert(fn_id)
                                 } else {
                                     let list = creators.lookup(fn_id) ?? []
@@ -897,7 +900,7 @@ priv fn opt_inline_collect_imm_cells(
                                     creators.insert(fn_id, move list)
                                 }
                             },
-                            .None => { assert(fn_id != 1u64); bad_targets.insert(fn_id) },
+                            .None => { bad_targets.insert(fn_id) },
                         }
                     },
                     _ => {},
@@ -1024,6 +1027,31 @@ priv fn opt_inline_collect_imm_cells(
     }
     if !converged { return opt_inline_imm_empty() }
 
+    // Poison any cell captured by a MakeClosure/MakeAsyncFrame whose target fn_id
+    // is in `bad_targets`, missing from `fn_to_idx`, or inside `init_set`.
+    for fi in 0u64..m.functions.len() {
+        let cf = m.functions[fi]
+        let c_map = fn_val_orig_cache.lookup(cf.id) ?? Map.new()
+        if c_map.is_empty() { continue }
+        for blk in cf.blocks {
+            for inst in blk.insts {
+                match inst {
+                    .MakeClosure { fn_id, captures, .. }
+                    | .MakeAsyncFrame { fn_id, captures, .. } => {
+                        if bad_targets.contains(fn_id) || init_set.contains(fn_id) || fn_to_idx.lookup(fn_id) is .None {
+                            for cv in captures {
+                                if c_map.lookup(cv) is .Some(co) {
+                                    poisoned_origs.insert(co)
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
     // Filter final live immutable cells and fn_cell_closure entries.
     let live_imm_cells: Set<u64> = Set.new()
     for orig in all_imm_cells.items_view() {
@@ -1143,19 +1171,20 @@ priv fn opt_inline_emit_imm_module_sets(
     promoted_bids: Map<u64, u64>,
 ) {
     if promoted_bids.is_empty() { return }
-    let by_init: Map<u64, Vec<(u64, u64)>> = Map.new()
+    // Key by (init_fn_id, CellNew dst value ID) encoded in `orig`, never raw instruction index.
+    let by_init_dst: Map<u64, Vec<(u64, u64)>> = Map.new()
     for (orig, bid) in promoted_bids.entries() {
-        if imm.cell_new_pos.lookup(orig) is .Some((ifid, bi, ii)) {
-            if bi == 0u64 {
-                let list = by_init.lookup(ifid) ?? []
-                list.push((ii, bid))
-                by_init.insert(ifid, move list)
-            }
+        let ifid = orig >> 32u64
+        let dst_id = orig & 0xFFFFFFFFu64
+        if imm.init_set.contains(ifid) && imm.live_imm_cells.contains(orig) {
+            let list = by_init_dst.lookup(ifid) ?? []
+            list.push((dst_id, bid))
+            by_init_dst.insert(ifid, move list)
         }
     }
     for fi in 0u64..m.functions.len() {
         let fid = m.functions[fi].id
-        let entries = match by_init.lookup(fid) {
+        let entries = match by_init_dst.lookup(fid) {
             .Some(es) if !es.is_empty() => es,
             _ => continue,
         }
@@ -1165,8 +1194,8 @@ priv fn opt_inline_emit_imm_module_sets(
             let inst = orig_insts[ii].clone()
             out_insts.push(inst.clone())
             if inst is .CellNew { dst, .. } {
-                for (e_ii, bid) in entries {
-                    if e_ii == ii {
+                for (e_dst, bid) in entries {
+                    if e_dst == dst {
                         out_insts.push(.ModuleSet { binding_id: bid, val: dst })
                     }
                 }
@@ -1183,6 +1212,13 @@ priv fn opt_inline_hoist_imm_cell_gets(mut m: SsaModule, imm_cells: OptInlineImm
         if imm_cells.init_set.contains(f_id) || m.functions[fi].blocks.len() < 2u64 { continue }
         let loop_bbs = opt_inline_loop_block_ids(m.functions[fi])
         if loop_bbs.is_empty() { continue }
+        // Refuse to hoist/deduplicate any CellGet dst that is touched by RcFree anywhere in f.
+        let rc_freed: Set<u64> = Set.new()
+        for blk in m.functions[fi].blocks {
+            for inst in blk.insts {
+                if inst is .RcFree { src } { rc_freed.insert(src) }
+            }
+        }
         let seed: Map<u64, u64> = Map.new()
         let avail_pv: Map<u64, u64> = Map.new()
         let cap_start = if m.functions[fi].param_count >= m.functions[fi].capture_count {
@@ -1206,29 +1242,38 @@ priv fn opt_inline_hoist_imm_cell_gets(mut m: SsaModule, imm_cells: OptInlineImm
         let (val_orig, ok) = opt_inline_propagate_cell_origins(m.functions[fi], seed, mut dummy_poison)
         if !ok || val_orig.is_empty() { continue }
 
+        // Only hoist CellGets from loop blocks dominated by bb0 where the CellGet
+        // executes on a non-freed immutable cell (and zero RcFree touches its dst or
+        // any merged prev_dst). Also skip if bb0 has an unwind_target.
+        if m.functions[fi].blocks[0].unwind_target is .Some(_) { continue }
         let hoisted: Vec<SsaInst> = []
         let hoisted_by_orig: Map<u64, u64> = Map.new()
         let subst: Map<u64, u64> = Map.new()
         for bi in 1u64..m.functions[fi].blocks.len() {
             if !loop_bbs.contains(m.functions[fi].blocks[bi].id) { continue }
+            if m.functions[fi].blocks[bi].unwind_target is .Some(_) { continue }
             let out_insts: Vec<SsaInst> = []
             let blk_chg = false
             for inst in m.functions[fi].blocks[bi].insts {
                 if inst is .CellGet { dst, cell, tv } {
-                    if val_orig.lookup(cell) is .Some(orig) {
-                        if avail_pv.lookup(orig) is .Some(pv) {
-                            match hoisted_by_orig.lookup(orig) {
-                                .Some(prev_dst) => {
-                                    subst.insert(dst, prev_dst)
-                                    blk_chg = true
-                                    continue
-                                },
-                                .None => {
-                                    hoisted_by_orig.insert(orig, dst)
-                                    hoisted.push(.CellGet { dst, cell: pv, tv })
-                                    blk_chg = true
-                                    continue
-                                },
+                    if !rc_freed.contains(dst) {
+                        if val_orig.lookup(cell) is .Some(orig) {
+                            if avail_pv.lookup(orig) is .Some(pv) {
+                                match hoisted_by_orig.lookup(orig) {
+                                    .Some(prev_dst) => {
+                                        if !rc_freed.contains(prev_dst) {
+                                            subst.insert(dst, prev_dst)
+                                            blk_chg = true
+                                            continue
+                                        }
+                                    },
+                                    .None => {
+                                        hoisted_by_orig.insert(orig, dst)
+                                        hoisted.push(.CellGet { dst, cell: pv, tv })
+                                        blk_chg = true
+                                        continue
+                                    },
+                                }
                             }
                         }
                     }
@@ -3787,8 +3832,9 @@ pub fn opt_inline_module(
         // are never misread) to expose newly-direct callback calls from inlined wrappers.
         // Union newly discovered direct-call SCC cycles into `recursive_fns` instead of
         // replacing it, preserving original `sum_db` indirect-call recursion edges.
-        opt_inline_devirtualize_module(mut out, empty_sum, imm_cells, mut promoted_bids, mut next_mod_bid, mut stats, mut scalarized_candidates, mut blocked_dsts, mut devirt_callees)
-        opt_inline_sweep_dead_cell_gets(mut out, devirt_callees)
+        let round_devirt_callees: Set<u64> = Set.new()
+        opt_inline_devirtualize_module(mut out, empty_sum, imm_cells, mut promoted_bids, mut next_mod_bid, mut stats, mut scalarized_candidates, mut blocked_dsts, mut round_devirt_callees)
+        opt_inline_sweep_dead_cell_gets(mut out, round_devirt_callees)
         let fresh_rec = opt_inline_compute_recursive_set(out, empty_sum)
         for f in out.functions {
             if fresh_rec.contains(f.id) {
