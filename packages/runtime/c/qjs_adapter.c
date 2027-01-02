@@ -99,8 +99,7 @@ struct JamQjsContext {
     size_t mod_old_count, mod_old_cap;
     /* Materialized JamArena* JSValues pinned for the full request lifetime (rewound on op 37u
      * when a1 == 1ULL AND source JamArena* pointer lies inside the freed [cur, end) tail). */
-    JSValue *mat_handles;
-    uintptr_t *mat_srcs;
+    struct { JSValue val; uintptr_t src; } *mat_handles;
     size_t mat_handle_count, mat_handle_cap;
     struct { uint64_t mark; size_t mat_count; } mat_marks[64];
     uint32_t mat_mark_depth;
@@ -339,18 +338,15 @@ static int ensure_mat_handle_cap(JamQjsContext *q) {
     if (q->mat_handle_cap >= JAM_QJS_MAX_REQ_HANDLES) return -1;
     size_t next_cap = q->mat_handle_cap == 0u ? 64u : q->mat_handle_cap * 2u;
     if (next_cap > JAM_QJS_MAX_REQ_HANDLES) next_cap = JAM_QJS_MAX_REQ_HANDLES;
-    size_t elem_sz = sizeof(JSValue) + sizeof(uintptr_t);
+    size_t elem_sz = sizeof(*q->mat_handles);
     if (next_cap > SIZE_MAX / elem_sz) return -1;
     size_t old_bytes = q->mat_handle_cap * elem_sz;
     size_t next_bytes = next_cap * elem_sz;
     size_t delta = next_bytes - old_bytes;
     if (jam_qjs_over_limit(q->rt_wrap, delta)) return -1;
-    JSValue *grown_v = (JSValue *)realloc(q->mat_handles, next_cap * sizeof(JSValue));
-    if (!grown_v) return -1;
-    q->mat_handles = grown_v;
-    uintptr_t *grown_s = (uintptr_t *)realloc(q->mat_srcs, next_cap * sizeof(uintptr_t));
-    if (!grown_s) return -1;
-    q->mat_srcs = grown_s;
+    void *grown = realloc(q->mat_handles, next_bytes);
+    if (!grown) return -1;
+    q->mat_handles = grown;
     if (q->rt_wrap) q->rt_wrap->mem_used_bytes += delta;
     q->mat_handle_cap = next_cap;
     return 0;
@@ -362,12 +358,10 @@ static int ensure_pin_handle_cap(JamQjsContext *q) {
 
 static void free_mat_handles(JamQjsContext *ctx) {
     if (!ctx) return;
-    size_t old_bytes = ctx->mat_handle_cap * (sizeof(JSValue) + sizeof(uintptr_t));
+    size_t old_bytes = ctx->mat_handle_cap * sizeof(*ctx->mat_handles);
     if (ctx->rt_wrap) ctx->rt_wrap->mem_used_bytes = ctx->rt_wrap->mem_used_bytes >= old_bytes ? (ctx->rt_wrap->mem_used_bytes - old_bytes) : 0u;
     free(ctx->mat_handles);
-    free(ctx->mat_srcs);
     ctx->mat_handles = NULL;
-    ctx->mat_srcs = NULL;
     ctx->mat_handle_count = 0u;
     ctx->mat_handle_cap = 0u;
     ctx->mat_mark_depth = 0u;
@@ -379,8 +373,9 @@ static void free_pin_handles(JamQjsContext *ctx) {
 
 static void track_materialized_jsval(JamQjsContext *q, JSValue v, const void *src_ptr) {
     if (!JS_VALUE_HAS_REF_COUNT(v)) return;
-    q->mat_srcs[q->mat_handle_count] = (uintptr_t)src_ptr;
-    q->mat_handles[q->mat_handle_count++] = v;
+    size_t idx = q->mat_handle_count++;
+    q->mat_handles[idx].val = v;
+    q->mat_handles[idx].src = (uintptr_t)src_ptr;
 }
 
 static void track_pin_jsval(JamQjsContext *q, JSValue v) {
@@ -761,7 +756,7 @@ void jam_qjs_release_request_handles(JamQjsContext *ctx) {
     if (ctx->active_req && ctx->active_req->has_exception) aot_materialize_exc(ctx->active_req);
     for (size_t i = 0; i < ctx->req_handle_count; i++) { JS_FreeValue(ctx->ctx, ctx->req_handles[i] & ~1ULL); ctx->req_handles[i] = JS_UNDEFINED; }
     for (size_t i = 0; i < ctx->mod_old_count; i++) { JS_FreeValue(ctx->ctx, ctx->mod_old_handles[i]); ctx->mod_old_handles[i] = JS_UNDEFINED; }
-    for (size_t i = 0; i < ctx->mat_handle_count; i++) { JS_FreeValue(ctx->ctx, ctx->mat_handles[i]); ctx->mat_handles[i] = JS_UNDEFINED; }
+    for (size_t i = 0; i < ctx->mat_handle_count; i++) { JS_FreeValue(ctx->ctx, ctx->mat_handles[i].val); ctx->mat_handles[i].val = JS_UNDEFINED; ctx->mat_handles[i].src = 0u; }
     for (size_t i = 0; i < ctx->pin_handle_count; i++) { JS_FreeValue(ctx->ctx, ctx->pin_handles[i]); ctx->pin_handles[i] = JS_UNDEFINED; }
     ctx->req_handle_count = 0; ctx->mod_old_count = 0; ctx->mat_handle_count = 0; ctx->mat_mark_depth = 0u; ctx->pin_handle_count = 0; ctx->mat_proto_depth = 0u; ctx->req_handle_active = 0; ctx->req_handle_peak = 0; ctx->req_handle_mark_hi = 0; JS_FreeValue(ctx->ctx, ctx->pending_aot_exc); ctx->pending_aot_exc = JS_UNDEFINED;
     JS_FreeValue(ctx->ctx, ctx->active_inbound_ctx); ctx->active_inbound_ctx = JS_UNDEFINED;
@@ -3824,7 +3819,9 @@ uint64_t jam_qjs_bridge_aot_rt_op(JamRequestCtx *req, uint32_t op, uint64_t a0, 
         if (q->req_handle_count > (size_t)UINT32_MAX || q->pin_handle_count > (size_t)UINT32_MAX) return 0xFFFFFFFFFFFFFFFFULL;
         if (q->req_handle_count > q->req_handle_mark_hi) q->req_handle_mark_hi = q->req_handle_count;
         uint64_t mk = ((uint64_t)q->pin_handle_count << 32) | (uint64_t)q->req_handle_count;
-        while (q->mat_mark_depth > 0u && (q->mat_marks[q->mat_mark_depth - 1u].mark & 0xFFFFFFFFULL) > q->req_handle_count) {
+        while (q->mat_mark_depth > 0u &&
+               ((q->mat_marks[q->mat_mark_depth - 1u].mark & 0xFFFFFFFFULL) > q->req_handle_count ||
+                (q->mat_marks[q->mat_mark_depth - 1u].mark >> 32) > q->pin_handle_count)) {
             q->mat_mark_depth--;
         }
         if (q->mat_mark_depth > 0u && q->mat_marks[q->mat_mark_depth - 1u].mark == mk) {
@@ -3874,32 +3871,36 @@ uint64_t jam_qjs_bridge_aot_rt_op(JamRequestCtx *req, uint32_t op, uint64_t a0, 
                     JS_FreeValue(c, pinned);
                 }
             }
-            if (a1 == 1ULL && req->arena && q->mat_handle_count > 0u) {
-                for (uint32_t k = q->mat_mark_depth; k > 0u; k--) {
-                    if (q->mat_marks[k - 1u].mark == a0) {
-                        size_t mm = q->mat_marks[k - 1u].mat_count;
-                        q->mat_mark_depth = k;
+            while (q->mat_mark_depth > 0u &&
+                   ((q->mat_marks[q->mat_mark_depth - 1u].mark & 0xFFFFFFFFULL) > q->req_handle_count ||
+                    (q->mat_marks[q->mat_mark_depth - 1u].mark >> 32) > q->pin_handle_count)) {
+                q->mat_mark_depth--;
+            }
+            for (uint32_t k = q->mat_mark_depth; k > 0u; k--) {
+                if (q->mat_marks[k - 1u].mark == a0) {
+                    size_t mm = q->mat_marks[k - 1u].mat_count;
+                    q->mat_mark_depth = k;
+                    if (a1 == 1ULL && req->arena && mm < q->mat_handle_count) {
                         const void *const *ar_hdr = (const void *const *)req->arena;
                         uintptr_t acur = (uintptr_t)ar_hdr[0];
                         uintptr_t aend = (uintptr_t)ar_hdr[1];
-                        if (mm < q->mat_handle_count && acur < aend) {
+                        if (acur < aend) {
                             size_t w = mm;
                             for (size_t i = mm; i < q->mat_handle_count; i++) {
-                                uintptr_t src = q->mat_srcs[i];
+                                uintptr_t src = q->mat_handles[i].src;
                                 if (src >= acur && src < aend) {
-                                    JS_FreeValue(c, q->mat_handles[i]);
-                                    q->mat_handles[i] = JS_UNDEFINED;
-                                    q->mat_srcs[i] = 0u;
+                                    JS_FreeValue(c, q->mat_handles[i].val);
+                                    q->mat_handles[i].val = JS_UNDEFINED;
+                                    q->mat_handles[i].src = 0u;
                                 } else {
                                     q->mat_handles[w] = q->mat_handles[i];
-                                    q->mat_srcs[w] = src;
                                     w++;
                                 }
                             }
                             q->mat_handle_count = w;
                         }
-                        break;
                     }
+                    break;
                 }
             }
             for (uint32_t j = 0u; j < nkeep; j++) {
@@ -4135,6 +4136,7 @@ fallback_rtop:
                     JS_FreeValue(c, sym_ctor);
                     if (JS_IsSymbol(it_sym)) {
                         q->inbound_atoms[QJS_ATOM_SYM_ITER] = JS_ValueToAtom(c, it_sym);
+                        if (q->inbound_atoms[QJS_ATOM_SYM_ITER] == JS_ATOM_NULL) clear_exc(c);
                     } else {
                         clear_exc(c);
                     }
