@@ -68822,6 +68822,14 @@ JSValue JS_AotClosureNewWithCaps(
 void *JS_AotClosureFnPtr(void *opaque) {
     return opaque ? ((JSAotClosureEnv *)opaque)->aot_fn : NULL;
 }
+void JS_AotClosureSetCap(JSContext *ctx, JSValueConst fn, uint32_t idx, JSValueConst val) {
+    if (!ctx) return;
+    JSCClosureRecord *rec = JS_GetOpaque(fn, JS_CLASS_C_CLOSURE);
+    if (!rec || !rec->opaque) return;
+    JSAotClosureEnv *env = (JSAotClosureEnv *)rec->opaque;
+    if (idx < env->cap_count)
+        set_value(ctx, &env->caps[idx], JS_DupValue(ctx, val));
+}
 uint32_t JS_AotClosureCapCount(void *opaque) {
     return opaque ? ((JSAotClosureEnv *)opaque)->cap_count : 0u;
 }

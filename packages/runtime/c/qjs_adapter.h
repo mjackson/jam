@@ -44,7 +44,7 @@ int32_t jam_qjs_eval_utf8(
 /* Request-scoped deterministic JSValue handle tracking & AOT bridge */
 void jam_qjs_set_active_req(JamQjsContext *ctx, JamRequestCtx *req);
 void jam_qjs_release_request_handles(JamQjsContext *ctx);
-void jam_qjs_snapshot_post_init(JamQjsContext *ctx);
+int32_t jam_qjs_snapshot_post_init(JamQjsContext *ctx);
 void jam_qjs_restore_post_init(JamQjsContext *ctx);
 void jam_qjs_detach_awaits(JamQjsContext *ctx);
 uint64_t jam_qjs_active_handle_count(const JamQjsContext *ctx);

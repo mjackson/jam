@@ -1709,6 +1709,7 @@ JS_EXTERN int JS_AotClosureExtract(
 JS_EXTERN void *JS_AotClosureFnPtr(void *opaque);
 JS_EXTERN uint32_t JS_AotClosureCapCount(void *opaque);
 JS_EXTERN const JSValue *JS_AotClosureCaps(void *opaque);
+JS_EXTERN void JS_AotClosureSetCap(JSContext *ctx, JSValueConst fn, uint32_t idx, JSValueConst val);
 JS_EXTERN JSValue JS_AotBinOp(JSContext *ctx, uint32_t op, JSValueConst lhs, JSValueConst rhs);
 JS_EXTERN JSValue JS_AotUnOp(JSContext *ctx, uint32_t op, JSValueConst src);
 JS_EXTERN JSValue JS_AotCall(JSContext *ctx, JSValueConst callee, JSValueConst this_val, int argc, JSValueConst *argv);

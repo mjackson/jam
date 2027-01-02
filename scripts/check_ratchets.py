@@ -30,6 +30,80 @@ from typing import Any
 WPT_STATUS_RANK = {"skip": 0, "xfail": 1, "pass": 2}
 AOT_TIER_RANK = {"hybrid": 0, "hybrid_thunk": 1, "aot": 2}
 
+# Exact Test262 cases excluded strictly for Jam's closed-world ESM dialect rules
+# (banned eval / new Function / with, or mutating frozen built-in prototypes).
+# Removals from `tools/aot_conformance/test262_manifest.json` are permitted ONLY
+# for exact keys listed here and only while total case count stays >= base.
+DIALECT_EXCLUDED_TEST262: dict[str, str] = {
+    ".cache/test262/test/language/eval-code/direct/cptn-nrml-empty-while.js": "eval",
+    ".cache/test262/test/language/eval-code/direct/lex-env-no-init-let.js": "eval",
+    ".cache/test262/test/language/eval-code/direct/super-call-arrow.js": "eval",
+    ".cache/test262/test/language/eval-code/direct/var-env-var-strict-source.js": "eval",
+    ".cache/test262/test/language/eval-code/indirect/cptn-nrml-empty-block.js": "eval",
+    ".cache/test262/test/language/eval-code/indirect/lex-env-no-init-cls.js": "eval",
+    ".cache/test262/test/language/eval-code/indirect/parse-failure-4.js": "eval",
+    ".cache/test262/test/language/eval-code/indirect/var-env-lower-lex-non-strict.js": "eval",
+    ".cache/test262/test/language/expressions/addition/S11.6.1_A1.js": "eval",
+    ".cache/test262/test/language/expressions/bitwise-and/S11.10.1_A1.js": "eval",
+    ".cache/test262/test/language/expressions/bitwise-not/S11.4.8_A1.js": "eval",
+    ".cache/test262/test/language/expressions/bitwise-or/S11.10.3_A1.js": "eval",
+    ".cache/test262/test/language/expressions/bitwise-xor/S11.10.2_A1.js": "eval",
+    ".cache/test262/test/language/expressions/comma/S11.14_A1.js": "eval",
+    ".cache/test262/test/language/expressions/compound-assignment/11.13.2-1-s.js": "eval",
+    ".cache/test262/test/language/expressions/concatenation/S9.8_A1_T2.js": "eval",
+    ".cache/test262/test/language/expressions/conditional/S11.12_A1.js": "eval",
+    ".cache/test262/test/language/expressions/delete/11.4.1-4.a-10.js": "frozen-builtin-mutation",
+    ".cache/test262/test/language/expressions/division/S11.5.2_A1.js": "eval",
+    ".cache/test262/test/language/expressions/does-not-equals/S11.9.2_A1.js": "eval",
+    ".cache/test262/test/language/expressions/equals/S11.9.1_A1.js": "eval",
+    ".cache/test262/test/language/expressions/greater-than-or-equal/S11.8.4_A1.js": "eval",
+    ".cache/test262/test/language/expressions/grouping/S11.1.6_A1.js": "eval",
+    ".cache/test262/test/language/expressions/in/S11.8.7_A1.js": "eval",
+    ".cache/test262/test/language/expressions/instanceof/S11.8.6_A1.js": "eval",
+    ".cache/test262/test/language/expressions/instanceof/S15.3.5.3_A2_T2.js": "new-function",
+    ".cache/test262/test/language/expressions/left-shift/S11.7.1_A1.js": "eval",
+    ".cache/test262/test/language/expressions/less-than/S11.8.1_A1.js": "eval",
+    ".cache/test262/test/language/expressions/logical-and/S11.11.1_A1.js": "eval",
+    ".cache/test262/test/language/expressions/logical-not/S11.4.9_A1.js": "eval",
+    ".cache/test262/test/language/expressions/logical-or/S11.11.2_A1.js": "eval",
+    ".cache/test262/test/language/expressions/modulus/S11.5.3_A1.js": "eval",
+    ".cache/test262/test/language/expressions/multiplication/S11.5.1_A1.js": "eval",
+    ".cache/test262/test/language/expressions/new/S11.2.2_A1.1.js": "eval",
+    ".cache/test262/test/language/expressions/object/11.1.5_4-4-a-3.js": "eval",
+    ".cache/test262/test/language/expressions/property-accessors/S11.2.1_A1.1.js": "eval",
+    ".cache/test262/test/language/expressions/right-shift/S11.7.2_A1.js": "eval",
+    ".cache/test262/test/language/expressions/strict-does-not-equals/S11.9.5_A1.js": "eval",
+    ".cache/test262/test/language/expressions/strict-equals/S11.9.4_A1.js": "eval",
+    ".cache/test262/test/language/expressions/subtraction/S11.6.2_A1.js": "eval",
+    ".cache/test262/test/language/expressions/tagged-template/cache-differing-expressions-new-function.js": "new-function",
+    ".cache/test262/test/language/expressions/this/S11.1.1_A4.2.js": "eval",
+    ".cache/test262/test/language/expressions/typeof/native-call.js": "new-function",
+    ".cache/test262/test/language/expressions/unary-minus/S11.4.7_A1.js": "eval",
+    ".cache/test262/test/language/expressions/unsigned-right-shift/S11.7.3_A1.js": "eval",
+    ".cache/test262/test/language/expressions/void/S11.4.2_A1.js": "eval",
+    ".cache/test262/test/language/function-code/10.4.3-1-15-s.js": "new-function",
+    ".cache/test262/test/language/literals/regexp/7.8.5-1.js": "eval",
+    ".cache/test262/test/language/literals/regexp/S7.8.5_A2.3_T6.js": "eval",
+    ".cache/test262/test/language/statements/async-function/cptn-decl.js": "eval",
+    ".cache/test262/test/language/statements/const/cptn-value.js": "eval",
+    ".cache/test262/test/language/statements/continue/S12.7_A7.js": "eval",
+    ".cache/test262/test/language/statements/do-while/cptn-normal.js": "eval",
+    ".cache/test262/test/language/statements/expression/S12.4_A2_T2.js": "eval",
+    ".cache/test262/test/language/statements/for-in/cptn-expr-abrupt-empty.js": "eval",
+    ".cache/test262/test/language/statements/function/13.0-12-s.js": "new-function",
+    ".cache/test262/test/language/statements/labeled/cptn-break.js": "eval",
+    ".cache/test262/test/language/statements/let/cptn-value.js": "eval",
+    ".cache/test262/test/language/statements/switch/cptn-abrupt-empty.js": "eval",
+    ".cache/test262/test/language/statements/switch/cptn-dflt-abrupt-empty.js": "eval",
+    ".cache/test262/test/language/statements/switch/cptn-dflt-fall-thru-nrml.js": "eval",
+    ".cache/test262/test/language/statements/switch/cptn-no-dflt-match-final.js": "eval",
+    ".cache/test262/test/language/statements/try/cptn-finally-empty-continue.js": "eval",
+    ".cache/test262/test/language/statements/variable/12.2.1-16-s.js": "new-function",
+    ".cache/test262/test/language/statements/while/cptn-no-iter.js": "eval",
+    ".cache/test262/test/language/statements/with/let-identifier-with-newline.js": "with",
+    ".cache/test262/test/language/types/string/S8.4_A7.4.js": "eval",
+}
+
 
 def _load_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
@@ -144,6 +218,7 @@ def check_monotonic_against_base(repo_root: Path, base_ref: str) -> list[str]:
         section: str,
         base_entries: list[dict[str, Any]],
         cur_entries: list[dict[str, Any]],
+        allowed_removals: dict[str, str] | None = None,
     ) -> None:
         b_map: dict[str, dict[str, Any]] = {}
         for x in base_entries:
@@ -154,8 +229,14 @@ def check_monotonic_against_base(repo_root: Path, base_ref: str) -> list[str]:
             if path in c_map:
                 errors.append(f"{manifest_rel} has duplicate {section} entry '{path}'")
             c_map[path] = x
+        if allowed_removals and len(cur_entries) < len(base_entries):
+            errors.append(
+                f"{manifest_rel} shrank {section} count: {len(base_entries)} -> {len(cur_entries)}"
+            )
         for path, b_item in b_map.items():
             if path not in c_map:
+                if allowed_removals and path in allowed_removals:
+                    continue
                 errors.append(f"{manifest_rel} removed {section} entry '{path}'")
                 continue
             c_item = c_map[path]
@@ -233,6 +314,7 @@ def check_monotonic_against_base(repo_root: Path, base_ref: str) -> list[str]:
             "cases",
             base_tm.get("cases", []),
             cur_tm.get("cases", []),
+            allowed_removals=DIALECT_EXCLUDED_TEST262,
         )
 
     # 4. Test262 built-ins ratchet floors + manifest entry monotonicity

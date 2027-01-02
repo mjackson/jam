@@ -1303,7 +1303,7 @@ JamWorkerRt *jam_worker_rt_open(
                 (void)jam_qjs_pump_pending_jobs(rt->qjs_ctx, &rt->ctx);
             }
             if (irc == 0 && !rt->ctx.has_exception) {
-                jam_qjs_snapshot_post_init(rt->qjs_ctx);
+                if (jam_qjs_snapshot_post_init(rt->qjs_ctx) != 0) irc = -1;
             }
             rt->ctx.in_module_init = 0u;
             jam_qjs_release_request_handles(rt->qjs_ctx);
