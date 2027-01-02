@@ -160,12 +160,34 @@ pub struct OptJsonParseDesc {
     pub read_ops: Vec<OptJsonParseReadOp>
 }
 
+// Multiplexed negative descriptor ID ranges on SSA_INTR_JSON_STRINGIFY_SHAPE (0x1004B):
+//   -1 .. -0x10000000           : schema-directed JSON.parse
+//   -0x10000001 .. -0x20000000  : direct HTML-escaper sink on value (`escapeHtml(x)`)
+//   -0x20000001 .. -0x30000000  : direct HTML-escaper sink on String(x) (`escapeHtml(String(x))`)
+//   -0x30000001 .. -0x40000000  : recursive StrBuilder-sink shadow call (`fn__sb(..., sb_ptr)`)
+pub const CODEC_TAG_HTML_ESC_STR: i32 = -0x10000001
+pub const CODEC_TAG_HTML_ESC_ANY: i32 = -0x20000001
+pub const CODEC_TAG_SB_SINK_CALL: i32 = -0x30000001
+
+pub struct OptSbSinkFunc {
+    pub id: u32
+    pub fn_id: u64
+    pub name: str
+    pub orig_func: SsaFunc
+    pub fam_seed_vals: Vec<u64>
+    pub fam_acc_vals: Vec<u64>
+}
+
 pub struct OptCodecsPlan {
     pub stats: OptCodecsStats
     pub json_shapes: Vec<OptJsonShapeDesc>
     pub json_parse_descs: Vec<OptJsonParseDesc>
     pub regexes: Vec<OptRegexDesc>
     pub str_builders: Vec<OptStrBuilderDesc>
+    pub html_escapers: Vec<u64> = []
+    pub sb_sink_fns: Vec<OptSbSinkFunc> = []
+    pub sb_sink_strings: Vec<str> = []
+    pub sb_sink_shapes: Vec<SsaShapeDesc> = []
 }
 
 pub fn opt_codecs_empty_plan() -> OptCodecsPlan {
@@ -175,6 +197,10 @@ pub fn opt_codecs_empty_plan() -> OptCodecsPlan {
         json_parse_descs: [],
         regexes: [],
         str_builders: [],
+        html_escapers: [],
+        sb_sink_fns: [],
+        sb_sink_strings: [],
+        sb_sink_shapes: [],
     }
 }
 
@@ -5776,7 +5802,855 @@ pub fn opt_codecs_module_with_plan(m: SsaModule, cat: IntrinsicCatalog) -> (SsaM
     if json_safe && plan.stats.json_specialized > 0u64 {
         c_json_collect_nested_shapes(out, mut plan)
     }
+    // Pass 4: Pure 5-entity HTML escaper direct-sink fusion + recursive StrBuilder-sink
+    // shadow specialization (`__sb`) for zero-intermediate-`qjs_box_str` recursive SSR rendering.
+    c_codecs_wire_sb_sinks(mut out, mut plan)
     (move out, move plan)
+}
+
+// ---- Pass 4: Pure HTML-escaper direct-sink & recursive StrBuilder-sink (`__sb`) ----
+
+priv fn c_sb_unwrap_val(def_inst: Map<u64, SsaInst>, v: u64) -> u64 {
+    let cur = v
+    let hops: u32 = 0u32
+    while hops < 6u32 {
+        hops += 1u32
+        if def_inst.lookup(cur) is .Some(inst) {
+            match inst {
+                .TypeGuard { src, kind: .IsTruthy, .. }
+                | .Narrow { src, .. }
+                | .BoxJsVal { src, .. }
+                | .UnboxJsVal { src, .. } => { cur = src; continue },
+                _ => break,
+            }
+        }
+        break
+    }
+    cur
+}
+
+priv fn c_sb_entity_bit(code: i32, lit: str) -> u32 {
+    if code == 38 && lit == "&amp;" { return 1u32 }
+    if code == 60 && lit == "&lt;" { return 2u32 }
+    if code == 62 && lit == "&gt;" { return 4u32 }
+    if code == 34 && lit == "&quot;" { return 8u32 }
+    if code == 39 && lit == "&#39;" { return 16u32 }
+    0u32
+}
+
+/// Structurally recognize a pure 5-entity HTML escaper loop (unversioned OR loop-versioned):
+/// `out = ""; for (i = 0; i < s.length; i += 1) { ch = s.charCodeAt(i); if/else-if (ch===38|60|62|34|39) out += entity; else out += s.charAt(i); } return out;`
+pub fn c_sb_match_html_escaper(f: SsaFunc, strings: [str], fam: OptSbFamily) -> Option<u64> {
+    if f.blocks.is_empty() || f.blocks[0].params.len() != 1u64 { return .None }
+    let src_param = f.blocks[0].params[0].val
+    let def_inst: Map<u64, SsaInst> = Map.new()
+    let str_lits: Map<u64, str> = Map.new()
+    let i32_lits: Map<u64, i32> = Map.new()
+    let zero_vals: Set<u64> = Set.new()
+    let len_vals: Set<u64> = Set.new()
+    let bb_by_id: Map<u64, u64> = Map.new()
+    let charcode_vals: Set<u64> = Set.new()
+    let charcode_idxs: Set<u64> = Set.new()
+    let cc_receivers: Vec<u64> = []
+    let ca_pairs: Vec<(u64, u64)> = []
+    let str_len_args: Vec<u64> = []
+    let append_count: u32 = 0u32
+    let ret_ok = false
+    let ret_count: u32 = 0u32
+    let ret_bb_ids: Set<u64> = Set.new()
+
+    let intr_str_len: u32 = 164u32
+    let intr_str_cc: u32 = 166u32
+
+    for bi in 0..f.blocks.len() {
+        bb_by_id.insert(f.blocks[bi].id, bi)
+        for inst in f.blocks[bi].insts {
+            if ssa_inst_def(inst) is .Some(d) { def_inst.insert(d, inst.clone()) }
+            match inst {
+                .ConstStr { dst, str_id } => {
+                    if str_id < strings.len() { str_lits.insert(dst, strings[str_id].clone()) }
+                },
+                .ConstI32 { dst, val } => {
+                    i32_lits.insert(dst, val)
+                    if val == 0 { zero_vals.insert(dst) }
+                },
+                .ConstF64 { dst, val } => {
+                    if val == 0.0 { zero_vals.insert(dst) }
+                },
+                .ConstUndef { .. }
+                | .CheckInterrupt
+                | .TypeGuard { .. }
+                | .Narrow { .. }
+                | .BoxJsVal { .. }
+                | .UnboxJsVal { .. }
+                | .BinOp { .. } => {},
+                .IntrinsicCall { dst, intrinsic_id, args, .. } => {
+                    if intrinsic_id == SSA_INTR_STR_BUILDER_APPEND && args.len() == 2u64 {
+                        if !fam.acc_set.contains(args[0]) { return .None }
+                        append_count += 1u32
+                    } else if intrinsic_id == intr_str_len && args.len() == 1u64 {
+                        str_len_args.push(args[0])
+                        len_vals.insert(dst)
+                    } else if intrinsic_id == intr_str_cc && args.len() == 2u64 {
+                        cc_receivers.push(args[0])
+                        charcode_vals.insert(dst)
+                        charcode_idxs.insert(c_sb_unwrap_val(def_inst, args[1]))
+                    } else {
+                        return .None
+                    }
+                },
+                .IcGet { dst, obj, name_id, .. } => {
+                    if name_id >= strings.len() || strings[name_id] != "length" { return .None }
+                    str_len_args.push(obj)
+                    len_vals.insert(dst)
+                },
+                .IcCallMethod { dst, recv, name_id, args, .. } => {
+                    if args.len() != 1u64 || name_id >= strings.len() { return .None }
+                    let mname = strings[name_id]
+                    if mname == "charCodeAt" {
+                        cc_receivers.push(recv)
+                        charcode_vals.insert(dst)
+                        charcode_idxs.insert(c_sb_unwrap_val(def_inst, args[0]))
+                    } else if mname == "charAt" {
+                        ca_pairs.push((recv, args[0]))
+                    } else {
+                        return .None
+                    }
+                },
+                _ => return .None,
+            }
+        }
+        if f.blocks[bi].term is .Ret { val } {
+            ret_count += 1u32
+            ret_bb_ids.insert(f.blocks[bi].id)
+            if val is .Some(rv) && fam.acc_set.contains(rv) { ret_ok = true }
+            else { return .None }
+        }
+    }
+    let loops_n = ca_pairs.len().to_u32()
+    if !ret_ok || ret_count != 1u32 || (loops_n != 1u32 && loops_n != 2u32) { return .None }
+    if str_len_args.is_empty() || append_count != 6u32 * loops_n || charcode_vals.len() != ca_pairs.len() {
+        return .None
+    }
+    let seed_lit = str_lits.lookup(fam.seed_val) ?? { return .None }
+    if !seed_lit.is_empty() { return .None }
+
+    let prop_changed = true
+    let prop_iters: u32 = 0u32
+    let seed_vals: Set<u64> = Set.new()
+    seed_vals.insert(fam.seed_val)
+    while prop_changed && prop_iters < 4u32 {
+        prop_changed = false
+        prop_iters += 1u32
+        for b in f.blocks {
+            for pi in 0..b.params.len() {
+                let pv = b.params[pi].val
+                let all_len = true
+                let all_zero = true
+                let all_seed = true
+                let n_in: u32 = 0u32
+                for pb in f.blocks {
+                    match pb.term {
+                        .Br { target, args } if target == b.id && pi < args.len() => {
+                            let av = c_sb_unwrap_val(def_inst, args[pi])
+                            n_in += 1u32
+                            if !len_vals.contains(av) { all_len = false }
+                            if !zero_vals.contains(av) { all_zero = false }
+                            if !seed_vals.contains(av) { all_seed = false }
+                        },
+                        .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                            if then_bb == b.id && pi < then_args.len() {
+                                let av = c_sb_unwrap_val(def_inst, then_args[pi])
+                                n_in += 1u32
+                                if !len_vals.contains(av) { all_len = false }
+                                if !zero_vals.contains(av) { all_zero = false }
+                                if !seed_vals.contains(av) { all_seed = false }
+                            }
+                            if else_bb == b.id && pi < else_args.len() {
+                                let av = c_sb_unwrap_val(def_inst, else_args[pi])
+                                n_in += 1u32
+                                if !len_vals.contains(av) { all_len = false }
+                                if !zero_vals.contains(av) { all_zero = false }
+                                if !seed_vals.contains(av) { all_seed = false }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                if n_in > 0u32 {
+                    if all_len && !len_vals.contains(pv) { len_vals.insert(pv); prop_changed = true }
+                    if all_zero && !zero_vals.contains(pv) { zero_vals.insert(pv); prop_changed = true }
+                    if all_seed && !seed_vals.contains(pv) { seed_vals.insert(pv); prop_changed = true }
+                }
+            }
+        }
+    }
+
+    for a in str_len_args {
+        if c_sb_unwrap_val(def_inst, a) != src_param { return .None }
+    }
+    for r in cc_receivers {
+        if c_sb_unwrap_val(def_inst, r) != src_param { return .None }
+    }
+    for (r, ia) in ca_pairs {
+        if c_sb_unwrap_val(def_inst, r) != src_param { return .None }
+        if !charcode_idxs.contains(c_sb_unwrap_val(def_inst, ia)) { return .None }
+    }
+
+    let allowed_cond_bbs: Set<u64> = Set.new()
+    let hdr_ok_count: u32 = 0u32
+    for bi in 0..f.blocks.len() {
+        let b = f.blocks[bi]
+        if b.params.len() == 2u64 && fam.acc_set.contains(b.params[0].val) && charcode_idxs.contains(b.params[1].val) {
+            let idx_v = b.params[1].val
+            let back_edges: u32 = 0u32
+            let init_edges: u32 = 0u32
+            for pb in f.blocks {
+                match pb.term {
+                    .Br { target, args } if target == b.id => {
+                        if args.len() != 2u64 { return .None }
+                        if fam.acc_set.contains(args[0]) {
+                            if def_inst.lookup(c_sb_unwrap_val(def_inst, args[1])) is .Some(.BinOp { op: .Add, lhs, rhs, .. }) {
+                                let ul = c_sb_unwrap_val(def_inst, lhs)
+                                let ur = c_sb_unwrap_val(def_inst, rhs)
+                                let s1 = (ul == idx_v && i32_lits.lookup(ur) == .Some(1))
+                                    || (ur == idx_v && i32_lits.lookup(ul) == .Some(1))
+                                if s1 { back_edges += 1u32 }
+                                else if seed_vals.contains(args[0]) && zero_vals.contains(c_sb_unwrap_val(def_inst, args[1])) { init_edges += 1u32 }
+                                else { return .None }
+                            } else if seed_vals.contains(args[0]) && zero_vals.contains(c_sb_unwrap_val(def_inst, args[1])) {
+                                init_edges += 1u32
+                            } else {
+                                return .None
+                            }
+                        } else {
+                            return .None
+                        }
+                    },
+                    .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                        if then_bb == b.id {
+                            if then_args.len() != 2u64 || !seed_vals.contains(then_args[0]) || !zero_vals.contains(c_sb_unwrap_val(def_inst, then_args[1])) {
+                                return .None
+                            }
+                            init_edges += 1u32
+                        }
+                        if else_bb == b.id {
+                            if else_args.len() != 2u64 || !seed_vals.contains(else_args[0]) || !zero_vals.contains(c_sb_unwrap_val(def_inst, else_args[1])) {
+                                return .None
+                            }
+                            init_edges += 1u32
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if back_edges != 1u32 || init_edges == 0u32 { return .None }
+
+            let cur_id = b.id
+            let found_bound = false
+            let hops: u32 = 0u32
+            while hops < 6u32 {
+                hops += 1u32
+                let cbi = bb_by_id.lookup(cur_id) ?? { return .None }
+                match f.blocks[cbi].term {
+                    .Br { target, .. } => { cur_id = target; continue },
+                    .CondBr { cond, then_bb, else_bb, .. } => {
+                        let uc = c_sb_unwrap_val(def_inst, cond)
+                        match def_inst.lookup(uc) {
+                            .Some(.TypeGuard { kind: .IsStr, .. }) => {
+                                let tbi = bb_by_id.lookup(then_bb) ?? { return .None }
+                                match f.blocks[tbi].term {
+                                    .Br { target, .. } => { cur_id = target; continue },
+                                    _ => return .None,
+                                }
+                            },
+                            .Some(.BinOp { op: .Lt, lhs, rhs, .. }) => {
+                                let ul = c_sb_unwrap_val(def_inst, lhs)
+                                let ur = c_sb_unwrap_val(def_inst, rhs)
+                                if ul == idx_v && len_vals.contains(ur) && ret_bb_ids.contains(else_bb) {
+                                    allowed_cond_bbs.insert(cur_id)
+                                    found_bound = true
+                                    break
+                                }
+                                return .None
+                            },
+                            _ => return .None,
+                        }
+                    },
+                    _ => return .None,
+                }
+            }
+            if !found_bound { return .None }
+            hdr_ok_count += 1u32
+        }
+    }
+    if hdr_ok_count != loops_n { return .None }
+
+    let c38: u32 = 0u32
+    let c60: u32 = 0u32
+    let c62: u32 = 0u32
+    let c34: u32 = 0u32
+    let c39: u32 = 0u32
+    let ca_matched: u32 = 0u32
+    let seen_else_bbs: Set<u64> = Set.new()
+
+    for bi in 0..f.blocks.len() {
+        let b = f.blocks[bi]
+        if b.term is .CondBr { cond, then_bb, else_bb, .. } {
+            if allowed_cond_bbs.contains(b.id) { continue }
+            let cond_v = c_sb_unwrap_val(def_inst, cond)
+            if def_inst.lookup(cond_v) is .Some(.TypeGuard { src, kind: .IsStr, .. })
+                && c_sb_unwrap_val(def_inst, src) == src_param
+            {
+                continue
+            }
+            if def_inst.lookup(cond_v) is .Some(.TypeGuard { src, kind: .IsF64, .. })
+                && charcode_vals.contains(src)
+            {
+                let tbi = bb_by_id.lookup(then_bb) ?? { return .None }
+                let ebi = bb_by_id.lookup(else_bb) ?? { return .None }
+                match (f.blocks[tbi].term, f.blocks[ebi].term) {
+                    (.Br { target: tt, .. }, .Br { target: et, .. }) if tt == et => continue,
+                    _ => return .None,
+                }
+            }
+            let seq_opt: Option<(u64, i32)> = match def_inst.lookup(cond_v) {
+                .Some(.BinOp { op: .StrictEq, lhs, rhs, .. }) => {
+                    let ul = c_sb_unwrap_val(def_inst, lhs)
+                    let ur = c_sb_unwrap_val(def_inst, rhs)
+                    if charcode_vals.contains(ul) {
+                        match i32_lits.lookup(ur) { .Some(cv) => .Some((ul, cv)), .None => .None }
+                    } else if charcode_vals.contains(ur) {
+                        match i32_lits.lookup(ul) { .Some(cv) => .Some((ur, cv)), .None => .None }
+                    } else {
+                        .None
+                    }
+                },
+                _ => {
+                    let matched_pair: Option<(u64, i32)> = .None
+                    let all_ok = true
+                    let n_preds: u32 = 0u32
+                    if b.params.len() == 1u64 && b.params[0].val == cond_v {
+                        for pb in f.blocks {
+                            match pb.term {
+                                .Br { target, args } if target == b.id => {
+                                    if args.len() != 1u64 { all_ok = false; break }
+                                    let av = c_sb_unwrap_val(def_inst, args[0])
+                                    if def_inst.lookup(av) is .Some(.BinOp { op: .StrictEq, lhs, rhs, .. }) {
+                                        let ul = c_sb_unwrap_val(def_inst, lhs)
+                                        let ur = c_sb_unwrap_val(def_inst, rhs)
+                                        let pair_opt: Option<(u64, i32)> = if charcode_vals.contains(ul) {
+                                            match i32_lits.lookup(ur) { .Some(cv) => .Some((ul, cv)), .None => .None }
+                                        } else if charcode_vals.contains(ur) {
+                                            match i32_lits.lookup(ul) { .Some(cv) => .Some((ur, cv)), .None => .None }
+                                        } else {
+                                            .None
+                                        }
+                                        let pair = pair_opt ?? { all_ok = false; break }
+                                        if matched_pair is .Some(prev) && (prev.0 != pair.0 || prev.1 != pair.1) {
+                                            all_ok = false; break
+                                        }
+                                        matched_pair = .Some(pair)
+                                        n_preds += 1u32
+                                    } else {
+                                        all_ok = false; break
+                                    }
+                                },
+                                .CondBr { then_bb: pt, else_bb: pe, .. } if pt == b.id || pe == b.id => {
+                                    all_ok = false; break
+                                },
+                                .Switch { cases, default_bb: pd, .. } => {
+                                    if pd == b.id { all_ok = false; break }
+                                    for sc in cases { if sc.target == b.id { all_ok = false; break } }
+                                    if !all_ok { break }
+                                },
+                                .Invoke { normal_bb: pn, unwind_bb: pu, .. } if pn == b.id || pu == b.id => {
+                                    all_ok = false; break
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                    if all_ok && n_preds > 0u32 { matched_pair } else { .None }
+                },
+            }
+            let (_, code) = seq_opt ?? { return .None }
+            let tbi = bb_by_id.lookup(then_bb) ?? { return .None }
+            let ebi = bb_by_id.lookup(else_bb) ?? { return .None }
+            let ent_ok = false
+            for tinst in f.blocks[tbi].insts {
+                if tinst is .IntrinsicCall { intrinsic_id, args, .. } && intrinsic_id == SSA_INTR_STR_BUILDER_APPEND && args.len() == 2u64 {
+                    if str_lits.lookup(args[1]) is .Some(lit) {
+                        let bit = c_sb_entity_bit(code, lit)
+                        if bit == 0u32 { return .None }
+                        if bit == 1u32 { c38 += 1u32 }
+                        else if bit == 2u32 { c60 += 1u32 }
+                        else if bit == 4u32 { c62 += 1u32 }
+                        else if bit == 8u32 { c34 += 1u32 }
+                        else { c39 += 1u32 }
+                        ent_ok = true
+                    } else {
+                        return .None
+                    }
+                } else {
+                    match tinst {
+                        .ConstStr { .. } | .ConstUndef { .. } => {},
+                        _ => return .None,
+                    }
+                }
+            }
+            if !ent_ok { return .None }
+            if seen_else_bbs.contains(else_bb) { return .None }
+            seen_else_bbs.insert(else_bb)
+            for einst in f.blocks[ebi].insts {
+                if einst is .IntrinsicCall { intrinsic_id, args, .. } && intrinsic_id == SSA_INTR_STR_BUILDER_APPEND && args.len() == 2u64 {
+                    if def_inst.lookup(args[1]) is .Some(.IcCallMethod { recv, name_id, args: cargs, .. })
+                        && c_sb_unwrap_val(def_inst, recv) == src_param
+                        && cargs.len() == 1u64
+                        && charcode_idxs.contains(c_sb_unwrap_val(def_inst, cargs[0]))
+                        && name_id < strings.len() && strings[name_id] == "charAt"
+                    {
+                        ca_matched += 1u32
+                    } else {
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+    if ca_matched != loops_n { return .None }
+    if c38 != loops_n || c60 != loops_n || c62 != loops_n || c34 != loops_n || c39 != loops_n {
+        return .None
+    }
+    .Some(src_param)
+}
+
+priv fn c_codecs_is_html_escaper_fn(f: SsaFunc, strings: Vec<str>) -> bool {
+    if f.is_async || f.is_generator || f.has_this || f.has_new_target || f.capture_count != 0u64 || f.param_count != 1u64 {
+        return false
+    }
+    let fams = c_sb_find_families(f, true)
+    if fams.len() != 1u64 { return false }
+    let fam0 = fams[0]
+    match c_sb_match_html_escaper(f, strings, fam0) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn c_codecs_next_val(f: SsaFunc) -> u64 {
+    let nv = f.next_val
+    for b in f.blocks {
+        for p in b.params { if p.val >= nv { nv = p.val + 1u64 } }
+        for inst in b.insts {
+            if ssa_inst_def(inst) is .Some(d) && d >= nv { nv = d + 1u64 }
+        }
+        if b.term is .Invoke { dst, .. } && dst >= nv { nv = dst + 1u64 }
+    }
+    nv
+}
+
+priv fn c_codecs_is_sb_sink_tag(tag: i32) -> bool {
+    tag <= CODEC_TAG_HTML_ESC_STR && tag > -0x40000000
+}
+
+priv fn c_codecs_rewrite_html_escape_sinks(mut f: SsaFunc, esc_map: Map<u64, u32>) -> u64 {
+    if f.is_async || f.is_generator || esc_map.is_empty() { return 0u64 }
+    let (use_counts, rc_touched) = c_count_uses(f)
+    let nv = c_codecs_next_val(f)
+    let rewritten: u64 = 0u64
+
+    for bi in 0u64..f.blocks.len() {
+        if f.blocks[bi].unwind_target is .Some(_) || f.blocks[bi].term is .Invoke { .. } {
+            continue
+        }
+        let insts = f.blocks[bi].insts
+        let def_idx: Map<u64, u64> = Map.new()
+        for ii in 0u64..insts.len() {
+            if ssa_inst_def(insts[ii]) is .Some(d) { def_idx.insert(d, ii) }
+        }
+        let drop_idxs: Set<u64> = Set.new()
+        let replace_tag: Map<u64, (i32, u64, u64)> = Map.new() // di -> (tag_i32, arg_val, esc_fn_id)
+
+        for ii in 0u64..insts.len() {
+            if insts[ii] is .IntrinsicCall { intrinsic_id, args, .. }
+                && intrinsic_id == SSA_INTR_STR_BUILDER_APPEND
+                && args.len() >= 2u64
+            {
+                for ai in 1u64..args.len() {
+                    let av = args[ai]
+                    if (use_counts.lookup(av) ?? 0u64) != 1u64 || rc_touched.contains(av) { continue }
+                    let di = def_idx.lookup(av) ?? continue
+                    if di >= ii { continue }
+                    let gap_ok = true
+                    for gi in (di + 1u64)..ii {
+                        if !c_is_pure_const_inst(insts[gi]) { gap_ok = false; break }
+                    }
+                    if !gap_ok { continue }
+                    if insts[di] is .CallDirect { fn_id, args: cargs, .. } && cargs.len() == 1u64 {
+                        if esc_map.lookup(fn_id) is .Some(eidx) {
+                            let carg = cargs[0]
+                            // Fuse `escapeHtml(String(y))` directly into CODEC_TAG_HTML_ESC_ANY.
+                            let fused_any = false
+                            if (use_counts.lookup(carg) ?? 0u64) == 1u64 && !rc_touched.contains(carg) {
+                                if def_idx.lookup(carg) is .Some(si) && si < di {
+                                    let sgap_ok = true
+                                    for sgi in (si + 1u64)..di {
+                                        if !c_is_pure_const_inst(insts[sgi]) { sgap_ok = false; break }
+                                    }
+                                    if sgap_ok && insts[si] is .IntrinsicCall { intrinsic_id: sid, args: sargs, .. }
+                                        && sid == SSA_INTR_STR_BUILDER_APPEND && sargs.len() == 1u64
+                                    {
+                                        drop_idxs.insert(si)
+                                        replace_tag.insert(di, (CODEC_TAG_HTML_ESC_ANY - eidx.to_i32(), sargs[0], fn_id))
+                                        fused_any = true
+                                        rewritten += 1u64
+                                    }
+                                }
+                            }
+                            if !fused_any {
+                                replace_tag.insert(di, (CODEC_TAG_HTML_ESC_STR - eidx.to_i32(), carg, fn_id))
+                                rewritten += 1u64
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !replace_tag.is_empty() {
+            let out_insts: Vec<SsaInst> = []
+            for ii in 0u64..insts.len() {
+                if drop_idxs.contains(ii) { continue }
+                if replace_tag.lookup(ii) is .Some((tag_v, arg_v, esc_fid)) {
+                    if insts[ii] is .CallDirect { dst, tv, .. } {
+                        let tv_id = nv; nv += 1u64
+                        let fid_id = nv; nv += 1u64
+                        out_insts.push(.ConstI32 { dst: tv_id, val: tag_v })
+                        out_insts.push(.ConstI32 { dst: fid_id, val: esc_fid.to_i32() })
+                        out_insts.push(.IntrinsicCall {
+                            dst,
+                            intrinsic_id: SSA_INTR_JSON_STRINGIFY_SHAPE,
+                            args: [tv_id, arg_v, fid_id],
+                            tv,
+                        })
+                        continue
+                    }
+                }
+                out_insts.push(insts[ii].clone())
+            }
+            f.blocks[bi].insts = move out_insts
+        }
+    }
+    f.next_val = nv
+    rewritten
+}
+
+priv fn c_codecs_push_succs(
+    f: SsaFunc,
+    bb_idx: Map<u64, u64>,
+    bi: u64,
+    start_bi: u64,
+    mut seen: Set<u64>,
+    mut work: Vec<u64>,
+) {
+    let tlist: Vec<u64> = []
+    match f.blocks[bi].term {
+        .Br { target, .. } => tlist.push(target),
+        .CondBr { then_bb, else_bb, .. } => { tlist.push(then_bb); tlist.push(else_bb) },
+        .Switch { cases, default_bb, .. } => {
+            for sc in cases { tlist.push(sc.target) }
+            tlist.push(default_bb)
+        },
+        .Invoke { normal_bb, unwind_bb, .. } => { tlist.push(normal_bb); tlist.push(unwind_bb) },
+        _ => {},
+    }
+    for tid in tlist {
+        if bb_idx.lookup(tid) is .Some(tbi) {
+            if tbi == start_bi {
+                work.push(tbi)
+            } else if !seen.contains(tbi) {
+                seen.insert(tbi)
+                work.push(tbi)
+            }
+        }
+    }
+}
+
+priv fn c_codecs_is_in_cycle(f: SsaFunc, start_bi: u64) -> bool {
+    let bb_idx: Map<u64, u64> = Map.new()
+    for bi in 0u64..f.blocks.len() { bb_idx.insert(f.blocks[bi].id, bi) }
+    let work: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    c_codecs_push_succs(f, bb_idx, start_bi, start_bi, mut seen, mut work)
+    while !work.is_empty() {
+        let cur = work.pop() ?? break
+        if cur == start_bi { return true }
+        c_codecs_push_succs(f, bb_idx, cur, start_bi, mut seen, mut work)
+    }
+    false
+}
+
+priv fn c_codecs_qualify_sb_sink(
+    f: SsaFunc,
+    esc_set: Set<u64>,
+    sink_id: u32,
+) -> Option<OptSbSinkFunc> {
+    if f.is_async || f.is_generator || f.has_this || f.has_new_target || f.capture_count != 0u64 || f.blocks.is_empty() {
+        return .None
+    }
+    if f.param_count < 1u64 || f.param_count > 4u64 || f.blocks[0].params.len() != f.param_count {
+        return .None
+    }
+    let fams = c_sb_find_families(f, true)
+    if fams.len() != 1u64 { return .None }
+    let fam = fams[0]
+
+    // Ensure seed_val block is outside any cycle (never re-initialized in a loop).
+    let const_i32s: Map<u64, i32> = Map.new()
+    let const_strs: Set<u64> = Set.new()
+    let str_calls: Set<u64> = Set.new()
+    let esc_calls: Set<u64> = Set.new()
+    let self_calls: Set<u64> = Set.new()
+    let def_bb: Map<u64, u64> = Map.new()
+
+    for bi in 0u64..f.blocks.len() {
+        let b = f.blocks[bi]
+        if b.unwind_target is .Some(_) { return .None }
+        match b.term {
+            .Br { .. } | .CondBr { .. } | .Ret { .. } => {},
+            _ => return .None,
+        }
+        for inst in b.insts {
+            if ssa_inst_def(inst) is .Some(d) { def_bb.insert(d, bi) }
+            match inst {
+                .ConstI32 { dst, val } => { const_i32s.insert(dst, val) },
+                .ConstStr { dst, .. } => { const_strs.insert(dst) },
+                .ConstUndef { .. } | .ConstNull { .. } | .ConstBool { .. } | .ConstF64 { .. }
+                | .CheckInterrupt | .TypeGuard { .. } | .Narrow { .. }
+                | .BoxJsVal { .. } | .UnboxJsVal { .. }
+                | .BinOp { .. } | .UnaryOp { .. }
+                | .IcGet { .. } | .IcGetElem { .. } => {},
+                .CallDirect { dst, fn_id, args, .. } => {
+                    if fn_id == f.id && args.len() == f.param_count {
+                        self_calls.insert(dst)
+                    } else if esc_set.contains(fn_id) && args.len() == 1u64 {
+                        esc_calls.insert(dst)
+                    } else {
+                        return .None
+                    }
+                },
+                .IntrinsicCall { dst, intrinsic_id, args, .. } => {
+                    if intrinsic_id == SSA_INTR_STR_BUILDER_APPEND {
+                        if args.len() == 1u64 { str_calls.insert(dst) }
+                    } else if intrinsic_id == 0x10052u32 {
+                        // Object.keys
+                    } else if intrinsic_id == SSA_INTR_JSON_STRINGIFY_SHAPE && (args.len() == 2u64 || args.len() == 3u64) {
+                        let tag = const_i32s.lookup(args[0]) ?? 0
+                        if !c_codecs_is_sb_sink_tag(tag) { return .None }
+                        esc_calls.insert(dst)
+                    } else if intrinsic_id == 164u32 || intrinsic_id == 166u32 || intrinsic_id == 167u32 {
+                        // String.length, String.charCodeAt, String.charAt
+                    } else {
+                        return .None
+                    }
+                },
+                _ => return .None,
+            }
+        }
+    }
+    if self_calls.is_empty() { return .None }
+    let seed_bi = def_bb.lookup(fam.seed_val) ?? { return .None }
+    if c_codecs_is_in_cycle(f, seed_bi) { return .None }
+
+    // Every Ret must produce a string via fam / ConstStr / String(x) / escapeHtml(x) / self-call.
+    let ret_count: u64 = 0u64
+    for b in f.blocks {
+        if b.term is .Ret { val } {
+            ret_count += 1u64
+            let rv = val ?? { return .None }
+            let ok = fam.acc_set.contains(rv)
+                || const_strs.contains(rv)
+                || str_calls.contains(rv)
+                || esc_calls.contains(rv)
+                || self_calls.contains(rv)
+            if !ok { return .None }
+        }
+    }
+    if ret_count == 0u64 { return .None }
+
+    // Require at least one recursive self-call directly consumed by `fam`'s STR_BUILDER_APPEND.
+    let (use_counts, rc_touched) = c_count_uses(f)
+    let has_sink_self_call = false
+    for b in f.blocks {
+        let def_idx: Map<u64, u64> = Map.new()
+        for ii in 0u64..b.insts.len() {
+            if ssa_inst_def(b.insts[ii]) is .Some(d) { def_idx.insert(d, ii) }
+        }
+        for ii in 0u64..b.insts.len() {
+            if b.insts[ii] is .IntrinsicCall { intrinsic_id, args, .. }
+                && intrinsic_id == SSA_INTR_STR_BUILDER_APPEND && args.len() >= 2u64
+                && fam.acc_set.contains(args[0])
+            {
+                for ai in 1u64..args.len() {
+                    let av = args[ai]
+                    if self_calls.contains(av) && (use_counts.lookup(av) ?? 0u64) == 1u64 && !rc_touched.contains(av) {
+                        if def_idx.lookup(av) is .Some(di) && di < ii {
+                            let gap_ok = true
+                            for gi in (di + 1u64)..ii {
+                                if !c_is_pure_const_inst(b.insts[gi]) { gap_ok = false; break }
+                            }
+                            if gap_ok { has_sink_self_call = true }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !has_sink_self_call { return .None }
+
+    // Verify every self-call is either consumed by `fam` (with pure gap) or directly returned.
+    let ret_vals: Set<u64> = Set.new()
+    for b in f.blocks {
+        if b.term is .Ret { val: .Some(rv) } { ret_vals.insert(rv) }
+    }
+    for sc_v in self_calls.items_view() {
+        let in_ret = ret_vals.contains(sc_v) && (use_counts.lookup(sc_v) ?? 0u64) == 1u64 && !rc_touched.contains(sc_v)
+        if in_ret { continue }
+        let ok_app = false
+        for b in f.blocks {
+            let def_idx: Map<u64, u64> = Map.new()
+            for ii in 0u64..b.insts.len() {
+                if ssa_inst_def(b.insts[ii]) is .Some(d) { def_idx.insert(d, ii) }
+            }
+            if def_idx.lookup(sc_v) is .Some(di) {
+                for ii in (di + 1u64)..b.insts.len() {
+                    if !c_is_pure_const_inst(b.insts[ii]) {
+                        if b.insts[ii] is .IntrinsicCall { intrinsic_id, args, .. }
+                            && intrinsic_id == SSA_INTR_STR_BUILDER_APPEND && args.len() >= 2u64
+                            && fam.acc_set.contains(args[0])
+                        {
+                            for ai in 1u64..args.len() {
+                                if args[ai] == sc_v && (use_counts.lookup(sc_v) ?? 0u64) == 1u64 && !rc_touched.contains(sc_v) {
+                                    ok_app = true
+                                }
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        if !ok_app { return .None }
+    }
+
+    let acc_vals: Vec<u64> = []
+    for v in fam.acc_set.items_view() { acc_vals.push(v) }
+    .Some(OptSbSinkFunc {
+        id: sink_id,
+        fn_id: f.id,
+        name: f.name.clone(),
+        orig_func: f.clone(),
+        fam_seed_vals: [fam.seed_val],
+        fam_acc_vals: move acc_vals,
+    })
+}
+
+priv fn c_codecs_rewrite_sb_sink_calls(mut f: SsaFunc, sink_id: u32, fam_acc: Set<u64>) {
+    let (use_counts, rc_touched) = c_count_uses(f)
+    let nv = c_codecs_next_val(f)
+    let tag_v = CODEC_TAG_SB_SINK_CALL - sink_id.to_i32()
+    for bi in 0u64..f.blocks.len() {
+        let insts = f.blocks[bi].insts
+        let def_idx: Map<u64, u64> = Map.new()
+        for ii in 0u64..insts.len() {
+            if ssa_inst_def(insts[ii]) is .Some(d) { def_idx.insert(d, ii) }
+        }
+        let rw_idxs: Set<u64> = Set.new()
+        for ii in 0u64..insts.len() {
+            if insts[ii] is .IntrinsicCall { intrinsic_id, args, .. }
+                && intrinsic_id == SSA_INTR_STR_BUILDER_APPEND && args.len() >= 2u64
+                && fam_acc.contains(args[0])
+            {
+                for ai in 1u64..args.len() {
+                    let av = args[ai]
+                    if (use_counts.lookup(av) ?? 0u64) != 1u64 || rc_touched.contains(av) { continue }
+                    if def_idx.lookup(av) is .Some(di) && di < ii {
+                        let gap_ok = true
+                        for gi in (di + 1u64)..ii {
+                            if !c_is_pure_const_inst(insts[gi]) { gap_ok = false; break }
+                        }
+                        if gap_ok && insts[di] is .CallDirect { fn_id, .. } && fn_id == f.id {
+                            rw_idxs.insert(di)
+                        }
+                    }
+                }
+            }
+        }
+        if !rw_idxs.is_empty() {
+            let out_insts: Vec<SsaInst> = []
+            for ii in 0u64..insts.len() {
+                if rw_idxs.contains(ii) {
+                    if insts[ii] is .CallDirect { dst, args, tv, .. } {
+                        let tid = nv; nv += 1u64
+                        out_insts.push(.ConstI32 { dst: tid, val: tag_v })
+                        let nargs: Vec<u64> = [tid]
+                        for a in args { nargs.push(a) }
+                        out_insts.push(.IntrinsicCall {
+                            dst,
+                            intrinsic_id: SSA_INTR_JSON_STRINGIFY_SHAPE,
+                            args: move nargs,
+                            tv,
+                        })
+                        continue
+                    }
+                }
+                out_insts.push(insts[ii].clone())
+            }
+            f.blocks[bi].insts = move out_insts
+        }
+    }
+    f.next_val = nv
+}
+
+priv fn c_codecs_wire_sb_sinks(mut out: SsaModule, mut plan: OptCodecsPlan) {
+    // 1. Discover pure 5-entity HTML escaper functions across module.
+    let esc_map: Map<u64, u32> = Map.new()
+    let esc_set: Set<u64> = Set.new()
+    for f in out.functions {
+        if c_codecs_is_html_escaper_fn(f, out.strings) {
+            let eidx = plan.html_escapers.len().to_u32()
+            plan.html_escapers.push(f.id)
+            esc_map.insert(f.id, eidx)
+            esc_set.insert(f.id)
+        }
+    }
+    // 2. Rewrite single-use HTML escaper calls consumed by STR_BUILDER_APPEND.
+    if !esc_map.is_empty() {
+        for fi in 0u64..out.functions.len() {
+            if esc_set.contains(out.functions[fi].id) { continue }
+            let f = out.functions[fi].clone()
+            if c_codecs_rewrite_html_escape_sinks(mut f, esc_map) > 0u64 {
+                out.functions[fi] = move f
+            }
+        }
+    }
+    // 3. Discover recursive StrBuilder-sink shadow candidates (`__sb`).
+    for fi in 0u64..out.functions.len() {
+        let f = out.functions[fi]
+        let sink_id = plan.sb_sink_fns.len().to_u32()
+        if c_codecs_qualify_sb_sink(f, esc_set, sink_id) is .Some(sink) {
+            let fam_acc: Set<u64> = Set.new()
+            for v in sink.fam_acc_vals { fam_acc.insert(v) }
+            let f_rw = f.clone()
+            c_codecs_rewrite_sb_sink_calls(mut f_rw, sink_id, fam_acc)
+            out.functions[fi] = move f_rw
+            plan.sb_sink_fns.push(move sink)
+        }
+    }
+    if !plan.sb_sink_fns.is_empty() {
+        plan.sb_sink_strings = out.strings.clone()
+        plan.sb_sink_shapes = out.shapes.clone()
+    }
 }
 
 pub fn opt_codecs_module(m: SsaModule, cat: IntrinsicCatalog) -> (SsaModule, OptCodecsStats) {
