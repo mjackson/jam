@@ -383,6 +383,66 @@
   const _hdrState = new _WeakMap();
   const _hdrIterState = new _WeakMap();
   const _tok = _objectCreate(null);
+  let _decodeWireInto: any = null;
+
+  function ensureHdrItems(st: any): void {
+    const buf = st.wireBuf;
+    if (buf !== undefined) {
+      if (st.items === null) st.items = _arrNew();
+      st.wireBuf = undefined;
+      st.wireBytes = null;
+      if (_decodeWireInto !== null) _decodeWireInto(st, buf);
+    } else if (st.items === null) {
+      st.items = _arrNew();
+    }
+  }
+
+  function hdrWireScan(st: any, lower: string, wantVal: boolean): string | boolean | null {
+    const buf = st.wireBuf;
+    if (!_isArrayBuffer(buf)) return wantVal ? null : false;
+    let bytes = st.wireBytes;
+    if (bytes === null) {
+      bytes = new _Uint8Array(buf);
+      st.wireBytes = bytes;
+    }
+    const blen = _taByteLength(bytes);
+    if (blen < 2) return wantVal ? null : false;
+    const count = bytes[0] | (bytes[1] << 8);
+    const tlen = lower.length;
+    let off = 2;
+    let out: string | null = null;
+    for (let i = 0; i < count; i++) {
+      if (off + 4 > blen) break;
+      const nlen = bytes[off] | (bytes[off + 1] << 8);
+      const vlen = bytes[off + 2] | (bytes[off + 3] << 8);
+      off += 4;
+      if (off + nlen + vlen > blen) break;
+      if (nlen === tlen) {
+        let match = true;
+        for (let j = 0; j < nlen; j++) {
+          let c = bytes[off + j];
+          if (c >= 0x41 && c <= 0x5a) c += 32;
+          if (c !== _strCharCodeAt(lower, j)) { match = false; break; }
+        }
+        if (match) {
+          const vStart = off + nlen;
+          const vEnd = vStart + vlen;
+          let ascii = true;
+          for (let j = vStart; j < vEnd; j++) {
+            if (bytes[j] >= 0x80) { ascii = false; break; }
+          }
+          const rawVal = ascii ? _opsUtf8DecodeSlice(bytes, vStart, vEnd) : utf8Decode(_taSubarray(bytes, vStart, vEnd));
+          if (isValidHeaderValue(rawVal)) {
+            if (!wantVal) return true;
+            const nv = normalizeHeaderValue(rawVal);
+            out = out === null ? nv : out + ", " + nv;
+          }
+        }
+      }
+      off += nlen + vlen;
+    }
+    return wantVal ? out : false;
+  }
 
   function hdrAppendInternal(st: any, rawName: string, rawValue: string): void {
     const val = normalizeHeaderValue(rawValue);
@@ -407,6 +467,7 @@
     if (st.guard === "response" && isForbiddenResponseHeaderName(lower)) {
       return;
     }
+    ensureHdrItems(st);
     _arrSet(st.items, st.len++, { name: lower, value: val });
     st._ver++;
   }
@@ -432,6 +493,7 @@
     if (st.guard === "response" && isForbiddenResponseHeaderName(lower)) {
       return;
     }
+    ensureHdrItems(st);
     const items = st.items;
     const len = st.len;
     let k = 0;
@@ -482,6 +544,7 @@
     if (st.guard === "response" && isForbiddenResponseHeaderName(lower)) {
       return;
     }
+    ensureHdrItems(st);
     const items = st.items;
     const len = st.len;
     let k = 0;
@@ -506,6 +569,10 @@
       throw new _TypeError("Invalid header name: " + rawName);
     }
     const lower = asciiLower(rawName);
+    if (st.wireBuf !== undefined) {
+      return hdrWireScan(st, lower, true) as string | null;
+    }
+    if (st.len === 0) return null;
     let out: string | null = null;
     for (let i = 0; i < st.len; i++) {
       if (st.items[i].name === lower) {
@@ -520,6 +587,10 @@
       throw new _TypeError("Invalid header name: " + rawName);
     }
     const lower = asciiLower(rawName);
+    if (st.wireBuf !== undefined) {
+      return hdrWireScan(st, lower, false) as boolean;
+    }
+    if (st.len === 0) return false;
     for (let i = 0; i < st.len; i++) {
       if (st.items[i].name === lower) return true;
     }
@@ -527,6 +598,7 @@
   }
 
   function hdrSortedPairs(st: any): { items: any; len: number } {
+    ensureHdrItems(st);
     if (st._sortedVer === st._ver && st._sortedCache !== null) {
       return st._sortedCache;
     }
@@ -581,6 +653,7 @@
       throw new _TypeError("HeadersInit must be a sequence or record.");
     }
     const srcSt = _wmGet(_hdrState, init);
+    if (srcSt !== undefined && srcSt.wireBuf !== undefined) ensureHdrItems(srcSt);
     const iterMethod = init[_symIterator];
     if (srcSt !== undefined && iterMethod === _hdrProtoEntries && st.guard !== "request-no-cors") {
       if (st.guard === "immutable") {
@@ -682,6 +755,7 @@
   }
 
   function hdrCopyRaw(dstSt: any, srcSt: any): void {
+    ensureHdrItems(srcSt);
     dstSt.items = _arrNew();
     dstSt.len = srcSt.len;
     dstSt._ver++;
@@ -751,6 +825,7 @@
   _defineWebMethod(Headers.prototype, "getSetCookie", function (this: any): string[] {
     const st = _wmGet(_hdrState, this);
     if (!st) throw new _TypeError("Illegal invocation");
+    ensureHdrItems(st);
     const out: string[] = [];
     for (let i = 0; i < st.len; i++) {
       if (st.items[i].name === "set-cookie") out[out.length] = st.items[i].value;
@@ -1371,6 +1446,7 @@
     const headersSt = _wmGet(_hdrState, headers);
     if (srcHeadersSt) {
       if (headersSt.guard === "request-no-cors") {
+        ensureHdrItems(srcHeadersSt);
         for (let i = 0; i < srcHeadersSt.len; i++) {
           hdrAppendInternal(headersSt, srcHeadersSt.items[i].name, srcHeadersSt.items[i].value);
         }
@@ -1568,24 +1644,45 @@
 
   // ---- Response ----
   const _resState = new _WeakMap();
-  const _fastRes: any[] = [undefined, 200, "text/plain;charset=UTF-8", ""];
+  const _fastRes: any[] = [undefined, 200, "text/plain;charset=UTF-8", "", undefined];
+  let _liLazy = false;
+  let _liCt: string | null = null;
+  let _liPairs: any[] | null = null;
+  let _liKeys: any[] | null = null;
   function clearFastResIf(res: any): void {
     if (_fastRes[0] === res) {
       _fastRes[0] = undefined;
       _fastRes[2] = "";
       _fastRes[3] = "";
+      _fastRes[4] = undefined;
     }
   }
   function ensureResponseHeaders(st: any, res?: any): any {
     if (st.headers === null) {
       const h = createHeaders("response");
       const hs = _wmGet(_hdrState, h);
-      if (st.defaultCt !== null) hdrAppendInternal(hs, "content-type", st.defaultCt);
+      const lp = st.lazyPairs;
+      if (lp !== null) {
+        for (let i = 0; i < lp.length; i += 2) {
+          _arrSet(hs.items, hs.len++, { name: lp[i], value: lp[i + 1] });
+        }
+        if (lp.length > 0) hs._ver++;
+        st.lazyPairs = null;
+      } else if (st.defaultCt !== null) {
+        hdrAppendInternal(hs, "content-type", st.defaultCt);
+      }
       st.headers = h;
       st.headersState = hs;
     }
     if (res !== undefined) clearFastResIf(res);
     return st.headers;
+  }
+  function isAsciiHeaderValue(s: string): boolean {
+    for (let i = 0; i < s.length; i++) {
+      const c = _strCharCodeAt(s, i);
+      if (c === 0x00 || c === 0x0a || c === 0x0d || c >= 0x80) return false;
+    }
+    return true;
   }
   function hdrFillFromKeys(st: any, init: any, ks: any[]): void {
     for (let i = 0; i < ks.length; i++) {
@@ -1598,36 +1695,119 @@
       }
     }
   }
-  function tryLazyHeadersInit(initHeaders: any): { lazy: boolean; ct: string | null; keys: any[] | null } {
-    if (initHeaders === undefined) return { lazy: true, ct: null, keys: null };
+  function tryLazyHeadersInit(initHeaders: any): void {
+    _liLazy = false;
+    _liCt = null;
+    _liPairs = null;
+    _liKeys = null;
+    if (initHeaders === undefined) { _liLazy = true; return; }
     if (initHeaders === null || (typeof initHeaders !== "object" && typeof initHeaders !== "function")) {
-      return { lazy: false, ct: null, keys: null };
+      return;
     }
     const srcSt = _wmGet(_hdrState, initHeaders);
     if (srcSt !== undefined) {
-      if (initHeaders[_symIterator] !== _hdrProtoEntries) return { lazy: false, ct: null, keys: null };
-      if (srcSt.len === 0) return { lazy: true, ct: null, keys: null };
-      if (srcSt.len === 1 && srcSt.items[0].name === "content-type") return { lazy: true, ct: srcSt.items[0].value, keys: null };
-      return { lazy: false, ct: null, keys: null };
+      if (initHeaders[_symIterator] !== _hdrProtoEntries) return;
+      if (srcSt.wireBuf !== undefined) ensureHdrItems(srcSt);
+      const slen = srcSt.len;
+      if (slen === 0) { _liLazy = true; return; }
+      if (slen === 1 && srcSt.items[0].name === "content-type") {
+        _liLazy = true;
+        _liCt = srcSt.items[0].value;
+        return;
+      }
+      if (slen <= 8) {
+        const pairs: any[] = [];
+        let ct: string | null = null;
+        let pi = 0;
+        for (let i = 0; i < slen; i++) {
+          const it = srcSt.items[i];
+          const nm = it.name;
+          const vl = it.value;
+          if (nm === "set-cookie" || nm === "set-cookie2" || !isAsciiHeaderValue(vl)) return;
+          if (nm === "content-type") ct = ct === null ? vl : ct + ", " + vl;
+          let dupIdx = -1;
+          for (let j = 0; j < pi; j += 2) {
+            if (pairs[j] === nm) { dupIdx = j; break; }
+          }
+          if (dupIdx >= 0) {
+            _arrSet(pairs, dupIdx + 1, pairs[dupIdx + 1] + ", " + vl);
+          } else {
+            _arrSet(pairs, pi++, nm);
+            _arrSet(pairs, pi++, vl);
+          }
+        }
+        _liLazy = true;
+        _liCt = ct;
+        if (pi === 2 && pairs[0] === "content-type") {
+          _liPairs = null;
+        } else {
+          _liPairs = pi > 0 ? pairs : null;
+        }
+      }
+      return;
     }
     if (typeof initHeaders === "object") {
       const proto = _getProtoOf(initHeaders);
       if (proto === _ObjectProto || proto === null) {
-        if (initHeaders[_symIterator] !== undefined) return { lazy: false, ct: null, keys: null };
+        if (initHeaders[_symIterator] !== undefined) return;
         const ks = _reflectOwnKeys(initHeaders);
-        if (ks.length === 0) return { lazy: true, ct: null, keys: ks };
-        if (ks.length === 1 && typeof ks[0] === "string") {
+        const klen = ks.length;
+        if (klen === 0) { _liLazy = true; _liKeys = ks; return; }
+        if (klen === 1 && typeof ks[0] === "string") {
           const desc = _getOwnPropDesc(initHeaders, ks[0]);
           if (desc && desc.enumerable && !desc.get && !desc.set && asciiLower(ks[0]) === "content-type") {
-            const valStr = normalizeHeaderValue(toByteString(initHeaders[ks[0]], "Header value"));
+            const valStr = normalizeHeaderValue(toByteString(desc.value, "Header value"));
             if (!isValidHeaderValue(valStr)) throw new _TypeError("Invalid header value.");
-            return { lazy: true, ct: valStr, keys: null };
+            _liLazy = true;
+            _liCt = valStr;
+            return;
           }
         }
-        return { lazy: false, ct: null, keys: ks };
+        if (klen <= 8) {
+          const pairs: any[] = [];
+          let ct: string | null = null;
+          let pi = 0;
+          let ok = true;
+          for (let i = 0; i < klen; i++) {
+            const k = ks[i];
+            if (typeof k !== "string") { ok = false; break; }
+            const desc = _getOwnPropDesc(initHeaders, k);
+            if (!desc) { ok = false; break; }
+            if (desc.get || desc.set) { ok = false; break; }
+            if (!desc.enumerable) continue;
+            const rawVal = desc.value;
+            if (typeof rawVal !== "string") { ok = false; break; }
+            if (!isValidHeaderName(k)) { ok = false; break; }
+            const valStr = normalizeHeaderValue(rawVal);
+            if (!isAsciiHeaderValue(valStr)) { ok = false; break; }
+            const lower = asciiLower(k);
+            if (lower === "set-cookie" || lower === "set-cookie2") { ok = false; break; }
+            if (lower === "content-type") ct = ct === null ? valStr : ct + ", " + valStr;
+            let dupIdx = -1;
+            for (let j = 0; j < pi; j += 2) {
+              if (pairs[j] === lower) { dupIdx = j; break; }
+            }
+            if (dupIdx >= 0) {
+              _arrSet(pairs, dupIdx + 1, pairs[dupIdx + 1] + ", " + valStr);
+            } else {
+              _arrSet(pairs, pi++, lower);
+              _arrSet(pairs, pi++, valStr);
+            }
+          }
+          if (ok) {
+            _liLazy = true;
+            _liCt = ct;
+            if (pi === 2 && pairs[0] === "content-type") {
+              _liPairs = null;
+            } else {
+              _liPairs = pi > 0 ? pairs : null;
+            }
+            return;
+          }
+        }
+        _liKeys = ks;
       }
     }
-    return { lazy: false, ct: null, keys: null };
   }
 
   function Response(this: any, body?: any, init?: any): void {
@@ -1661,13 +1841,15 @@
     let headers: any = null;
     let headersSt: any = null;
     let defaultCt: string | null = null;
-    const lazyInfo = tryLazyHeadersInit(initHeaders);
-    if (lazyInfo.lazy) {
-      defaultCt = lazyInfo.ct;
+    let lazyPairs: any[] | null = null;
+    tryLazyHeadersInit(initHeaders);
+    if (_liLazy) {
+      defaultCt = _liCt;
+      lazyPairs = _liPairs;
     } else {
       headers = createHeaders("response");
       headersSt = _wmGet(_hdrState, headers);
-      if (lazyInfo.keys !== null) hdrFillFromKeys(headersSt, initHeaders, lazyInfo.keys);
+      if (_liKeys !== null) hdrFillFromKeys(headersSt, initHeaders, _liKeys);
       else hdrFill(headersSt, initHeaders);
     }
     let bodyObj: any = null;
@@ -1679,7 +1861,24 @@
       bodyObj = makeBodyObj(extracted);
       if (extracted.contentType !== null) {
         if (headers === null) {
-          if (defaultCt === null) defaultCt = extracted.contentType;
+          if (defaultCt === null) {
+            defaultCt = extracted.contentType;
+            if (lazyPairs !== null) {
+              if (lazyPairs.length < 16 && isAsciiHeaderValue(defaultCt)) {
+                const lpl = lazyPairs.length;
+                _arrSet(lazyPairs, lpl, "content-type");
+                _arrSet(lazyPairs, lpl + 1, defaultCt);
+              } else {
+                headers = createHeaders("response");
+                headersSt = _wmGet(_hdrState, headers);
+                for (let i = 0; i < lazyPairs.length; i += 2) {
+                  _arrSet(headersSt.items, headersSt.len++, { name: lazyPairs[i], value: lazyPairs[i + 1] });
+                }
+                hdrAppendInternal(headersSt, "content-type", defaultCt);
+                lazyPairs = null;
+              }
+            }
+          }
         } else if (!hdrHasInternal(headersSt, "content-type")) {
           hdrAppendInternal(headersSt, "content-type", extracted.contentType);
         }
@@ -1694,6 +1893,7 @@
       headers,
       headersState: headersSt,
       defaultCt,
+      lazyPairs,
       bodyObj,
     });
     if (headers === null && (bodyObj === null || bodyObj.lazyKind === "string")) {
@@ -1701,6 +1901,7 @@
       _fastRes[1] = status;
       _fastRes[2] = defaultCt !== null ? defaultCt : "text/plain;charset=UTF-8";
       _fastRes[3] = bodyObj === null ? "" : bodyObj.rawHint;
+      _fastRes[4] = lazyPairs === null ? undefined : lazyPairs;
     }
   }
   _defineWebInterface(Response, "Response", _ObjectProto);
@@ -1850,13 +2051,33 @@
     let headers: any = null;
     let hs: any = null;
     let defaultCt: string | null = null;
-    const lazyInfo = tryLazyHeadersInit(initHeaders);
-    if (lazyInfo.lazy) {
-      defaultCt = lazyInfo.ct !== null ? lazyInfo.ct : "application/json";
+    let lazyPairs: any[] | null = null;
+    tryLazyHeadersInit(initHeaders);
+    if (_liLazy) {
+      defaultCt = _liCt;
+      lazyPairs = _liPairs;
+      if (defaultCt === null) {
+        defaultCt = "application/json";
+        if (lazyPairs !== null) {
+          if (lazyPairs.length < 16) {
+            const lpl = lazyPairs.length;
+            _arrSet(lazyPairs, lpl, "content-type");
+            _arrSet(lazyPairs, lpl + 1, "application/json");
+          } else {
+            headers = createHeaders("response");
+            hs = _wmGet(_hdrState, headers);
+            for (let i = 0; i < lazyPairs.length; i += 2) {
+              _arrSet(hs.items, hs.len++, { name: lazyPairs[i], value: lazyPairs[i + 1] });
+            }
+            hdrAppendInternal(hs, "content-type", "application/json");
+            lazyPairs = null;
+          }
+        }
+      }
     } else {
       headers = createHeaders("response");
       hs = _wmGet(_hdrState, headers);
-      if (lazyInfo.keys !== null) hdrFillFromKeys(hs, initHeaders, lazyInfo.keys);
+      if (_liKeys !== null) hdrFillFromKeys(hs, initHeaders, _liKeys);
       else hdrFill(hs, initHeaders);
       if (!hdrHasInternal(hs, "content-type")) {
         hdrAppendInternal(hs, "content-type", "application/json");
@@ -1872,6 +2093,7 @@
       headers,
       headersState: hs,
       defaultCt,
+      lazyPairs,
       bodyObj: { stream: null, source: encoded, disturbed: false, rawHint: encoded, lazyKind: "string", lazyVal: encoded },
     });
     if (headers === null) {
@@ -1879,6 +2101,7 @@
       _fastRes[1] = status;
       _fastRes[2] = defaultCt !== null ? defaultCt : "application/json";
       _fastRes[3] = encoded;
+      _fastRes[4] = lazyPairs === null ? undefined : lazyPairs;
     }
     return r;
   }, 1);
@@ -2150,6 +2373,7 @@
           ? FETCH_REDIRECT_ERROR
           : FETCH_REDIRECT_FOLLOW;
     const srcSt = reqSt.headersState;
+    ensureHdrItems(srcSt);
     const encHdrs = _arrNew();
     let hdrCount = 0;
     let hdrTotal = 0;
@@ -2768,7 +2992,9 @@
     };
     _setFnMeta(waitUntil, "waitUntil", 1);
     const encodeWireHeadersAndCt = (hSt: any, out: any, requireNonEmptyCt: boolean): Uint8Array | undefined => {
-      if (!hSt || hSt.len === 0) return undefined;
+      if (!hSt) return undefined;
+      if (hSt.wireBuf !== undefined) ensureHdrItems(hSt);
+      if (hSt.len === 0) return undefined;
       const items = hSt.items;
       const len = hSt.len;
       if (len === 1 && items[0].name === "content-type") {
@@ -2888,6 +3114,7 @@
       }
       if (hSt.len > prevLen) hSt._ver++;
     };
+    _decodeWireInto = decodeWireHeadersInto;
     const _kBodyUsed = _Symbol("jam.bodyUsed");
     const _kHdrBuf = _Symbol("jam.hdrBuf");
     const _kHdrs = _Symbol("jam.hdrs");
@@ -2901,13 +3128,10 @@
       get(this: any): any {
         let h = this[_kHdrs];
         if (h === undefined) {
-          h = createHeaders("none");
           const buf = this[_kHdrBuf];
-          if (buf !== undefined) {
-            const hSt = _wmGet(_hdrState, h);
-            if (hSt !== undefined) decodeWireHeadersInto(hSt, buf);
-            this[_kHdrBuf] = undefined;
-          }
+          h = new Headers(_tok);
+          _wmSet(_hdrState, h, { items: null, len: 0, guard: "none", _ver: 0, _sortedVer: -1, _sortedCache: null, wireBuf: buf, wireBytes: null });
+          this[_kHdrBuf] = undefined;
           this[_kHdrs] = h;
         }
         return h;
@@ -2978,6 +3202,33 @@
       if (rSt !== undefined) {
         out.status = rSt.status > 0 ? rSt.status : 200;
         if (rSt.headersState === null) {
+          if (rSt.lazyPairs !== null) {
+            const lp = rSt.lazyPairs;
+            let total = 2;
+            const count = lp.length >> 1;
+            for (let i = 0; i < lp.length; i += 2) {
+              total += 4 + lp[i].length + lp[i + 1].length;
+            }
+            if (count > 0 && total <= 16384) {
+              const buf = new _Uint8Array(total);
+              buf[0] = count & 0xff;
+              buf[1] = (count >>> 8) & 0xff;
+              let off = 2;
+              for (let i = 0; i < lp.length; i += 2) {
+                const nm = lp[i];
+                const vl = lp[i + 1];
+                const nl = nm.length;
+                const vlen = vl.length;
+                buf[off++] = nl & 0xff;
+                buf[off++] = (nl >>> 8) & 0xff;
+                buf[off++] = vlen & 0xff;
+                buf[off++] = (vlen >>> 8) & 0xff;
+                for (let j = 0; j < nl; j++) buf[off++] = _strCharCodeAt(nm, j);
+                for (let j = 0; j < vlen; j++) buf[off++] = _strCharCodeAt(vl, j);
+              }
+              out.headersWire = buf;
+            }
+          }
           if (rSt.defaultCt !== null) out.ct = rSt.defaultCt;
         } else {
           const hw = encodeWireHeadersAndCt(rSt.headersState, out, false);

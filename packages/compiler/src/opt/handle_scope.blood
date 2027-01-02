@@ -1,0 +1,605 @@
+namespace jam_compiler
+
+// Sound Loop-Scoped QuickJS `req_handles` Release Pass.
+//
+// Wraps reducible natural loops in non-async, non-generator functions (excluding
+// `__jam_mod_init`) with `SSA_INTR_HANDLE_MARK` at the loop header and
+// `SSA_INTR_HANDLE_RELEASE` before every backedge and non-returning normal exit
+// edge (never on `Ret`, `Throw`, or `Invoke` unwind edges).
+//
+// Soundness conditions verified per loop before wrapping:
+//   (a) Body contains at least one potentially allocating / QJS-tracking op
+//       (pure scalar loops are skipped for zero overhead).
+//   (b) Body contains no `Await`, `MakeAsyncFrame`, `Yield`, `YieldStar`,
+//       `StoreLocal`, `LoadLocal`, `ModuleSet`, or `EvalDynamic`.
+//   (c) Every header block parameter has strictly unboxed scalar type
+//       (`I32`, `F64`, `Bool`, `Undefined`, `Null` with `Proven` + `Unboxed`).
+//   (d) Every value defined inside the loop that is used outside (or passed on
+//       a normal exit edge) has strictly unboxed scalar type.
+//   (e) No instruction inside the loop stores a boxed/refcounted value into a
+//       non-QJS container that can outlive the loop (`ptr` cell, arena field,
+//       arena non-primitive array, or outer-defined `ptr` passed to a call).
+
+@derive(Copy)
+pub struct OptHandleScopeStats {
+    pub loops_checked: u64 = 0u64
+    pub loops_wrapped: u64 = 0u64
+    pub releases_inserted: u64 = 0u64
+    pub skipped_no_alloc: u64 = 0u64
+    pub skipped_phi_type: u64 = 0u64
+    pub skipped_live_out: u64 = 0u64
+    pub skipped_effect: u64 = 0u64
+    pub skipped_non_reducible: u64 = 0u64
+}
+
+pub fn opt_handle_scope_empty_stats() -> OptHandleScopeStats {
+    OptHandleScopeStats {}
+}
+
+priv fn opt_hs_is_unboxed_scalar(tv: SsaTypedVal) -> bool {
+    if tv.prov != .Proven || tv.rc != .Unboxed {
+        return false
+    }
+    match tv.ty {
+        .I32 | .F64 | .Bool | .Undefined | .Null => true,
+        _ => false,
+    }
+}
+
+priv fn opt_hs_is_ptr_tv(tv: SsaTypedVal) -> bool {
+    if tv.prov != .Proven || tv.rc != .Unboxed {
+        return false
+    }
+    match tv.ty {
+        .Shape { .. } | .Array { .. } | .Closure { .. } | .WebObj { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn opt_hs_is_nonprim_arena_array_tv(tv: SsaTypedVal) -> bool {
+    if !opt_hs_is_ptr_tv(tv) {
+        return false
+    }
+    match tv.ty {
+        .Array { elem } => match elem {
+            .Bool | .I32 | .F64 => false,
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+priv fn opt_hs_val_is_scalar(val_tv: Map<u64, SsaTypedVal>, v: u64) -> bool {
+    match val_tv.lookup(v) {
+        .Some(tv) => opt_hs_is_unboxed_scalar(tv),
+        .None => false,
+    }
+}
+
+priv fn opt_hs_is_in_loop(
+    val_def_bb: Map<u64, u64>,
+    body_set: Set<u64>,
+    v: u64,
+) -> bool {
+    if val_def_bb.lookup(v) is .Some(def_bi) {
+        return body_set.contains(def_bi)
+    }
+    false
+}
+
+priv fn opt_hs_is_outer_ptr(
+    val_tv: Map<u64, SsaTypedVal>,
+    val_def_bb: Map<u64, u64>,
+    body_set: Set<u64>,
+    v: u64,
+) -> bool {
+    if val_tv.lookup(v) is .Some(tv) {
+        if !opt_hs_is_ptr_tv(tv) {
+            return false
+        }
+        if val_def_bb.lookup(v) is .Some(def_bi) {
+            return !body_set.contains(def_bi)
+        }
+        return true
+    }
+    false
+}
+
+priv fn opt_hs_inst_may_alloc(inst: SsaInst) -> bool {
+    match inst {
+        .CallDirect { .. }
+        | .CallIndirect { .. }
+        | .Construct { .. }
+        | .NewClass { .. }
+        | .SuperCall { .. }
+        | .IcGet { .. }
+        | .IcSet { .. }
+        | .IcGetElem { .. }
+        | .IcSetElem { .. }
+        | .IcCallMethod { .. }
+        | .DeleteProp { .. }
+        | .NewObject { .. }
+        | .NewAotObject { .. }
+        | .ArrayNew { .. }
+        | .ArraySpread { .. }
+        | .ArrayPush { .. }
+        | .MakeClosure { .. }
+        | .CellNew { .. }
+        | .IterInit { .. }
+        | .IterNext { .. }
+        | .RcDup { .. }
+        | .BoxJsVal { .. } => true,
+        .IntrinsicCall { intrinsic_id, .. } => {
+            intrinsic_id != SSA_INTR_HANDLE_MARK && intrinsic_id != SSA_INTR_HANDLE_RELEASE
+        },
+        .BinOp { tv, .. } | .UnaryOp { tv, .. } => {
+            tv.ty == .Dynamic || tv.ty == .Str
+        },
+        _ => false,
+    }
+}
+
+priv fn opt_hs_add_block(mut f: SsaFunc, label: str) -> u64 {
+    let next_id = 0u64
+    for b in f.blocks {
+        if b.id >= next_id {
+            next_id = b.id + 1u64
+        }
+    }
+    let idx = f.blocks.len()
+    f.blocks.push(SsaBlock { id: next_id, label: label.clone() })
+    idx
+}
+
+priv fn opt_hs_make_release_inst(mut f: SsaFunc, mark_val: u64) -> SsaInst {
+    let dst = ssa_alloc_val(mut f)
+    .IntrinsicCall {
+        dst,
+        intrinsic_id: SSA_INTR_HANDLE_RELEASE,
+        args: [mark_val],
+        tv: SsaTypedVal { ty: .Undefined, prov: .Proven, rc: .Unboxed },
+    }
+}
+
+priv fn opt_hs_split_edge(mut f: SsaFunc, mark_val: u64, target: u64, args: Vec<u64>) -> u64 {
+    let rel_idx = opt_hs_add_block(mut f, "hs.rel")
+    let rel_id = f.blocks[rel_idx].id
+    let rel_inst = opt_hs_make_release_inst(mut f, mark_val)
+    f.blocks[rel_idx].insts.push(rel_inst)
+    f.blocks[rel_idx].term = .Br { target, args: args.clone() }
+    rel_id
+}
+
+priv fn opt_hs_needs_release(cfg: OptCfg, lp: OptCfgLoop, header_id: u64, target: u64) -> bool {
+    if target == header_id {
+        return true
+    }
+    if cfg.bb_idx.lookup(target) is .Some(ti) {
+        return !lp.body_set.contains(ti)
+    }
+    false
+}
+
+priv fn opt_hs_can_wrap_loop(
+    f: SsaFunc,
+    cfg: OptCfg,
+    lp: OptCfgLoop,
+    mut stats: OptHandleScopeStats,
+) -> bool {
+    stats.loops_checked += 1u64
+    if !lp.is_reducible || !lp.has_outside_entry || !cfg.exc_preds[lp.header_idx].is_empty() {
+        stats.skipped_non_reducible += 1u64
+        return false
+    }
+
+    // Condition (c): every header block param must be a strictly unboxed scalar.
+    for p in f.blocks[lp.header_idx].params {
+        if !opt_hs_is_unboxed_scalar(SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc }) {
+            stats.skipped_phi_type += 1u64
+            return false
+        }
+    }
+
+    // Index all value types, defining blocks, and QJS-heap CellNew origins.
+    let val_tv: Map<u64, SsaTypedVal> = Map.new()
+    let val_def_bb: Map<u64, u64> = Map.new()
+    let qjs_cells: Set<u64> = Set.new()
+    for bi in 0..f.blocks.len() {
+        let b = f.blocks[bi]
+        for p in b.params {
+            val_tv.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+            val_def_bb.insert(p.val, bi)
+        }
+        for inst in b.insts {
+            if inst is .CellNew { dst, tier, .. } && tier == .QuickJsHeap {
+                qjs_cells.insert(dst)
+            }
+            if ssa_inst_def(inst) is .Some(d) {
+                val_tv.insert(d, ssa_inst_typed_val(inst))
+                val_def_bb.insert(d, bi)
+            }
+        }
+        if b.term is .Invoke { dst, tv, .. } {
+            val_tv.insert(dst, tv)
+            val_def_bb.insert(dst, bi)
+        }
+    }
+
+    // Conditions (a), (b), (e): scan loop body instructions & terminators.
+    let has_alloc = false
+    for bi in lp.body_idxs {
+        let b = f.blocks[bi]
+        for inst in b.insts {
+            if opt_hs_inst_may_alloc(inst) {
+                has_alloc = true
+            }
+            match inst {
+                .Await { .. }
+                | .MakeAsyncFrame { .. }
+                | .Yield { .. }
+                | .YieldStar { .. }
+                | .StoreLocal { .. }
+                | .LoadLocal { .. }
+                | .ModuleSet { .. }
+                | .EvalDynamic { .. } => {
+                    stats.skipped_effect += 1u64
+                    return false
+                },
+                .CellSet { cell, val } => {
+                    let is_ptr_cell = if val_tv.lookup(cell) is .Some(ctv) {
+                        opt_hs_is_ptr_tv(ctv)
+                    } else {
+                        true
+                    }
+                    let known_qjs = qjs_cells.contains(cell)
+                    if is_ptr_cell || (!known_qjs && !opt_hs_val_is_scalar(val_tv, val)) {
+                        stats.skipped_effect += 1u64
+                        return false
+                    }
+                },
+                .FieldSet { obj, val, .. } => {
+                    if opt_hs_is_outer_ptr(val_tv, val_def_bb, lp.body_set, obj)
+                        && !opt_hs_val_is_scalar(val_tv, val)
+                    {
+                        stats.skipped_effect += 1u64
+                        return false
+                    }
+                },
+                .ArraySet { arr, .. } | .ArrayPush { arr, .. } => {
+                    if !opt_hs_is_in_loop(val_def_bb, lp.body_set, arr) {
+                        if val_tv.lookup(arr) is .Some(atv) && opt_hs_is_nonprim_arena_array_tv(atv) {
+                            stats.skipped_effect += 1u64
+                            return false
+                        }
+                    }
+                },
+                .CallDirect { args, .. } => {
+                    for a in args {
+                        if opt_hs_is_outer_ptr(val_tv, val_def_bb, lp.body_set, a) {
+                            stats.skipped_effect += 1u64
+                            return false
+                        }
+                    }
+                },
+                .IntrinsicCall { intrinsic_id, args, .. } => {
+                    if intrinsic_id == SSA_INTR_ARENA_FIELD_SET {
+                        if args.len() < 2u64
+                            || (!opt_hs_is_in_loop(val_def_bb, lp.body_set, args[0])
+                                && !opt_hs_val_is_scalar(val_tv, args[1]))
+                        {
+                            stats.skipped_effect += 1u64
+                            return false
+                        }
+                    } else if intrinsic_id == SSA_INTR_ARENA_HEADERS_APPEND
+                        || intrinsic_id == SSA_INTR_ARENA_MAP_SET
+                        || intrinsic_id == SSA_INTR_ARENA_SET_ADD
+                        || intrinsic_id == SSA_INTR_ARENA_RESPONSE_COMMIT
+                    {
+                        for a in args {
+                            if opt_hs_is_outer_ptr(val_tv, val_def_bb, lp.body_set, a) {
+                                stats.skipped_effect += 1u64
+                                return false
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        if b.term is .Invoke { args, .. } {
+            has_alloc = true
+            for a in args {
+                if opt_hs_is_outer_ptr(val_tv, val_def_bb, lp.body_set, a) {
+                    stats.skipped_effect += 1u64
+                    return false
+                }
+            }
+        }
+    }
+
+    if !has_alloc {
+        stats.skipped_no_alloc += 1u64
+        return false
+    }
+
+    // Condition (d): every value defined inside the loop that is used in a
+    // reachable block outside (or forwarded on a normal exit edge) must be a
+    // strictly unboxed scalar.
+    for bi in 0..f.blocks.len() {
+        if !cfg.reachable[bi] || lp.body_set.contains(bi) { continue }
+        let b = f.blocks[bi]
+        let uses: Vec<u64> = []
+        for inst in b.insts {
+            ssa_inst_uses(inst, mut uses)
+        }
+        ssa_term_uses(b.term, mut uses)
+        for u in uses {
+            if val_def_bb.lookup(u) is .Some(def_bi) && lp.body_set.contains(def_bi) {
+                if !opt_hs_val_is_scalar(val_tv, u) {
+                    stats.skipped_live_out += 1u64
+                    return false
+                }
+            }
+        }
+    }
+    let header_id = f.blocks[lp.header_idx].id
+    for bi in lp.body_idxs {
+        match f.blocks[bi].term {
+            .Br { target, args } => {
+                if target != header_id && cfg.bb_idx.lookup(target) is .Some(ti) && !lp.body_set.contains(ti) {
+                    for a in args {
+                        if val_def_bb.lookup(a) is .Some(def_bi) && lp.body_set.contains(def_bi) {
+                            if !opt_hs_val_is_scalar(val_tv, a) {
+                                stats.skipped_live_out += 1u64
+                                return false
+                            }
+                        }
+                    }
+                }
+            },
+            .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                if then_bb != header_id && cfg.bb_idx.lookup(then_bb) is .Some(ti) && !lp.body_set.contains(ti) {
+                    for a in then_args {
+                        if val_def_bb.lookup(a) is .Some(def_bi) && lp.body_set.contains(def_bi) {
+                            if !opt_hs_val_is_scalar(val_tv, a) {
+                                stats.skipped_live_out += 1u64
+                                return false
+                            }
+                        }
+                    }
+                }
+                if else_bb != header_id && cfg.bb_idx.lookup(else_bb) is .Some(ti) && !lp.body_set.contains(ti) {
+                    for a in else_args {
+                        if val_def_bb.lookup(a) is .Some(def_bi) && lp.body_set.contains(def_bi) {
+                            if !opt_hs_val_is_scalar(val_tv, a) {
+                                stats.skipped_live_out += 1u64
+                                return false
+                            }
+                        }
+                    }
+                }
+            },
+            .Switch { cases, default_bb, default_args, .. } => {
+                for c in cases {
+                    if c.target != header_id && cfg.bb_idx.lookup(c.target) is .Some(ti) && !lp.body_set.contains(ti) {
+                        for a in c.args {
+                            if val_def_bb.lookup(a) is .Some(def_bi) && lp.body_set.contains(def_bi) {
+                                if !opt_hs_val_is_scalar(val_tv, a) {
+                                    stats.skipped_live_out += 1u64
+                                    return false
+                                }
+                            }
+                        }
+                    }
+                }
+                if default_bb != header_id && cfg.bb_idx.lookup(default_bb) is .Some(ti) && !lp.body_set.contains(ti) {
+                    for a in default_args {
+                        if val_def_bb.lookup(a) is .Some(def_bi) && lp.body_set.contains(def_bi) {
+                            if !opt_hs_val_is_scalar(val_tv, a) {
+                                stats.skipped_live_out += 1u64
+                                return false
+                            }
+                        }
+                    }
+                }
+            },
+            .Invoke { normal_bb, normal_args, .. } => {
+                if normal_bb != header_id && cfg.bb_idx.lookup(normal_bb) is .Some(ti) && !lp.body_set.contains(ti) {
+                    for a in normal_args {
+                        if val_def_bb.lookup(a) is .Some(def_bi) && lp.body_set.contains(def_bi) {
+                            if !opt_hs_val_is_scalar(val_tv, a) {
+                                stats.skipped_live_out += 1u64
+                                return false
+                            }
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    true
+}
+
+priv fn opt_hs_wrap_loop(
+    mut f: SsaFunc,
+    cfg: OptCfg,
+    lp: OptCfgLoop,
+    mut stats: OptHandleScopeStats,
+) {
+    let header_idx = lp.header_idx
+    let header_id = f.blocks[header_idx].id
+    let mark_val = ssa_alloc_val(mut f)
+    let mark_inst: SsaInst = .IntrinsicCall {
+        dst: mark_val,
+        intrinsic_id: SSA_INTR_HANDLE_MARK,
+        args: [],
+        tv: SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed },
+    }
+    let next_hdr_insts: Vec<SsaInst> = [mark_inst]
+    for inst in f.blocks[header_idx].insts {
+        next_hdr_insts.push(inst.clone())
+    }
+    f.blocks[header_idx].insts = move next_hdr_insts
+
+    let body_snap = lp.body_idxs.clone()
+    let rel_count = 0u64
+    for bi in body_snap {
+        let term = f.blocks[bi].term.clone()
+        match term {
+            .Br { target, args } => {
+                if opt_hs_needs_release(cfg, lp, header_id, target) {
+                    let rel_inst = opt_hs_make_release_inst(mut f, mark_val)
+                    f.blocks[bi].insts.push(rel_inst)
+                    rel_count += 1u64
+                }
+                let _ = args
+            },
+            .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+                let t_rel = opt_hs_needs_release(cfg, lp, header_id, then_bb)
+                let e_rel = opt_hs_needs_release(cfg, lp, header_id, else_bb)
+                if t_rel && e_rel {
+                    let rel_inst = opt_hs_make_release_inst(mut f, mark_val)
+                    f.blocks[bi].insts.push(rel_inst)
+                    rel_count += 1u64
+                } else if t_rel {
+                    let rel_id = opt_hs_split_edge(mut f, mark_val, then_bb, then_args)
+                    f.blocks[bi].term = .CondBr {
+                        cond,
+                        then_bb: rel_id,
+                        then_args: [],
+                        else_bb,
+                        else_args,
+                    }
+                    rel_count += 1u64
+                } else if e_rel {
+                    let rel_id = opt_hs_split_edge(mut f, mark_val, else_bb, else_args)
+                    f.blocks[bi].term = .CondBr {
+                        cond,
+                        then_bb,
+                        then_args,
+                        else_bb: rel_id,
+                        else_args: [],
+                    }
+                    rel_count += 1u64
+                }
+            },
+            .Switch { val, cases, default_bb, default_args } => {
+                let all_rel = opt_hs_needs_release(cfg, lp, header_id, default_bb)
+                let any_rel = all_rel
+                for c in cases {
+                    let cr = opt_hs_needs_release(cfg, lp, header_id, c.target)
+                    if !cr { all_rel = false }
+                    if cr { any_rel = true }
+                }
+                if any_rel {
+                    if all_rel {
+                        let rel_inst = opt_hs_make_release_inst(mut f, mark_val)
+                        f.blocks[bi].insts.push(rel_inst)
+                        rel_count += 1u64
+                    } else {
+                        let new_cases: Vec<SsaSwitchCase> = []
+                        for c in cases {
+                            if opt_hs_needs_release(cfg, lp, header_id, c.target) {
+                                let rel_id = opt_hs_split_edge(mut f, mark_val, c.target, c.args)
+                                new_cases.push(SsaSwitchCase { val: c.val, target: rel_id, args: [] })
+                                rel_count += 1u64
+                            } else {
+                                new_cases.push(c.clone())
+                            }
+                        }
+                        let new_def_bb = default_bb
+                        let new_def_args: Vec<u64> = []
+                        if opt_hs_needs_release(cfg, lp, header_id, default_bb) {
+                            new_def_bb = opt_hs_split_edge(mut f, mark_val, default_bb, default_args)
+                            rel_count += 1u64
+                        } else {
+                            new_def_args = default_args
+                        }
+                        f.blocks[bi].term = .Switch {
+                            val,
+                            cases: move new_cases,
+                            default_bb: new_def_bb,
+                            default_args: move new_def_args,
+                        }
+                    }
+                }
+            },
+            .Invoke { dst, fn_id, args, normal_bb, normal_args, unwind_bb, unwind_args, tv } => {
+                // Never emit HANDLE_RELEASE on unwind_bb!
+                if opt_hs_needs_release(cfg, lp, header_id, normal_bb) {
+                    let rel_id = opt_hs_split_edge(mut f, mark_val, normal_bb, normal_args)
+                    f.blocks[bi].term = .Invoke {
+                        dst,
+                        fn_id,
+                        args,
+                        normal_bb: rel_id,
+                        normal_args: [],
+                        unwind_bb,
+                        unwind_args,
+                        tv,
+                    }
+                    rel_count += 1u64
+                }
+            },
+            .Ret { .. } | .Throw { .. } | .Unreachable => {},
+        }
+    }
+
+    stats.loops_wrapped += 1u64
+    stats.releases_inserted += rel_count
+}
+
+priv fn opt_handle_scope_func(f: SsaFunc, mut stats: OptHandleScopeStats) -> (SsaFunc, bool) {
+    if f.is_async || f.is_generator || f.name == "__jam_mod_init" || f.blocks.is_empty() {
+        return (f.clone(), false)
+    }
+    let cur = f.clone()
+    let seen_headers: Set<u64> = Set.new()
+    let changed = false
+    let budget = 64u64
+    while budget > 0u64 {
+        budget -= 1u64
+        let cfg = opt_cfg_build(cur)
+        let loops = opt_cfg_find_natural_loops(cfg)
+        // Pick largest unseen natural loop first so nested loops release strictly LIFO.
+        let pick_idx: Option<u64> = .None
+        let pick_size = 0u64
+        for li in 0..loops.len() {
+            let hid = cur.blocks[loops[li].header_idx].id
+            if seen_headers.contains(hid) { continue }
+            let sz = loops[li].body_set.len()
+            if sz > pick_size {
+                pick_size = sz
+                pick_idx = .Some(li)
+            }
+        }
+        match pick_idx {
+            .None => break,
+            .Some(li) => {
+                let lp = loops[li]
+                let hid = cur.blocks[lp.header_idx].id
+                seen_headers.insert(hid)
+                if opt_hs_can_wrap_loop(cur, cfg, lp, mut stats) {
+                    opt_hs_wrap_loop(mut cur, cfg, lp, mut stats)
+                    changed = true
+                }
+            },
+        }
+    }
+    (move cur, changed)
+}
+
+/// Run sound loop-scoped QuickJS `req_handles` release across all eligible functions.
+pub fn opt_handle_scope_module(m: SsaModule) -> (SsaModule, OptHandleScopeStats) {
+    let stats = opt_handle_scope_empty_stats()
+    let out = m.clone()
+    for fi in 0..out.functions.len() {
+        let (next_f, changed) = opt_handle_scope_func(out.functions[fi], mut stats)
+        if changed {
+            out.functions[fi] = move next_f
+        }
+    }
+    (move out, move stats)
+}

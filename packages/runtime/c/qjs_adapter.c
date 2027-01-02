@@ -304,8 +304,8 @@ static void init_inbound_atoms(JamQjsContext *qctx) {
 }
 static void clear_fast_res(JamQjsContext *qctx) {
     if (!qctx || !qctx->ctx || !JS_IsObject(qctx->fast_res_arr)) return;
-    static const uint32_t kSlots[3] = { 0u, 2u, 3u };
-    for (int i = 0; i < 3; i++)
+    static const uint32_t kSlots[4] = { 0u, 2u, 3u, 4u };
+    for (int i = 0; i < 4; i++)
         if (JS_SetPropertyUint32(qctx->ctx, qctx->fast_res_arr, kSlots[i], JS_UNDEFINED) < 0) clear_exc(qctx->ctx);
 }
 static JSValue norm_exc_undef(JSContext *ctx, JSValue v) {
@@ -1866,6 +1866,61 @@ static void copy_js_ct(JSContext *js_ctx, JamArena *arena, JSValueConst ct_v, co
     } else clear_exc(js_ctx);
 }
 
+static void encode_fast_res_headers(JamRequestCtx *req, JSContext *js_ctx, JSValueConst hdr_arr) {
+    if (!req || !req->arena || !JS_IsObject(hdr_arr)) return;
+    JSValue lv = JS_GetPropertyStr(js_ctx, hdr_arr, "length");
+    int32_t len = 0;
+    if (JS_IsException(lv) || !JS_IsNumber(lv) || JS_ToInt32(js_ctx, &len, lv) < 0) {
+        clear_exc(js_ctx); JS_FreeValue(js_ctx, lv); return;
+    }
+    JS_FreeValue(js_ctx, lv);
+    if (len < 2 || (len & 1) != 0 || len > 16) return;
+    uint32_t count = (uint32_t)(len >> 1);
+    const char *ks[8]; const char *vs[8]; size_t kl[8]; size_t vl[8];
+    uint32_t extracted = 0u;
+    size_t total = 2u;
+    int ok = 1;
+    for (uint32_t i = 0u; i < count; i++) {
+        JSValue kv = JS_GetPropertyUint32(js_ctx, hdr_arr, i * 2u);
+        JSValue vv = JS_GetPropertyUint32(js_ctx, hdr_arr, i * 2u + 1u);
+        if (JS_IsException(kv) || JS_IsException(vv) || !JS_IsString(kv) || !JS_IsString(vv)) {
+            clear_exc(js_ctx); JS_FreeValue(js_ctx, kv); JS_FreeValue(js_ctx, vv); ok = 0; break;
+        }
+        ks[i] = JS_ToCStringLen(js_ctx, &kl[i], kv);
+        vs[i] = JS_ToCStringLen(js_ctx, &vl[i], vv);
+        JS_FreeValue(js_ctx, kv); JS_FreeValue(js_ctx, vv);
+        if (!ks[i] || !vs[i] || kl[i] > 0xFFFFu || vl[i] > 0xFFFFu || total + 4u + kl[i] + vl[i] > 16384u) {
+            if (ks[i]) JS_FreeCString(js_ctx, ks[i]);
+            if (vs[i]) JS_FreeCString(js_ctx, vs[i]);
+            clear_exc(js_ctx); ok = 0; break;
+        }
+        total += 4u + kl[i] + vl[i];
+        extracted++;
+    }
+    if (ok && extracted == count) {
+        uint8_t *hcopy = (uint8_t *)jam_arena_alloc(req->arena, total, 1u);
+        if (hcopy) {
+            hcopy[0] = (uint8_t)(count & 0xFFu);
+            hcopy[1] = (uint8_t)((count >> 8) & 0xFFu);
+            size_t off = 2u;
+            for (uint32_t i = 0u; i < count; i++) {
+                hcopy[off++] = (uint8_t)(kl[i] & 0xFFu);
+                hcopy[off++] = (uint8_t)((kl[i] >> 8) & 0xFFu);
+                hcopy[off++] = (uint8_t)(vl[i] & 0xFFu);
+                hcopy[off++] = (uint8_t)((vl[i] >> 8) & 0xFFu);
+                if (kl[i] > 0u) { memcpy(hcopy + off, ks[i], kl[i]); off += kl[i]; }
+                if (vl[i] > 0u) { memcpy(hcopy + off, vs[i], vl[i]); off += vl[i]; }
+            }
+            req->res_headers_ptr = hcopy;
+            req->res_headers_len = total;
+        }
+    }
+    for (uint32_t i = 0u; i < extracted; i++) {
+        JS_FreeCString(js_ctx, ks[i]);
+        JS_FreeCString(js_ctx, vs[i]);
+    }
+}
+
 static int32_t finalize_qjs_response(JamRequestCtx *req, JSContext *js_ctx, JSValue res, int rejected) {
     if (rejected) { clear_fast_res(req->qjs_ctx); report_qjs_error_value(req, js_ctx, res, "Unhandled Promise rejection", 0); return -6; }
     JamQjsContext *qctx = req->qjs_ctx;
@@ -1877,9 +1932,13 @@ static int32_t finalize_qjs_response(JamRequestCtx *req, JSContext *js_ctx, JSVa
         if (JS_IsException(s0)) clear_exc(js_ctx); JS_FreeValue(js_ctx, s0);
         if (hit) {
             JSValue st_v = JS_GetPropertyUint32(js_ctx, qctx->fast_res_arr, 1u), ct_v = JS_GetPropertyUint32(js_ctx, qctx->fast_res_arr, 2u);
+            JSValue hdr_v = JS_GetPropertyUint32(js_ctx, qctx->fast_res_arr, 4u);
             body_src = JS_GetPropertyUint32(js_ctx, qctx->fast_res_arr, 3u); clear_fast_res(qctx); JS_FreeValue(js_ctx, res);
             if (!JS_IsException(st_v) && JS_IsNumber(st_v)) (void)JS_ToInt32(js_ctx, &status, st_v); else clear_exc(js_ctx);
             copy_js_ct(js_ctx, req->arena, ct_v, &ct_ptr, &ct_len); JS_FreeValue(js_ctx, st_v); JS_FreeValue(js_ctx, ct_v);
+            if (!JS_IsException(hdr_v) && JS_IsObject(hdr_v)) encode_fast_res_headers(req, js_ctx, hdr_v);
+            else clear_exc(js_ctx);
+            JS_FreeValue(js_ctx, hdr_v);
             if (JS_IsException(body_src)) { capture_qjs_exception(req, js_ctx); return -6; }
             goto extract_body_bytes;
         }
@@ -2903,6 +2962,21 @@ uint64_t jam_qjs_bridge_aot_rt_op(JamRequestCtx *req, uint32_t op, uint64_t a0, 
         return a1;
     }
     if (op == 20u) { JS_FreeValue(c, q->entry_obj); q->entry_obj = JS_DupValue(c, lookup_jsval(q, a0)); return a0; }
+    if (op == 36u) {
+        return q->req_handle_count > (size_t)UINT32_MAX ? 0xFFFFFFFFULL : (uint64_t)q->req_handle_count;
+    }
+    if (op == 37u) {
+        if (!req->has_exception && a0 != 0xFFFFFFFFULL) {
+            size_t mark = (size_t)a0;
+            while (q->req_handle_count > mark) {
+                JSValue owned = q->req_handles[--q->req_handle_count] & ~1ULL;
+                q->req_handles[q->req_handle_count] = JS_UNDEFINED;
+                if (q->req_handle_active > 0u) q->req_handle_active--;
+                JS_FreeValue(c, owned);
+            }
+        }
+        return (uint64_t)JS_UNDEFINED;
+    }
     if (argc && (!argv || argc > 65535u)) return JAM_DEOPT_SENTINEL;
     JSValue sa[8], *hp = NULL; JSValueConst *ja = aot_san_argv(argc, argv, sa, &hp); if (argc && !ja) return JAM_DEOPT_SENTINEL;
     uint64_t out = (op == 29u)
