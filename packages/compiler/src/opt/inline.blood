@@ -1725,6 +1725,879 @@ priv fn opt_inline_can_devirt(
     .Some((move out_args, move out_narrows))
 }
 
+priv fn opt_inline_can_devirt_allow_hint_ret(
+    m: SsaModule,
+    caller_fn: SsaFunc,
+    call_bi: u64,
+    call_ii: u64,
+    fn_to_idx: Map<u64, u64>,
+    caller_tv: Map<u64, SsaTypedVal>,
+    target_fn_id: u64,
+    this_val: u64,
+    args: Vec<u64>,
+    call_tv: SsaTypedVal,
+) -> Option<(Vec<u64>, Vec<Option<SsaTypedVal>>, Option<SsaTypedVal>)> {
+    let tfi = fn_to_idx.lookup(target_fn_id) ?? { return .None }
+    let target = m.functions[tfi]
+    if target.id != target_fn_id { return .None }
+    let ret_tv = SsaTypedVal { ty: target.ret_ty, prov: target.ret_prov, rc: target.ret_rc }
+    if opt_inline_tv_compat(m.type_table, ret_tv, call_tv) {
+        let (out_args, out_narrows) = opt_inline_can_devirt(m, caller_fn, call_bi, call_ii, fn_to_idx, caller_tv, target_fn_id, this_val, args, call_tv) ?? { return .None }
+        return .Some((move out_args, move out_narrows, .None))
+    }
+    if opt_inline_can_hint_narrow(ret_tv, call_tv) {
+        let (out_args, out_narrows) = opt_inline_can_devirt(m, caller_fn, call_bi, call_ii, fn_to_idx, caller_tv, target_fn_id, this_val, args, ret_tv) ?? { return .None }
+        return .Some((move out_args, move out_narrows, .Some(ret_tv)))
+    }
+    .None
+}
+
+// ---- Closed-world `intr.new_class` prototype method devirtualization ----
+
+priv struct OptInlineClosedClass {
+    cls_orig: u64
+    init_fn_id: u64
+    ctor_fn_id: u64
+    proto_vals: Set<u64>
+    methods: Map<str, u64>       // method_name -> target fn_id
+    method_fn_ids: Set<u64>
+    method_cls_vals: Set<u64>    // MakeClosure dsts in init_fn bb0
+    method_ic_sets: Set<u64>     // ii in init_fn bb0
+    extra_this_fns: Set<u64>     // getter/setter fns attached to proto
+}
+
+priv fn opt_inline_reserved_method_name(nm: str) -> bool {
+    nm == "constructor" || nm == "__proto__" || nm == "prototype" || nm == "toString" || nm == "valueOf"
+}
+
+priv fn opt_inline_is_undef_const(f: SsaFunc, v: u64) -> bool {
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .ConstUndef { dst } && dst == v { return true }
+        }
+    }
+    false
+}
+
+priv fn opt_inline_is_prim_const(f: SsaFunc, v: u64) -> bool {
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .ConstUndef { dst } | .ConstNull { dst } | .ConstBool { dst, .. }
+                | .ConstI32 { dst, .. } | .ConstF64 { dst, .. } | .ConstStr { dst, .. } if dst == v => return true,
+                _ => {},
+            }
+        }
+    }
+    false
+}
+
+priv fn opt_inline_ctor_returns_safe(f: SsaFunc) -> bool {
+    if f.is_exported || f.is_async || f.is_generator || f.has_new_target || !f.has_this {
+        return false
+    }
+    if f.capture_count > 0u64 || f.blocks.is_empty() || opt_inline_has_special_entry_abi(f) {
+        return false
+    }
+    if f.blocks[0].params.len() != f.param_count || f.blocks[0].params.is_empty() {
+        return false
+    }
+    let this_aliases: Set<u64> = Set.new()
+    this_aliases.insert(f.blocks[0].params[0].val)
+    let changed = true
+    let iter: u64 = 0u64
+    while changed && iter < 8u64 {
+        changed = false
+        iter += 1u64
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .Narrow { dst, src, .. } | .RcDup { dst, src } | .BoxJsVal { dst, src }
+                        if this_aliases.contains(src) && !this_aliases.contains(dst) => {
+                        this_aliases.insert(dst)
+                        changed = true
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    let (reach, _) = ssa_fn_reachable_blocks(f)
+    for bi in 0u64..f.blocks.len() {
+        if !reach[bi] { continue }
+        if f.blocks[bi].term is .Ret { val } {
+            if val is .Some(rv) {
+                if !this_aliases.contains(rv) && !opt_inline_is_prim_const(f, rv) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn opt_inline_is_method_fn_valid(f: SsaFunc) -> bool {
+    !f.is_exported && f.has_this && !f.is_async && !f.is_generator && !f.has_new_target
+        && f.capture_count == 0u64 && !f.blocks.is_empty() && !opt_inline_has_special_entry_abi(f)
+        && f.blocks[0].params.len() == f.param_count && !f.blocks[0].params.is_empty()
+}
+
+priv fn opt_inline_collect_inst_val_set(
+    m: SsaModule,
+    f: SsaFunc,
+    cc: OptInlineClosedClass,
+    fn_val_orig: Map<u64, u64>,
+    is_this_fn: bool,
+) -> (Set<u64>, bool) {
+    let insts_set: Set<u64> = Set.new()
+    let bad_slots: Set<u64> = Set.new()
+    let good_slots: Set<u64> = Set.new()
+    let bb_idx: Map<u64, u64> = Map.new()
+    for bi in 0u64..f.blocks.len() {
+        bb_idx.insert(f.blocks[bi].id, bi)
+    }
+    if is_this_fn && !f.blocks.is_empty() && !f.blocks[0].params.is_empty() {
+        insts_set.insert(f.blocks[0].params[0].val)
+    }
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .Construct { dst, ctor, .. } {
+                if fn_val_orig.lookup(ctor) is .Some(orig) && orig == cc.cls_orig {
+                    insts_set.insert(dst)
+                }
+            }
+        }
+    }
+    if insts_set.is_empty() { return (move insts_set, true) }
+
+    // Seed param slots initialized only from `this` are safe; mark any slot storing a non-instance as bad.
+    let changed = true
+    let iter: u64 = 0u64
+    while changed && iter < 8u64 {
+        changed = false
+        iter += 1u64
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .Narrow { dst, src, .. } | .RcDup { dst, src } | .BoxJsVal { dst, src }
+                        if insts_set.contains(src) && !insts_set.contains(dst) => {
+                        insts_set.insert(dst)
+                        changed = true
+                    },
+                    .StoreLocal { slot, src } => {
+                        if insts_set.contains(src) {
+                            if !bad_slots.contains(slot) && !good_slots.contains(slot) {
+                                good_slots.insert(slot)
+                                changed = true
+                            }
+                        } else if !bad_slots.contains(slot) {
+                            bad_slots.insert(slot)
+                            let _ = good_slots.remove(slot)
+                            changed = true
+                        }
+                    },
+                    .LoadLocal { dst, slot, .. } => {
+                        if good_slots.contains(slot) && !bad_slots.contains(slot) && !insts_set.contains(dst) {
+                            insts_set.insert(dst)
+                            changed = true
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        // Block-param propagation: a block param is an instance only if EVERY incoming edge passes an instance.
+        for tbi in 1u64..f.blocks.len() {
+            let tid = f.blocks[tbi].id
+            for pi in 0u64..f.blocks[tbi].params.len() {
+                let pv = f.blocks[tbi].params[pi].val
+                if insts_set.contains(pv) { continue }
+                let saw_edge = false
+                let all_inst = true
+                for sbi in 0u64..f.blocks.len() {
+                    match f.blocks[sbi].term {
+                        .Br { target, args } if target == tid => {
+                            saw_edge = true
+                            if pi >= args.len() || !insts_set.contains(args[pi]) { all_inst = false; break }
+                        },
+                        .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                            if then_bb == tid {
+                                saw_edge = true
+                                if pi >= then_args.len() || !insts_set.contains(then_args[pi]) { all_inst = false; break }
+                            }
+                            if else_bb == tid {
+                                saw_edge = true
+                                if pi >= else_args.len() || !insts_set.contains(else_args[pi]) { all_inst = false; break }
+                            }
+                        },
+                        .Switch { cases, default_bb, default_args, .. } => {
+                            for sc in cases {
+                                if sc.target == tid {
+                                    saw_edge = true
+                                    if pi >= sc.args.len() || !insts_set.contains(sc.args[pi]) { all_inst = false; break }
+                                }
+                            }
+                            if default_bb == tid {
+                                saw_edge = true
+                                if pi >= default_args.len() || !insts_set.contains(default_args[pi]) { all_inst = false; break }
+                            }
+                            if !all_inst { break }
+                        },
+                        .Invoke { normal_bb, unwind_bb, .. } if normal_bb == tid || unwind_bb == tid => {
+                            all_inst = false; break
+                        },
+                        _ => {},
+                    }
+                }
+                if saw_edge && all_inst {
+                    insts_set.insert(pv)
+                    changed = true
+                }
+            }
+        }
+    }
+    let _ = m
+    // Fail-closed post-check: no slot treated as instance-only may receive a non-instance.
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .StoreLocal { slot, src } {
+                if good_slots.contains(slot) && !insts_set.contains(src) {
+                    return (Set.new(), false)
+                }
+            }
+        }
+    }
+    (move insts_set, !changed)
+}
+
+priv fn opt_inline_devirt_closed_classes(
+    mut m: SsaModule,
+    imm_cells: OptInlineImmCells,
+    mut stats: OptInlineStats,
+) {
+    if imm_cells.init_set.is_empty() { return }
+    for f in m.functions {
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .EvalDynamic { .. } { return }
+            }
+        }
+    }
+    let fn_to_idx = opt_inline_build_fn_map(m)
+    let cands: Vec<OptInlineClosedClass> = []
+    let used_cls_origs: Set<u64> = Set.new()
+    let init_fn_val_origs: Map<u64, Map<u64, u64>> = Map.new()
+
+    // 1. Discover candidate closed base classes created in init_fn bb0 via `intr.new_class(ctor_cl, undef)`.
+    for ifid in imm_cells.init_set.items_view() {
+        let ifi = match fn_to_idx.lookup(ifid) {
+            .Some(idx) => idx,
+            .None => continue,
+        }
+        let inf = m.functions[ifi]
+        if inf.blocks.is_empty() { continue }
+        let bb0 = inf.blocks[0]
+
+        let seed: Map<u64, u64> = Map.new()
+        let bb0_closures: Map<u64, (u64, Vec<u64>)> = Map.new()
+        for ii in 0u64..bb0.insts.len() {
+            match bb0.insts[ii] {
+                .CellNew { dst, .. } => {
+                    let orig = (ifid << 32u64) | (dst & 0xFFFFFFFFu64)
+                    if imm_cells.live_imm_cells.contains(orig) {
+                        seed.insert(dst, orig)
+                    }
+                },
+                .MakeClosure { dst, fn_id, captures, .. } => {
+                    bb0_closures.insert(dst, (fn_id, captures.clone()))
+                },
+                _ => {},
+            }
+        }
+        if seed.is_empty() { continue }
+        let dummy_poison: Set<u64> = Set.new()
+        let (val_orig, ok) = opt_inline_propagate_cell_origins(inf, seed, mut dummy_poison)
+        if !ok { return }
+        init_fn_val_origs.insert(ifid, val_orig.clone())
+
+        // Map each `intr.new_class(ctor_cl, undef)` result in bb0 to its single immutable cell origin.
+        for ii in 0u64..bb0.insts.len() {
+            let (cls_val, ctor_cl, sup_v) = match bb0.insts[ii] {
+                .IntrinsicCall { dst, intrinsic_id: 0x1000Du32, args, .. } if args.len() == 2u64 => {
+                    (dst, args[0], args[1])
+                },
+                _ => continue,
+            }
+            if !opt_inline_is_undef_const(inf, sup_v) { continue }
+            let (ctor_fn_id, ctor_caps) = match bb0_closures.lookup(ctor_cl) {
+                .Some(p) => p,
+                .None => continue,
+            }
+            if !ctor_caps.is_empty() { continue }
+            let cfi = match fn_to_idx.lookup(ctor_fn_id) {
+                .Some(idx) => idx,
+                .None => continue,
+            }
+            if !opt_inline_ctor_returns_safe(m.functions[cfi]) { continue }
+
+            // Expand aliases of `cls_val` inside `bb0` (Narrow/RcDup/BoxJsVal).
+            let cls_aliases: Set<u64> = Set.new()
+            cls_aliases.insert(cls_val)
+            let ch = true
+            while ch {
+                ch = false
+                for inst in bb0.insts {
+                    match inst {
+                        .Narrow { dst, src, .. } | .RcDup { dst, src } | .BoxJsVal { dst, src }
+                            if cls_aliases.contains(src) && !cls_aliases.contains(dst) => {
+                            cls_aliases.insert(dst)
+                            ch = true
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            // Find the single `CellSet` storing `cls_alias` into a `live_imm_cells` cell.
+            let found_orig: Option<u64> = .None
+            let cls_ok = true
+            let proto_vals: Set<u64> = Set.new()
+            for bi in 0u64..inf.blocks.len() {
+                for jj in 0u64..inf.blocks[bi].insts.len() {
+                    let inst = inf.blocks[bi].insts[jj]
+                    match inst {
+                        .CellSet { cell, val } if cls_aliases.contains(val) => {
+                            if bi != 0u64 { cls_ok = false; break }
+                            match val_orig.lookup(cell) {
+                                .Some(co) if imm_cells.live_imm_cells.contains(co) && !used_cls_origs.contains(co) => {
+                                    if found_orig.is_some() { cls_ok = false; break }
+                                    found_orig = .Some(co)
+                                },
+                                _ => { cls_ok = false; break },
+                            }
+                        },
+                        .IcGet { dst, obj, name_id, .. } if cls_aliases.contains(obj) => {
+                            if bi == 0u64 && name_id < m.strings.len() && m.strings[name_id] == "prototype" {
+                                proto_vals.insert(dst)
+                            } else {
+                                cls_ok = false; break
+                            }
+                        },
+                        .Construct { ctor, .. } if cls_aliases.contains(ctor) => {},
+                        .Narrow { dst, src, .. } | .RcDup { dst, src } | .BoxJsVal { dst, src } if cls_aliases.contains(src) => {
+                            if bi != 0u64 || !cls_aliases.contains(dst) { cls_ok = false; break }
+                        },
+                        .RcFree { src } if cls_aliases.contains(src) => {},
+                        _ => {
+                            let uses: Vec<u64> = []
+                            ssa_inst_uses(inst, mut uses)
+                            for u in uses {
+                                if cls_aliases.contains(u) { cls_ok = false; break }
+                            }
+                        },
+                    }
+                    if !cls_ok { break }
+                }
+                if !cls_ok { break }
+                let tuses: Vec<u64> = []
+                ssa_term_uses(inf.blocks[bi].term, mut tuses)
+                for u in tuses {
+                    if cls_aliases.contains(u) { cls_ok = false; break }
+                }
+                if !cls_ok { break }
+            }
+            let cls_orig = match found_orig {
+                .Some(co) if cls_ok && !proto_vals.is_empty() => co,
+                _ => continue,
+            }
+
+            // Expand `proto_vals` through Narrow/RcDup/BoxJsVal in bb0.
+            ch = true
+            while ch {
+                ch = false
+                for inst in bb0.insts {
+                    match inst {
+                        .Narrow { dst, src, .. } | .RcDup { dst, src } | .BoxJsVal { dst, src }
+                            if proto_vals.contains(src) && !proto_vals.contains(dst) => {
+                            proto_vals.insert(dst)
+                            ch = true
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            // Validate every use of `proto_vals` in `inf` is either `IcSet proto."m" = 0-cap closure`
+            // or a known non-escaping `Object.defineProperty(proto, const_str, desc)` descriptor attach.
+            let methods: Map<str, u64> = Map.new()
+            let method_fn_ids: Set<u64> = Set.new()
+            let method_cls_vals: Set<u64> = Set.new()
+            let method_ic_sets: Set<u64> = Set.new()
+            let extra_this_fns: Set<u64> = Set.new()
+            let dup_names: Set<str> = Set.new()
+            let proto_ok = true
+            for bi in 0u64..inf.blocks.len() {
+                for jj in 0u64..inf.blocks[bi].insts.len() {
+                    let inst = inf.blocks[bi].insts[jj]
+                    match inst {
+                        .IcSet { obj, name_id, val, .. } if proto_vals.contains(obj) => {
+                            if bi != 0u64 || name_id >= m.strings.len() { proto_ok = false; break }
+                            let mname = m.strings[name_id]
+                            if opt_inline_reserved_method_name(mname) { proto_ok = false; break }
+                            if methods.lookup(mname).is_some() || dup_names.contains(mname) {
+                                let _ = methods.remove(mname)
+                                dup_names.insert(mname.clone())
+                                continue
+                            }
+                            if bb0_closures.lookup(val) is .Some((mfn_id, mcaps)) {
+                                if mcaps.is_empty() {
+                                    if fn_to_idx.lookup(mfn_id) is .Some(mfi) {
+                                        if opt_inline_is_method_fn_valid(m.functions[mfi]) {
+                                            methods.insert(mname.clone(), mfn_id)
+                                            method_fn_ids.insert(mfn_id)
+                                            method_cls_vals.insert(val)
+                                            method_ic_sets.insert(jj)
+                                            continue
+                                        }
+                                    }
+                                }
+                            }
+                            proto_ok = false
+                            break
+                        },
+                        .IcCallMethod { name_id, args, .. } if bi == 0u64 && args.len() == 3u64 && proto_vals.contains(args[0]) => {
+                            if name_id < m.strings.len() && m.strings[name_id] == "defineProperty" {
+                                // Only allow fresh local descriptor `{ get/set: 0-cap closure, enumerable/configurable: bool }`.
+                                let desc_v = args[2]
+                                let desc_fresh = false
+                                let desc_ok = true
+                                let desc_set_count: u64 = 0u64
+                                for dbi in 0u64..inf.blocks.len() {
+                                    for djj in 0u64..inf.blocks[dbi].insts.len() {
+                                        let dinst = inf.blocks[dbi].insts[djj]
+                                        if dinst is .NewObject { dst } && dst == desc_v {
+                                            if dbi == 0u64 { desc_fresh = true } else { desc_ok = false; break }
+                                        } else if dinst is .NewAotObject { dst, .. } && dst == desc_v {
+                                            if dbi == 0u64 { desc_fresh = true } else { desc_ok = false; break }
+                                        } else if dinst is .IcSet { obj: dobj, name_id: dnid, val: dval, .. } && dobj == desc_v {
+                                            if dbi != 0u64 || dnid >= m.strings.len() { desc_ok = false; break }
+                                            desc_set_count += 1u64
+                                            let dk = m.strings[dnid]
+                                            if dk == "get" || dk == "set" {
+                                                if bb0_closures.lookup(dval) is .Some((gfn_id, gcaps)) && gcaps.is_empty() {
+                                                    if fn_to_idx.lookup(gfn_id) is .Some(gfi) && opt_inline_is_method_fn_valid(m.functions[gfi]) {
+                                                        extra_this_fns.insert(gfn_id)
+                                                    } else {
+                                                        desc_ok = false; break
+                                                    }
+                                                } else {
+                                                    desc_ok = false; break
+                                                }
+                                            } else if dk != "enumerable" && dk != "configurable" && dk != "writable" {
+                                                desc_ok = false; break
+                                            }
+                                        } else if dbi == bi && djj == jj {
+                                            // This defineProperty call itself.
+                                        } else {
+                                            let duses: Vec<u64> = []
+                                            ssa_inst_uses(dinst, mut duses)
+                                            for du in duses {
+                                                if du == desc_v { desc_ok = false; break }
+                                            }
+                                        }
+                                        if !desc_ok { break }
+                                    }
+                                    if !desc_ok { break }
+                                    let dtuses: Vec<u64> = []
+                                    ssa_term_uses(inf.blocks[dbi].term, mut dtuses)
+                                    for du in dtuses {
+                                        if du == desc_v { desc_ok = false; break }
+                                    }
+                                    if !desc_ok { break }
+                                }
+                                if !desc_fresh || !desc_ok || desc_set_count == 0u64 { proto_ok = false; break }
+                            } else {
+                                proto_ok = false; break
+                            }
+                        },
+                        .Narrow { dst, src, .. } | .RcDup { dst, src } | .BoxJsVal { dst, src } if proto_vals.contains(src) => {
+                            if bi != 0u64 || !proto_vals.contains(dst) { proto_ok = false; break }
+                        },
+                        .RcFree { src } if proto_vals.contains(src) => {},
+                        _ => {
+                            let uses: Vec<u64> = []
+                            ssa_inst_uses(inst, mut uses)
+                            for u in uses {
+                                if proto_vals.contains(u) { proto_ok = false; break }
+                            }
+                        },
+                    }
+                    if !proto_ok { break }
+                }
+                if !proto_ok { break }
+                let tuses: Vec<u64> = []
+                ssa_term_uses(inf.blocks[bi].term, mut tuses)
+                for u in tuses {
+                    if proto_vals.contains(u) { proto_ok = false; break }
+                }
+                if !proto_ok { break }
+            }
+            if !proto_ok || methods.is_empty() { continue }
+
+            used_cls_origs.insert(cls_orig)
+            cands.push(OptInlineClosedClass {
+                cls_orig,
+                init_fn_id: ifid,
+                ctor_fn_id,
+                proto_vals: move proto_vals,
+                methods: move methods,
+                method_fn_ids: move method_fn_ids,
+                method_cls_vals: move method_cls_vals,
+                method_ic_sets: move method_ic_sets,
+                extra_this_fns: move extra_this_fns,
+            })
+        }
+    }
+    if cands.is_empty() { return }
+
+    // 2. Collect per-function cell-origin maps (mapping `CellGet` of `cls_orig` via `imm_cells.cap_slot_orig`).
+    let fn_val_origs: Map<u64, Map<u64, u64>> = Map.new()
+    for f in m.functions {
+        if init_fn_val_origs.lookup(f.id) is .Some(im) {
+            fn_val_origs.insert(f.id, im.clone())
+            continue
+        }
+        if f.blocks.is_empty() || f.capture_count == 0u64 { continue }
+        let cap_seed: Map<u64, u64> = Map.new()
+        let cap_start = if f.param_count >= f.capture_count { f.param_count - f.capture_count } else { 0u64 }
+        for k in 0u64..f.capture_count {
+            let pidx = cap_start + k
+            if pidx >= f.blocks[0].params.len() { break }
+            if imm_cells.cap_slot_orig.lookup((f.id << 32u64) | pidx) is .Some(orig) {
+                if used_cls_origs.contains(orig) {
+                    cap_seed.insert(f.blocks[0].params[pidx].val, orig)
+                }
+            }
+        }
+        if cap_seed.is_empty() { continue }
+        let dummy_p: Set<u64> = Set.new()
+        let (vorig, ok) = opt_inline_propagate_cell_origins(f, cap_seed, mut dummy_p)
+        if !ok { return }
+        // Record `CellGet` destinations of any `used_cls_origs` cell as having that class origin.
+        let cls_vals: Map<u64, u64> = Map.new()
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .CellGet { dst, cell, .. } {
+                    if vorig.lookup(cell) is .Some(orig) && used_cls_origs.contains(orig) {
+                        cls_vals.insert(dst, orig)
+                    }
+                }
+            }
+        }
+        let changed = true
+        let iter: u64 = 0u64
+        while changed && iter < 8u64 {
+            changed = false
+            iter += 1u64
+            for b in f.blocks {
+                for inst in b.insts {
+                    match inst {
+                        .Narrow { dst, src, .. } | .RcDup { dst, src } | .BoxJsVal { dst, src } => {
+                            if cls_vals.lookup(src) is .Some(co) && cls_vals.lookup(dst).is_none() {
+                                cls_vals.insert(dst, co)
+                                changed = true
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+        fn_val_origs.insert(f.id, move cls_vals)
+    }
+
+    // 3. Validate each candidate class and devirtualize proven `IcCallMethod` sites.
+    for cc in cands {
+        // Verify ctor & every method fn_id appears in ONLY its single init MakeClosure site.
+        let fn_ref_counts: Map<u64, u64> = Map.new()
+        let cls_clean = true
+        for f in m.functions {
+            let fvorig = fn_val_origs.lookup(f.id) ?? Map.new()
+            for bi in 0u64..f.blocks.len() {
+                for ii in 0u64..f.blocks[bi].insts.len() {
+                    let inst = f.blocks[bi].insts[ii]
+                    match inst {
+                        .MakeClosure { fn_id, .. } | .MakeAsyncFrame { fn_id, .. } => {
+                            if fn_id == cc.ctor_fn_id || cc.method_fn_ids.contains(fn_id) || cc.extra_this_fns.contains(fn_id) {
+                                let cnt = (fn_ref_counts.lookup(fn_id) ?? 0u64) + 1u64
+                                fn_ref_counts.insert(fn_id, cnt)
+                                if f.id != cc.init_fn_id || bi != 0u64 || cnt > 1u64 {
+                                    cls_clean = false; break
+                                }
+                            }
+                        },
+                        .CallDirect { fn_id, .. } | .NewClass { ctor_fn_id: fn_id, .. } => {
+                            if fn_id == cc.ctor_fn_id || cc.method_fn_ids.contains(fn_id) || cc.extra_this_fns.contains(fn_id) {
+                                cls_clean = false; break
+                            }
+                        },
+                        .IntrinsicCall { intrinsic_id: 0x1000Du32, args, .. } if args.len() == 2u64 => {
+                            // Disqualify if `cc.cls_orig` is ever used as a superclass.
+                            if fvorig.lookup(args[1]) is .Some(o) && o == cc.cls_orig {
+                                cls_clean = false; break
+                            }
+                        },
+                        _ => {},
+                    }
+                    // Verify `cls_orig` `CellGet` values never escape outside `Construct` (in non-init functions).
+                    if f.id != cc.init_fn_id && !fvorig.is_empty() {
+                        match inst {
+                            .Construct { args, .. } => {
+                                for a in args {
+                                    if fvorig.lookup(a) is .Some(o) && o == cc.cls_orig {
+                                        cls_clean = false; break
+                                    }
+                                }
+                            },
+                            .CellGet { .. } | .Narrow { .. } | .RcDup { .. } | .BoxJsVal { .. } | .RcFree { .. } => {},
+                            _ => {
+                                let uses: Vec<u64> = []
+                                ssa_inst_uses(inst, mut uses)
+                                for u in uses {
+                                    if fvorig.lookup(u) is .Some(o) && o == cc.cls_orig {
+                                        cls_clean = false; break
+                                    }
+                                }
+                            },
+                        }
+                    }
+                    if !cls_clean { break }
+                }
+                if !cls_clean { break }
+                if f.blocks[bi].term is .Invoke { fn_id, .. } {
+                    if fn_id == cc.ctor_fn_id || cc.method_fn_ids.contains(fn_id) || cc.extra_this_fns.contains(fn_id) {
+                        cls_clean = false; break
+                    }
+                }
+                if f.id != cc.init_fn_id && !fvorig.is_empty() {
+                    let tuses: Vec<u64> = []
+                    ssa_term_uses(f.blocks[bi].term, mut tuses)
+                    for u in tuses {
+                        if fvorig.lookup(u) is .Some(o) && o == cc.cls_orig {
+                            cls_clean = false; break
+                        }
+                    }
+                }
+                if !cls_clean { break }
+            }
+            if !cls_clean { break }
+        }
+        if !cls_clean { continue }
+        for mfid in cc.method_fn_ids.items_view() {
+            if (fn_ref_counts.lookup(mfid) ?? 0u64) != 1u64 { cls_clean = false; break }
+        }
+        if !cls_clean { continue }
+
+        // Verify all `method_cls_vals` in init_fn bb0 are ONLY used in their single `IcSet` on proto.
+        if fn_to_idx.lookup(cc.init_fn_id) is .Some(ifi) {
+            let inf = m.functions[ifi]
+            for bi in 0u64..inf.blocks.len() {
+                for jj in 0u64..inf.blocks[bi].insts.len() {
+                    let inst = inf.blocks[bi].insts[jj]
+                    if bi == 0u64 && cc.method_ic_sets.contains(jj) { continue }
+                    let uses: Vec<u64> = []
+                    ssa_inst_uses(inst, mut uses)
+                    for u in uses {
+                        if cc.method_cls_vals.contains(u) {
+                            cls_clean = false; break
+                        }
+                    }
+                    if !cls_clean { break }
+                }
+                if !cls_clean { break }
+            }
+        }
+        if !cls_clean { continue }
+
+        // Collect all instances across all functions and verify strict non-escape & non-shadowing.
+        let rewrite_sites: Vec<(u64, u64, u64, u64)> = [] // (fi, bi, ii, target_fn_id)
+        for fi in 0u64..m.functions.len() {
+            let f = m.functions[fi]
+            let is_this_fn = f.id == cc.ctor_fn_id
+                || cc.method_fn_ids.contains(f.id)
+                || cc.extra_this_fns.contains(f.id)
+            let fvorig = if f.id == cc.init_fn_id { Map.new() } else { fn_val_origs.lookup(f.id) ?? Map.new() }
+            let (insts_set, ok_set) = opt_inline_collect_inst_val_set(m, f, cc, fvorig, is_this_fn)
+            if !ok_set { cls_clean = false; break }
+            if insts_set.is_empty() { continue }
+
+            for bi in 0u64..f.blocks.len() {
+                for ii in 0u64..f.blocks[bi].insts.len() {
+                    let inst = f.blocks[bi].insts[ii]
+                    match inst {
+                        .IcGet { obj, name_id, .. } if insts_set.contains(obj) => {
+                            if name_id >= m.strings.len() || cc.methods.lookup(m.strings[name_id]).is_some() {
+                                cls_clean = false; break
+                            }
+                        },
+                        .IcSet { obj, name_id, val, .. } => {
+                            if insts_set.contains(val) { cls_clean = false; break }
+                            if insts_set.contains(obj) {
+                                if name_id >= m.strings.len() || cc.methods.lookup(m.strings[name_id]).is_some() {
+                                    cls_clean = false; break
+                                }
+                            }
+                        },
+                        .FieldGet { obj, shape_id, field_idx, .. } if insts_set.contains(obj) => {
+                            if shape_id < m.shapes.len() && field_idx.to_u64() < m.shapes[shape_id].fields.len() {
+                                let nid = m.shapes[shape_id].fields[field_idx.to_u64()].name_id
+                                if nid < m.strings.len() && cc.methods.lookup(m.strings[nid]).is_some() {
+                                    cls_clean = false; break
+                                }
+                            }
+                        },
+                        .FieldSet { obj, shape_id, field_idx, val } => {
+                            if insts_set.contains(val) { cls_clean = false; break }
+                            if insts_set.contains(obj) && shape_id < m.shapes.len() && field_idx.to_u64() < m.shapes[shape_id].fields.len() {
+                                let nid = m.shapes[shape_id].fields[field_idx.to_u64()].name_id
+                                if nid < m.strings.len() && cc.methods.lookup(m.strings[nid]).is_some() {
+                                    cls_clean = false; break
+                                }
+                            }
+                        },
+                        .IcCallMethod { recv, name_id, args, .. } => {
+                            for a in args {
+                                if insts_set.contains(a) { cls_clean = false; break }
+                            }
+                            if !cls_clean { break }
+                            if insts_set.contains(recv) {
+                                if name_id < m.strings.len() {
+                                    if cc.methods.lookup(m.strings[name_id]) is .Some(tid) {
+                                        rewrite_sites.push((fi, bi, ii, tid))
+                                    } else {
+                                        cls_clean = false; break
+                                    }
+                                } else {
+                                    cls_clean = false; break
+                                }
+                            }
+                        },
+                        .Narrow { src, .. } | .RcDup { src, .. } | .BoxJsVal { src, .. }
+                        | .RcFree { src } | .StoreLocal { src, .. } | .TypeGuard { src, .. } if insts_set.contains(src) => {},
+                        .Construct { .. } | .LoadLocal { .. } => {},
+                        _ => {
+                            let uses: Vec<u64> = []
+                            ssa_inst_uses(inst, mut uses)
+                            for u in uses {
+                                if insts_set.contains(u) { cls_clean = false; break }
+                            }
+                        },
+                    }
+                    if !cls_clean { break }
+                }
+                if !cls_clean { break }
+                match f.blocks[bi].term {
+                    .Ret { val: .Some(rv) } if insts_set.contains(rv) => {
+                        if f.id != cc.ctor_fn_id { cls_clean = false; break }
+                    },
+                    .Throw { val } if insts_set.contains(val) => { cls_clean = false; break },
+                    .Invoke { args, .. } => {
+                        for a in args {
+                            if insts_set.contains(a) { cls_clean = false; break }
+                        }
+                    },
+                    _ => {},
+                }
+                if !cls_clean { break }
+            }
+            if !cls_clean { break }
+        }
+        if !cls_clean || rewrite_sites.is_empty() { continue }
+
+        // Group rewrites per `(fi, bi)` and rewrite bottom-up / in place preserving instruction indices.
+        let by_fb: Map<u64, Map<u64, u64>> = Map.new() // packed(fi, bi) -> Map(ii -> tid)
+        for (fi, bi, ii, tid) in rewrite_sites {
+            let fbk = (fi << 32u64) | (bi & 0xFFFFFFFFu64)
+            let imap = by_fb.lookup(fbk) ?? Map.new()
+            imap.insert(ii, tid)
+            by_fb.insert(fbk, move imap)
+        }
+        let dyn_tv = SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+        for (fbk, imap) in by_fb.entries() {
+            let fi = fbk >> 32u64
+            let bi = fbk & 0xFFFFFFFFu64
+            let caller_tv = opt_inline_val_tv_map(m.functions[fi])
+            let orig_insts = m.functions[fi].blocks[bi].insts.clone()
+            let new_insts: Vec<SsaInst> = []
+            let block_changed = false
+            for ii in 0u64..orig_insts.len() {
+                let inst = orig_insts[ii].clone()
+                if imap.lookup(ii) is .Some(tid) {
+                    if inst is .IcCallMethod { dst, recv, args, tv, .. } {
+                        if opt_inline_can_devirt_allow_hint_ret(m, m.functions[fi], bi, ii, fn_to_idx, caller_tv, tid, recv, args, tv) is .Some((raw_args, narrows, ret_narrow_from)) {
+                            let final_args: Vec<u64> = []
+                            for ai in 0u64..raw_args.len() {
+                                let a = raw_args[ai]
+                                if a == 0xFFFFFFFFFFFFFFFFu64 {
+                                    let uv = ssa_alloc_val(mut m.functions[fi])
+                                    new_insts.push(.ConstUndef { dst: uv })
+                                    caller_tv.insert(uv, SsaTypedVal { ty: .Undefined, prov: .Proven, rc: .Unboxed })
+                                    final_args.push(uv)
+                                } else if narrows[ai] is .Some(ntv) {
+                                    let src_v = a
+                                    if (caller_tv.lookup(a) ?? dyn_tv).rc == .Unboxed {
+                                        let bv = ssa_alloc_val(mut m.functions[fi])
+                                        new_insts.push(.BoxJsVal { dst: bv, src: a })
+                                        caller_tv.insert(bv, dyn_tv)
+                                        src_v = bv
+                                    }
+                                    let nv = ssa_alloc_val(mut m.functions[fi])
+                                    new_insts.push(.Narrow { dst: nv, src: src_v, guard: .None, tv: ntv })
+                                    caller_tv.insert(nv, ntv)
+                                    final_args.push(nv)
+                                } else {
+                                    final_args.push(a)
+                                }
+                            }
+                            if ret_narrow_from is .Some(rtv) {
+                                let tmp_d = ssa_alloc_val(mut m.functions[fi])
+                                new_insts.push(.CallDirect {
+                                    dst: tmp_d,
+                                    fn_id: tid,
+                                    args: move final_args,
+                                    tv: rtv,
+                                })
+                                caller_tv.insert(tmp_d, rtv)
+                                let src_r = tmp_d
+                                if rtv.rc == .Unboxed {
+                                    let br = ssa_alloc_val(mut m.functions[fi])
+                                    new_insts.push(.BoxJsVal { dst: br, src: tmp_d })
+                                    caller_tv.insert(br, dyn_tv)
+                                    src_r = br
+                                }
+                                new_insts.push(.Narrow { dst, src: src_r, guard: .None, tv })
+                                caller_tv.insert(dst, tv)
+                            } else {
+                                new_insts.push(.CallDirect {
+                                    dst,
+                                    fn_id: tid,
+                                    args: move final_args,
+                                    tv,
+                                })
+                            }
+                            stats.devirtualized_calls += 1u64
+                            block_changed = true
+                            continue
+                        }
+                    }
+                }
+                new_insts.push(inst)
+            }
+            if block_changed {
+                m.functions[fi].blocks[bi].insts = move new_insts
+            }
+        }
+    }
+}
+
 priv fn opt_inline_trace_closure_def(f: SsaFunc, start: u64) -> Option<u64> {
     let copy_src: Map<u64, u64> = Map.new()
     let make_cl: Set<u64> = Set.new()
@@ -2443,13 +3316,14 @@ priv fn opt_inline_check_callee(
     if opt_inline_has_special_entry_abi(callee) {
         return .SkipEffects
     }
-    if callee.has_this || callee.has_new_target {
+    if callee.has_new_target || (is_async_sync && callee.has_this) {
         return .SkipEffects
     }
     if is_async_sync && callee.capture_count > 0u64 {
         return .SkipEffects
     }
-    if callee.js_param_count > 0u64 && callee.js_param_count + callee.capture_count != callee.param_count {
+    let this_extra: u64 = if callee.has_this { 1u64 } else { 0u64 }
+    if callee.js_param_count > 0u64 && this_extra + callee.js_param_count + callee.capture_count != callee.param_count {
         return .SkipEffects
     }
 
@@ -3777,6 +4651,7 @@ pub fn opt_inline_module(
     let next_mod_bid = opt_inline_max_mod_binding_id(out)
     let devirt_callees: Set<u64> = Set.new()
     opt_inline_devirtualize_module(mut out, sum_db, imm_cells, mut promoted_bids, mut next_mod_bid, mut stats, mut scalarized_candidates, mut blocked_dsts, mut devirt_callees)
+    opt_inline_devirt_closed_classes(mut out, imm_cells, mut stats)
     opt_inline_sweep_dead_cell_gets(mut out, devirt_callees)
 
     // 2. Tier-2 flat env lowering before value IDs are remapped by inlining.
