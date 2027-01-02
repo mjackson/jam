@@ -3412,3 +3412,973 @@ fn opt_col_eliminate_for_of(
     }
     f.next_val = next_val
 }
+
+// ---- Local non-escaping Float64Array / Int32Array -> RequestArena typed JamArray ----
+
+priv fn opt_col_ta_elem_of_ctor(catalog: IntrinsicCatalog, intrinsic_id: u32) -> Option<(SsaArrayElem, u32)> {
+    if intrinsic_id >= OPT_COL_INTR_GLOBAL_GET { return .None }
+    match intrinsic_by_id(catalog, IntrinsicId { id: intrinsic_id }) {
+        .Some(d) if d.is_static && d.method == "constructor" => {
+            if d.receiver == "Float64Array" {
+                if intrinsic_lookup(catalog, "Float64Array", "length") is .Some(ld) {
+                    return .Some((.F64, ld.id.id))
+                }
+            } else if d.receiver == "Int32Array" {
+                if intrinsic_lookup(catalog, "Int32Array", "length") is .Some(ld) {
+                    return .Some((.I32, ld.id.id))
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn opt_col_ta_const_i32_map(f: SsaFunc) -> Map<u64, i32> {
+    let cm: Map<u64, i32> = Map.new()
+    for blk in f.blocks {
+        for inst in blk.insts {
+            match inst {
+                .ConstI32 { dst, val } => { cm.insert(dst, val) },
+                .ConstF64 { dst, val } => {
+                    if val >= 0.0 && val <= 16384.0 {
+                        let iv = val.to_i32()
+                        if iv.to_f64() == val { cm.insert(dst, iv) }
+                    }
+                },
+                .Narrow { dst, src, tv, guard: .None } if tv.prov == .Proven && tv.ty == .I32 => {
+                    if cm.lookup(src) is .Some(v) { cm.insert(dst, v) }
+                },
+                .BoxJsVal { dst, src } => {
+                    if cm.lookup(src) is .Some(v) { cm.insert(dst, v) }
+                },
+                .BinOp { dst, op, lhs, rhs, tv } if tv.prov == .Proven && (tv.ty == .I32 || tv.ty == .F64) => {
+                    if cm.lookup(lhs) is .Some(lv) && cm.lookup(rhs) is .Some(rv) {
+                        let l64 = lv.to_i64()
+                        let r64 = rv.to_i64()
+                        let res_opt: Option<i64> = match op {
+                            .Add => .Some(l64 + r64),
+                            .Sub => .Some(l64 - r64),
+                            .Mul => .Some(l64 * r64),
+                            _ => .None,
+                        }
+                        if res_opt is .Some(res) && res >= 0 && res <= 16384 {
+                            cm.insert(dst, res.to_i32())
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    move cm
+}
+
+priv fn opt_col_ta_dst_unbox_ok(c: OptColConstraints, dst: u64, elem: SsaArrayElem) -> bool {
+    if c.rc_free_vals.contains(dst) || c.rc_dup_vals.contains(dst)
+        || c.ret_used_vals.contains(dst) || c.cond_vals.contains(dst)
+    {
+        return false
+    }
+    if c.edge_reqs.lookup(dst) is .Some(_) { return false }
+    if c.field_obj_shapes.lookup(dst) is .Some(_) { return false }
+    if c.narrow_targets.lookup(dst) is .Some(nts) {
+        for nt in nts {
+            let ok = match elem {
+                .F64 => nt == .F64,
+                .I32 => nt == .I32 || nt == .F64,
+                _ => false,
+            }
+            if !ok { return false }
+        }
+    }
+    if c.field_set_kinds.lookup(dst) is .Some(kts) {
+        for kt in kts {
+            let ok = match elem {
+                .F64 => kt == 1u8,
+                .I32 => kt == 2u8 || kt == 1u8,
+                _ => false,
+            }
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+priv fn opt_col_ta_val_safe_for_elem(tv: SsaTypedVal) -> bool {
+    tv.prov == .Proven && (tv.ty == .I32 || tv.ty == .F64)
+}
+
+/// Prove `0 <= idx < len_const` when `idx` is a constant in `[0, len_const)` or a
+/// simple single-header counted loop IV starting at `0`, stepping by `+1`, guarded
+/// by `idx < bound` where `bound` is either `len_const` or `len_vals` (`.length` of `ta`).
+priv fn opt_col_ta_idx_in_bounds(
+    f: SsaFunc,
+    cfg: OptCfg,
+    bb_idx: Map<u64, u64>,
+    use_bi: u64,
+    idx: u64,
+    len_const: i32,
+    len_vals: Set<u64>,
+    const_i32: Map<u64, i32>,
+) -> bool {
+    if const_i32.lookup(idx) is .Some(cv) {
+        return cv >= 0 && cv < len_const
+    }
+    // Find header block where `idx` is a block param.
+    let hdr_bi: u64 = 0u64
+    let param_pos: u64 = 0u64
+    let found = false
+    for bi in 0u64..f.blocks.len() {
+        for pi in 0u64..f.blocks[bi].params.len() {
+            if f.blocks[bi].params[pi].val == idx {
+                hdr_bi = bi
+                param_pos = pi
+                found = true
+                break
+            }
+        }
+        if found { break }
+    }
+    if !found { return false }
+    if cfg.norm_preds[hdr_bi].len() != 2u64 { return false }
+    // Verify the two incoming edges: one init `0`, one back-edge `idx + 1`.
+    let has_zero = false
+    let has_step = false
+    let hdr_id = f.blocks[hdr_bi].id
+    for pbi in cfg.norm_preds[hdr_bi] {
+        let arg_opt: Option<u64> = match f.blocks[pbi].term {
+            .Br { target, args } if target == hdr_id && param_pos < args.len() => .Some(args[param_pos]),
+            .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                if then_bb == hdr_id && param_pos < then_args.len() { .Some(then_args[param_pos]) }
+                else if else_bb == hdr_id && param_pos < else_args.len() { .Some(else_args[param_pos]) }
+                else { .None }
+            },
+            _ => .None,
+        }
+        let av = match arg_opt { .Some(a) => a, .None => return false }
+        if const_i32.lookup(av) == .Some(0) {
+            has_zero = true
+        } else {
+            // Check `av = BinOp(.Add, idx, 1)` in `pbi` (or dominated by `hdr_bi`).
+            let ok_step = false
+            for inst in f.blocks[pbi].insts {
+                if inst is .BinOp { dst, op: .Add, lhs, rhs, .. } && dst == av {
+                    if (lhs == idx && const_i32.lookup(rhs) == .Some(1))
+                        || (rhs == idx && const_i32.lookup(lhs) == .Some(1))
+                    {
+                        ok_step = true
+                        break
+                    }
+                }
+            }
+            if ok_step { has_step = true } else { return false }
+        }
+    }
+    if !has_zero || !has_step { return false }
+    // Verify `hdr_bi`'s terminator is `cond_br (idx < bound) ? then_bb : ...`
+    // where `bound` is `len_const` or in `len_vals`, and `then_bb` dominates `use_bi`.
+    match f.blocks[hdr_bi].term {
+        .CondBr { cond, then_bb, .. } => {
+            let then_bi = match bb_idx.lookup(then_bb) { .Some(b) => b, .None => return false }
+            if use_bi != then_bi && !opt_cfg_dom_has(cfg, use_bi, then_bi) { return false }
+            let raw_c = cond
+            for inst in f.blocks[hdr_bi].insts {
+                if inst is .TypeGuard { dst, src, .. } && dst == raw_c { raw_c = src }
+            }
+            for inst in f.blocks[hdr_bi].insts {
+                if inst is .BinOp { dst, op: .Lt, lhs, rhs, .. } && dst == raw_c && lhs == idx {
+                    if const_i32.lookup(rhs) is .Some(bv) && bv <= len_const { return true }
+                    if len_vals.contains(rhs) { return true }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+fn opt_col_lower_arena_typed_arrays(
+    m: SsaModule,
+    mut f: SsaFunc,
+    catalog: IntrinsicCatalog,
+    mut stats: OptCollectionsStats,
+) -> bool {
+    if f.is_generator || f.blocks.is_empty() { return false }
+    let is_mod_init = (m.module_init_fn_id is .Some(mid) && mid == f.id)
+        || (for mid in m.module_init_fn_ids { if mid == f.id { break true } } else { false })
+    if is_mod_init { return false }
+    let has_suspend = for b in f.blocks {
+        let hit = for inst in b.insts {
+            if inst is .Await { .. } | .Yield { .. } | .YieldStar { .. } { break true }
+        } else { false }
+        if hit { break true }
+    } else { false }
+    if has_suspend { return false }
+
+    // Fast pre-scan: does `f` contain any Float64Array / Int32Array constructor?
+    let has_any = false
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .IntrinsicCall { intrinsic_id, args, .. } && args.len() == 1u64 {
+                if opt_col_ta_elem_of_ctor(catalog, intrinsic_id) is .Some(_) {
+                    has_any = true
+                    break
+                }
+            }
+        }
+        if has_any { break }
+    }
+    if !has_any { return false }
+
+    let const_i32 = opt_col_ta_const_i32_map(f)
+    let val_tv: Map<u64, SsaTypedVal> = Map.new()
+    let bb_idx: Map<u64, u64> = Map.new()
+    let c = OptColConstraints {}
+    let max_val: u64 = 0u64
+    let max_bb_id: u64 = 0u64
+    for bi in 0u64..f.blocks.len() {
+        let blk = f.blocks[bi]
+        bb_idx.insert(blk.id, bi)
+        if blk.id >= max_bb_id { max_bb_id = blk.id + 1u64 }
+        for p in blk.params {
+            if p.val > max_val { max_val = p.val }
+            val_tv.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+        }
+        for inst in blk.insts {
+            if ssa_inst_def(inst) is .Some(d) {
+                if d > max_val { max_val = d }
+                val_tv.insert(d, ssa_inst_typed_val(inst))
+            }
+        }
+        if blk.term is .Invoke { dst, tv, .. } {
+            if dst > max_val { max_val = dst }
+            val_tv.insert(dst, tv)
+        }
+    }
+    let next_val = if f.next_val > max_val { f.next_val } else { max_val + 1u64 }
+
+    for blk in f.blocks {
+        for inst in blk.insts {
+            match inst {
+                .RcFree { src } => c.rc_free_vals.insert(src),
+                .RcDup { src, .. } => c.rc_dup_vals.insert(src),
+                .FieldSet { obj, shape_id, field_idx, val } => {
+                    opt_col_add_field_shape(mut c, obj, shape_id)
+                    if shape_id < m.shapes.len() && field_idx.to_u64() < m.shapes[shape_id].fields.len() {
+                        opt_col_add_field_kind(mut c, val, m.shapes[shape_id].fields[field_idx.to_u64()].kind_tag)
+                    }
+                },
+                .Narrow { src, guard, tv, .. } | .UnboxJsVal { src, guard, tv, .. } => {
+                    if tv.prov == .Proven && guard is .None {
+                        opt_col_add_narrow_target(mut c, src, tv.ty)
+                    }
+                },
+                _ => {},
+            }
+        }
+        match blk.term {
+            .Br { target, args } => opt_col_record_edge_constraints(mut c, bb_idx, f.blocks, target, args),
+            .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+                c.cond_vals.insert(cond)
+                opt_col_record_edge_constraints(mut c, bb_idx, f.blocks, then_bb, then_args)
+                opt_col_record_edge_constraints(mut c, bb_idx, f.blocks, else_bb, else_args)
+            },
+            .Switch { cases, default_bb, default_args, .. } => {
+                for sc in cases {
+                    opt_col_record_edge_constraints(mut c, bb_idx, f.blocks, sc.target, sc.args)
+                }
+                opt_col_record_edge_constraints(mut c, bb_idx, f.blocks, default_bb, default_args)
+            },
+            .Invoke { normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                opt_col_record_edge_constraints(mut c, bb_idx, f.blocks, normal_bb, normal_args)
+                opt_col_record_edge_constraints(mut c, bb_idx, f.blocks, unwind_bb, unwind_args)
+            },
+            .Ret { val } => {
+                if val is .Some(v) { c.ret_used_vals.insert(v) }
+            },
+            .Throw { .. } | .Unreachable => {},
+        }
+    }
+
+    let dyn_tv = SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+    let i32_tv = SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed }
+    let f64_tv = SsaTypedVal { ty: .F64, prov: .Proven, rc: .Unboxed }
+    let bool_tv = SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed }
+    let changed = false
+
+    // Collect candidates: (ctor_bi, ctor_ii, ta, elem, len_id, len_const)
+    let cands: Vec<(u64, u64, u64, SsaArrayElem, u32, i32)> = []
+    for bi in 0u64..f.blocks.len() {
+        for ii in 0u64..f.blocks[bi].insts.len() {
+            if f.blocks[bi].insts[ii] is .IntrinsicCall { dst, intrinsic_id, args, .. } && args.len() == 1u64 {
+                if opt_col_ta_elem_of_ctor(catalog, intrinsic_id) is .Some((elem, len_id)) {
+                    if const_i32.lookup(args[0]) is .Some(nval) && nval >= 64 && nval <= 16384 {
+                        if !c.rc_free_vals.contains(dst) && !c.rc_dup_vals.contains(dst)
+                            && !c.ret_used_vals.contains(dst) && !c.cond_vals.contains(dst)
+                            && c.edge_reqs.lookup(dst) is .None
+                        {
+                            cands.push((bi, ii, dst, elem, len_id, nval))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if cands.is_empty() { return false }
+
+    let cfg = opt_cfg_build(f)
+    // Lower one surviving candidate at a time (rebuilds indices cleanly if multiple).
+    for cand_idx in 0u64..cands.len() {
+        let (_, _, ta, elem, len_id, len_const) = cands[cand_idx]
+        // Re-locate ta's constructor (in case an earlier rewrite split blocks).
+        let cbi: u64 = 0u64
+        let cii: u64 = 0u64
+        let found_c = false
+        for bi in 0u64..f.blocks.len() {
+            for ii in 0u64..f.blocks[bi].insts.len() {
+                if f.blocks[bi].insts[ii] is .IntrinsicCall { dst, .. } && dst == ta {
+                    cbi = bi
+                    cii = ii
+                    found_c = true
+                    break
+                }
+            }
+            if found_c { break }
+        }
+        if !found_c { continue }
+
+        // Validate every single use of `ta`.
+        let ok = true
+        let len_vals: Set<u64> = Set.new()
+        let get_sites: Vec<(u64, u64, u64, u64, SsaTypedVal)> = []
+        let set_sites: Vec<(u64, u64, u64, u64)> = []
+        let len_sites: Vec<(u64, u64, u64, SsaTypedVal)> = []
+        for bi in 0u64..f.blocks.len() {
+            if !ok { break }
+            let tuses: Vec<u64> = []
+            ssa_term_uses(f.blocks[bi].term, mut tuses)
+            for u in tuses {
+                if u == ta { ok = false; break }
+            }
+            if !ok { break }
+            for ii in 0u64..f.blocks[bi].insts.len() {
+                let inst = f.blocks[bi].insts[ii]
+                if bi == cbi && ii == cii { continue }
+                let uses: Vec<u64> = []
+                ssa_inst_uses(inst, mut uses)
+                let hits: u64 = 0u64
+                for u in uses { if u == ta { hits += 1u64 } }
+                if hits == 0u64 { continue }
+                match inst {
+                    .IcGet { dst, obj, name_id, tv, .. } if hits == 1u64 && obj == ta
+                        && name_id < m.strings.len() && m.strings[name_id] == "length" => {
+                        if c.rc_free_vals.contains(dst) || c.rc_dup_vals.contains(dst)
+                            || c.ret_used_vals.contains(dst) || c.edge_reqs.lookup(dst) is .Some(_)
+                        {
+                            ok = false; break
+                        }
+                        len_vals.insert(dst)
+                        len_sites.push((bi, ii, dst, tv))
+                    },
+                    .IntrinsicCall { dst, intrinsic_id, args, tv } if hits == 1u64
+                        && args.len() == 1u64 && args[0] == ta && intrinsic_id == len_id => {
+                        if c.rc_free_vals.contains(dst) || c.rc_dup_vals.contains(dst)
+                            || c.ret_used_vals.contains(dst) || c.edge_reqs.lookup(dst) is .Some(_)
+                        {
+                            ok = false; break
+                        }
+                        len_vals.insert(dst)
+                        len_sites.push((bi, ii, dst, tv))
+                    },
+                    .IcGetElem { dst, obj, key, tv, .. } if hits == 1u64 && obj == ta && key != ta => {
+                        let itv = val_tv.lookup(key) ?? dyn_tv
+                        if !opt_col_ta_val_safe_for_elem(itv) { ok = false; break }
+                        get_sites.push((bi, ii, dst, key, tv))
+                    },
+                    .IcSetElem { obj, key, val, .. } if hits == 1u64 && obj == ta && key != ta && val != ta => {
+                        let itv = val_tv.lookup(key) ?? dyn_tv
+                        let vtv = val_tv.lookup(val) ?? dyn_tv
+                        if !opt_col_ta_val_safe_for_elem(itv) || !opt_col_ta_val_safe_for_elem(vtv) {
+                            ok = false; break
+                        }
+                        set_sites.push((bi, ii, key, val))
+                    },
+                    _ => { ok = false; break },
+                }
+            }
+        }
+        if !ok || set_sites.is_empty() { continue }
+
+        // Only rewrite reads that are provably in-bounds AND safe to unbox (keeps IR compact & zero-branch).
+        // Bail cleanly if any read is NOT proven in bounds or unboxable (except simple guarded sets).
+        let read_in_bounds: Vec<bool> = []
+        let all_reads_ok = true
+        for (gbi, _, gdst, gidx, gtv) in get_sites {
+            let ib = opt_col_ta_idx_in_bounds(f, cfg, bb_idx, gbi, gidx, len_const, len_vals, const_i32)
+            let unbox_ok = opt_col_ta_dst_unbox_ok(c, gdst, elem) && (gtv.ty == .Dynamic || gtv.ty == .F64 || gtv.ty == .I32)
+            if !ib || !unbox_ok { all_reads_ok = false; break }
+            read_in_bounds.push(ib)
+        }
+        if !all_reads_ok { continue }
+
+        // Apply rewrite!
+        // 1. Replace length sites with ArrayLen.
+        let elem_tv = if elem == .F64 { f64_tv } else { i32_tv }
+        for (lbi, lii, ldst, _ltv) in len_sites {
+            f.blocks[lbi].insts[lii] = .ArrayLen { dst: ldst, arr: ta, tv: i32_tv }
+            val_tv.insert(ldst, i32_tv)
+        }
+        // 2. Replace proven in-bounds reads with direct bare ArrayGet.
+        for (gbi, gii, gdst, _gidx, _gtv) in get_sites {
+            if f.blocks[gbi].insts[gii] is .IcGetElem { dst, key, .. } && dst == gdst {
+                f.blocks[gbi].insts[gii] = .ArrayGet { dst: gdst, arr: ta, idx: key, tv: elem_tv }
+                val_tv.insert(gdst, elem_tv)
+            }
+        }
+        // 3. Replace writes with guarded ArraySet (working backward in each block to preserve indices!).
+        let sets_by_bb: Map<u64, Vec<(u64, u64, u64)>> = Map.new()
+        for (sbi, sii, sidx, sval) in set_sites {
+            let lst = sets_by_bb.lookup(sbi) ?? []
+            lst.push((sii, sidx, sval))
+            sets_by_bb.insert(sbi, move lst)
+        }
+        let orig_bb_count = f.blocks.len()
+        for sbi in 0u64..orig_bb_count {
+            let slist = match sets_by_bb.lookup(sbi) { .Some(l) => l, .None => continue }
+            // Process in reverse instruction order so earlier indices stay valid.
+            let k = slist.len()
+            while k > 0u64 {
+                k -= 1u64
+                let (sii, sidx, sval) = slist[k]
+                let itv = val_tv.lookup(sidx) ?? dyn_tv
+                let vtv = val_tv.lookup(sval) ?? dyn_tv
+                let pre_insts: Vec<SsaInst> = []
+                for pi in 0u64..sii { pre_insts.push(f.blocks[sbi].insts[pi].clone()) }
+                let post_insts: Vec<SsaInst> = []
+                for pi in (sii + 1u64)..f.blocks[sbi].insts.len() { post_insts.push(f.blocks[sbi].insts[pi].clone()) }
+                let orig_term = f.blocks[sbi].term.clone()
+                let orig_unwind = f.blocks[sbi].unwind_target
+
+                let idx_i32 = sidx
+                if itv.ty != .I32 {
+                    let z0 = next_val; next_val += 1u64
+                    let iv = next_val; next_val += 1u64
+                    pre_insts.push(.ConstI32 { dst: z0, val: 0 })
+                    pre_insts.push(.BinOp { dst: iv, op: .BitOr, lhs: sidx, rhs: z0, tv: i32_tv })
+                    idx_i32 = iv
+                    val_tv.insert(z0, i32_tv)
+                    val_tv.insert(iv, i32_tv)
+                }
+                let val_final = sval
+                if elem == .I32 && vtv.ty != .I32 {
+                    let vz = next_val; next_val += 1u64
+                    let vi = next_val; next_val += 1u64
+                    pre_insts.push(.ConstI32 { dst: vz, val: 0 })
+                    pre_insts.push(.BinOp { dst: vi, op: .BitOr, lhs: sval, rhs: vz, tv: i32_tv })
+                    val_final = vi
+                    val_tv.insert(vz, i32_tv)
+                    val_tv.insert(vi, i32_tv)
+                }
+                let c0 = next_val; next_val += 1u64
+                let cl = next_val; next_val += 1u64
+                let ge0 = next_val; next_val += 1u64
+                let ltl = next_val; next_val += 1u64
+                let okb = next_val; next_val += 1u64
+                pre_insts.push(.ConstI32 { dst: c0, val: 0 })
+                pre_insts.push(.ConstI32 { dst: cl, val: len_const })
+                pre_insts.push(.BinOp { dst: ge0, op: .Ge, lhs: idx_i32, rhs: c0, tv: bool_tv })
+                pre_insts.push(.BinOp { dst: ltl, op: .Lt, lhs: idx_i32, rhs: cl, tv: bool_tv })
+                pre_insts.push(.BinOp { dst: okb, op: .BitAnd, lhs: ge0, rhs: ltl, tv: bool_tv })
+                let cond_v = okb
+                if itv.ty != .I32 {
+                    let eq_v = next_val; next_val += 1u64
+                    let ok2 = next_val; next_val += 1u64
+                    pre_insts.push(.BinOp { dst: eq_v, op: .StrictEq, lhs: idx_i32, rhs: sidx, tv: bool_tv })
+                    pre_insts.push(.BinOp { dst: ok2, op: .BitAnd, lhs: okb, rhs: eq_v, tv: bool_tv })
+                    cond_v = ok2
+                }
+                let st_id = max_bb_id; max_bb_id += 1u64
+                let cont_id = max_bb_id; max_bb_id += 1u64
+                let st_bb = SsaBlock {
+                    id: st_id,
+                    label: "ta.set",
+                    params: [],
+                    insts: [.ArraySet { arr: ta, idx: idx_i32, val: val_final }],
+                    term: .Br { target: cont_id, args: [] },
+                    unwind_target: orig_unwind,
+                }
+                let cont_bb = SsaBlock {
+                    id: cont_id,
+                    label: "ta.cont",
+                    params: [],
+                    insts: move post_insts,
+                    term: orig_term,
+                    unwind_target: orig_unwind,
+                }
+                // Update any block params of successors? None changed; orig_id stays same for preds.
+                f.blocks[sbi].insts = move pre_insts
+                f.blocks[sbi].term = .CondBr { cond: cond_v, then_bb: st_id, then_args: [], else_bb: cont_id, else_args: [] }
+                f.blocks.push(move st_bb)
+                f.blocks.push(move cont_bb)
+            }
+        }
+        // 4. Replace constructor with ArrayNew + zero-fill loop (exact length = len_const).
+        let ta_tv = SsaTypedVal { ty: .Array { elem }, prov: .Proven, rc: .Owned }
+        let pre_c: Vec<SsaInst> = []
+        for pi in 0u64..cii { pre_c.push(f.blocks[cbi].insts[pi].clone()) }
+        pre_c.push(.ArrayNew { dst: ta, elem, init_cap: len_const.to_u64(), tier: .RequestArena })
+        let z_init = next_val; next_val += 1u64
+        pre_c.push(.ConstI32 { dst: z_init, val: 0 })
+        val_tv.insert(ta, ta_tv)
+        let post_c: Vec<SsaInst> = []
+        for pi in (cii + 1u64)..f.blocks[cbi].insts.len() { post_c.push(f.blocks[cbi].insts[pi].clone()) }
+        let c_orig_term = f.blocks[cbi].term.clone()
+        let c_orig_unwind = f.blocks[cbi].unwind_target
+        let zhdr_id = max_bb_id; max_bb_id += 1u64
+        let zbody_id = max_bb_id; max_bb_id += 1u64
+        let zcont_id = max_bb_id; max_bb_id += 1u64
+        let zi_p = next_val; next_val += 1u64
+        let zlim = next_val; next_val += 1u64
+        let zcond = next_val; next_val += 1u64
+        let zval = next_val; next_val += 1u64
+        let zdst = next_val; next_val += 1u64
+        let zone = next_val; next_val += 1u64
+        let znext = next_val; next_val += 1u64
+        let zhdr_bb = SsaBlock {
+            id: zhdr_id,
+            label: "ta.zero.hdr",
+            params: [SsaBlockParam { val: zi_p, ty: .I32, prov: .Proven, rc: .Unboxed }],
+            insts: [
+                .CheckInterrupt,
+                .ConstI32 { dst: zlim, val: len_const },
+                .BinOp { dst: zcond, op: .Lt, lhs: zi_p, rhs: zlim, tv: bool_tv },
+            ],
+            term: .CondBr { cond: zcond, then_bb: zbody_id, then_args: [], else_bb: zcont_id, else_args: [] },
+            unwind_target: c_orig_unwind,
+        }
+        let zval_inst: SsaInst = if elem == .F64 { .ConstF64 { dst: zval, val: 0.0 } } else { .ConstI32 { dst: zval, val: 0 } }
+        let zbody_bb = SsaBlock {
+            id: zbody_id,
+            label: "ta.zero.body",
+            params: [],
+            insts: [
+                zval_inst,
+                .ArrayPush { dst: zdst, arr: ta, val: zval },
+                .ConstI32 { dst: zone, val: 1 },
+                .BinOp { dst: znext, op: .Add, lhs: zi_p, rhs: zone, tv: i32_tv },
+            ],
+            term: .Br { target: zhdr_id, args: [znext] },
+            unwind_target: c_orig_unwind,
+        }
+        let zcont_bb = SsaBlock {
+            id: zcont_id,
+            label: "ta.zero.cont",
+            params: [],
+            insts: move post_c,
+            term: c_orig_term,
+            unwind_target: c_orig_unwind,
+        }
+        f.blocks[cbi].insts = move pre_c
+        f.blocks[cbi].term = .Br { target: zhdr_id, args: [z_init] }
+        f.blocks.push(move zhdr_bb)
+        f.blocks.push(move zbody_bb)
+        f.blocks.push(move zcont_bb)
+        stats.web_intrinsics_lowered += 1u64
+        changed = true
+        // Rebuild cfg and bb_idx if another candidate remains.
+        if cand_idx + 1u64 < cands.len() {
+            cfg = opt_cfg_build(f)
+            bb_idx = Map.new()
+            for bi in 0u64..f.blocks.len() { bb_idx.insert(f.blocks[bi].id, bi) }
+        }
+    }
+    if changed { f.next_val = next_val }
+    changed
+}
+
+// ---- Forward fields of non-escaping init-only NewAotObject ----
+// After inlining factory helpers like `buildGraph()` into their caller, the returned
+// `new.aot_obj sh#S` is often only read via `guard.is_sh#T` + `field.get`/`ic.get`
+// (especially when a TS interface shape `sh#T` differs from the literal's sealed shape
+// `sh#S`). Forwarding every field read directly to its init value eliminates the
+// wrapper object AND drops its `field.set` uses so inner containers (`Map`/`Set`)
+// become strictly local NoEscape and promote to RequestArena.
+
+priv fn opt_col_subst_v(subst: Map<u64, u64>, v: u64) -> u64 {
+    subst.lookup(v) ?? v
+}
+
+priv fn opt_col_subst_vs(subst: Map<u64, u64>, vs: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for v in vs { out.push(subst.lookup(v) ?? v) }
+    move out
+}
+
+priv fn opt_col_subst_val_in_inst(inst: SsaInst, subst: Map<u64, u64>) -> SsaInst {
+    match inst {
+        .LoadLocal { dst, slot, tv } => .LoadLocal { dst, slot, tv },
+        .StoreLocal { slot, src } => .StoreLocal { slot, src: opt_col_subst_v(subst, src) },
+        .ModuleGet { dst, binding_id, tv } => .ModuleGet { dst, binding_id, tv },
+        .ModuleSet { binding_id, val } => .ModuleSet { binding_id, val: opt_col_subst_v(subst, val) },
+        .CellNew { dst, init, tier } => .CellNew { dst, init: opt_col_subst_v(subst, init), tier },
+        .CellGet { dst, cell, tv } => .CellGet { dst, cell: opt_col_subst_v(subst, cell), tv },
+        .CellSet { cell, val } => .CellSet { cell: opt_col_subst_v(subst, cell), val: opt_col_subst_v(subst, val) },
+        .DeleteProp { dst, obj, key } => .DeleteProp { dst, obj: opt_col_subst_v(subst, obj), key: opt_col_subst_v(subst, key) },
+        .BinOp { dst, op, lhs, rhs, tv } => .BinOp { dst, op, lhs: opt_col_subst_v(subst, lhs), rhs: opt_col_subst_v(subst, rhs), tv },
+        .UnaryOp { dst, op, src, tv } => .UnaryOp { dst, op, src: opt_col_subst_v(subst, src), tv },
+        .BoxJsVal { dst, src } => .BoxJsVal { dst, src: opt_col_subst_v(subst, src) },
+        .UnboxJsVal { dst, src, guard, tv } => .UnboxJsVal { dst, src: opt_col_subst_v(subst, src), guard, tv },
+        .Narrow { dst, src, guard, tv } => .Narrow { dst, src: opt_col_subst_v(subst, src), guard, tv },
+        .TypeGuard { dst, src, kind } => .TypeGuard { dst, src: opt_col_subst_v(subst, src), kind },
+        .RcDup { dst, src } => .RcDup { dst, src: opt_col_subst_v(subst, src) },
+        .RcFree { src } => .RcFree { src: opt_col_subst_v(subst, src) },
+        .FieldGet { dst, obj, shape_id, field_idx, tv } => .FieldGet { dst, obj: opt_col_subst_v(subst, obj), shape_id, field_idx, tv },
+        .FieldSet { obj, shape_id, field_idx, val } => .FieldSet { obj: opt_col_subst_v(subst, obj), shape_id, field_idx, val: opt_col_subst_v(subst, val) },
+        .IcGet { dst, site_id, obj, name_id, tv } => .IcGet { dst, site_id, obj: opt_col_subst_v(subst, obj), name_id, tv },
+        .IcSet { site_id, obj, name_id, val } => .IcSet { site_id, obj: opt_col_subst_v(subst, obj), name_id, val: opt_col_subst_v(subst, val) },
+        .IcGetElem { dst, site_id, obj, key, tv } => .IcGetElem { dst, site_id, obj: opt_col_subst_v(subst, obj), key: opt_col_subst_v(subst, key), tv },
+        .IcSetElem { site_id, obj, key, val } => .IcSetElem { site_id, obj: opt_col_subst_v(subst, obj), key: opt_col_subst_v(subst, key), val: opt_col_subst_v(subst, val) },
+        .IcCallMethod { dst, site_id, recv, name_id, args, tv } => .IcCallMethod { dst, site_id, recv: opt_col_subst_v(subst, recv), name_id, args: opt_col_subst_vs(subst, args), tv },
+        .ArrayGet { dst, arr, idx, tv } => .ArrayGet { dst, arr: opt_col_subst_v(subst, arr), idx: opt_col_subst_v(subst, idx), tv },
+        .ArraySet { arr, idx, val } => .ArraySet { arr: opt_col_subst_v(subst, arr), idx: opt_col_subst_v(subst, idx), val: opt_col_subst_v(subst, val) },
+        .ArrayPush { dst, arr, val } => .ArrayPush { dst, arr: opt_col_subst_v(subst, arr), val: opt_col_subst_v(subst, val) },
+        .ArrayLen { dst, arr, tv } => .ArrayLen { dst, arr: opt_col_subst_v(subst, arr), tv },
+        .ArraySpread { dst, dst_arr, src_iter } => .ArraySpread { dst, dst_arr: opt_col_subst_v(subst, dst_arr), src_iter: opt_col_subst_v(subst, src_iter) },
+        .MakeClosure { dst, fn_id, captures, lambda_set_id, tier } => .MakeClosure { dst, fn_id, captures: opt_col_subst_vs(subst, captures), lambda_set_id, tier },
+        .CallDirect { dst, fn_id, args, tv } => .CallDirect { dst, fn_id, args: opt_col_subst_vs(subst, args), tv },
+        .CallIndirect { dst, callee, this_val, args, tv } => .CallIndirect { dst, callee: opt_col_subst_v(subst, callee), this_val: opt_col_subst_v(subst, this_val), args: opt_col_subst_vs(subst, args), tv },
+        .Construct { dst, ctor, args, tv } => .Construct { dst, ctor: opt_col_subst_v(subst, ctor), args: opt_col_subst_vs(subst, args), tv },
+        .SuperCall { dst, super_ctor, args, tv } => .SuperCall { dst, super_ctor: opt_col_subst_v(subst, super_ctor), args: opt_col_subst_vs(subst, args), tv },
+        .IntrinsicCall { dst, intrinsic_id, args, tv } => .IntrinsicCall { dst, intrinsic_id, args: opt_col_subst_vs(subst, args), tv },
+        .NewClass { dst, ctor_fn_id, super_ctor, name_id } => {
+            let sc: Option<u64> = match super_ctor { .Some(s) => .Some(opt_col_subst_v(subst, s)), .None => .None }
+            .NewClass { dst, ctor_fn_id, super_ctor: sc, name_id }
+        },
+        .MakeAsyncFrame { dst, fn_id, captures, tier } => .MakeAsyncFrame { dst, fn_id, captures: opt_col_subst_vs(subst, captures), tier },
+        .Await { dst, src, tv } => .Await { dst, src: opt_col_subst_v(subst, src), tv },
+        .Yield { dst, val, tv } => .Yield { dst, val: opt_col_subst_v(subst, val), tv },
+        .YieldStar { dst, iter, tv } => .YieldStar { dst, iter: opt_col_subst_v(subst, iter), tv },
+        .IterInit { dst, src, is_async } => .IterInit { dst, src: opt_col_subst_v(subst, src), is_async },
+        .IterNext { dst, iter } => .IterNext { dst, iter: opt_col_subst_v(subst, iter) },
+        _ => inst.clone(),
+    }
+}
+
+priv fn opt_col_subst_val_in_term(term: SsaTerm, subst: Map<u64, u64>) -> SsaTerm {
+    match term {
+        .Br { target, args } => .Br { target, args: opt_col_subst_vs(subst, args) },
+        .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+            .CondBr { cond: opt_col_subst_v(subst, cond), then_bb, then_args: opt_col_subst_vs(subst, then_args), else_bb, else_args: opt_col_subst_vs(subst, else_args) }
+        },
+        .Switch { val, cases, default_bb, default_args } => {
+            let nc: Vec<SsaSwitchCase> = []
+            for sc in cases {
+                nc.push(SsaSwitchCase { val: sc.val, target: sc.target, args: opt_col_subst_vs(subst, sc.args) })
+            }
+            .Switch { val: opt_col_subst_v(subst, val), cases: move nc, default_bb, default_args: opt_col_subst_vs(subst, default_args) }
+        },
+        .Invoke { dst, fn_id, args, normal_bb, normal_args, unwind_bb, unwind_args, tv } => {
+            .Invoke { dst, fn_id, args: opt_col_subst_vs(subst, args), normal_bb, normal_args: opt_col_subst_vs(subst, normal_args), unwind_bb, unwind_args: opt_col_subst_vs(subst, unwind_args), tv }
+        },
+        .Ret { val } => .Ret { val: match val { .Some(v) => .Some(opt_col_subst_v(subst, v)), .None => .None } },
+        .Throw { val } => .Throw { val: opt_col_subst_v(subst, val) },
+        .Unreachable => .Unreachable,
+    }
+}
+
+priv fn opt_col_bp_rec_edge(bb_idx: Map<u64, u64>, target_id: u64, args: Vec<u64>, mut incoming: Map<u64, Vec<u64>>) {
+    if bb_idx.lookup(target_id) is .Some(tbi) {
+        for pi in 0u64..args.len() {
+            if pi >= 1024u64 { break }
+            let k = (tbi * 1024u64) + pi
+            let lst = incoming.lookup(k) ?? []
+            lst.push(args[pi])
+            incoming.insert(k, move lst)
+        }
+    }
+}
+
+priv fn opt_col_bp_filter_args(bb_idx: Map<u64, u64>, drop_params: Map<u64, Set<u64>>, target_id: u64, args: Vec<u64>) -> Vec<u64> {
+    let tbi = match bb_idx.lookup(target_id) { .Some(b) => b, .None => return args.clone() }
+    let ds = match drop_params.lookup(tbi) { .Some(d) => d, .None => return args.clone() }
+    let na: Vec<u64> = []
+    for pi in 0u64..args.len() {
+        if !ds.contains(pi) { na.push(args[pi]) }
+    }
+    move na
+}
+
+priv fn opt_col_fold_uniform_block_params(mut f: SsaFunc) -> bool {
+    let changed_any = false
+    for _iter in 0u64..4u64 {
+        let bb_idx: Map<u64, u64> = Map.new()
+        for bi in 0u64..f.blocks.len() { bb_idx.insert(f.blocks[bi].id, bi) }
+        let def_bi: Map<u64, u64> = Map.new()
+        for bi in 0u64..f.blocks.len() {
+            for p in f.blocks[bi].params { def_bi.insert(p.val, bi) }
+            for inst in f.blocks[bi].insts {
+                if ssa_inst_def(inst) is .Some(d) { def_bi.insert(d, bi) }
+            }
+            if f.blocks[bi].term is .Invoke { dst, .. } { def_bi.insert(dst, bi) }
+        }
+        let incoming: Map<u64, Vec<u64>> = Map.new()
+        for blk in f.blocks {
+            match blk.term {
+                .Br { target, args } => opt_col_bp_rec_edge(bb_idx, target, args, mut incoming),
+                .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                    opt_col_bp_rec_edge(bb_idx, then_bb, then_args, mut incoming)
+                    opt_col_bp_rec_edge(bb_idx, else_bb, else_args, mut incoming)
+                },
+                .Switch { cases, default_bb, default_args, .. } => {
+                    for sc in cases { opt_col_bp_rec_edge(bb_idx, sc.target, sc.args, mut incoming) }
+                    opt_col_bp_rec_edge(bb_idx, default_bb, default_args, mut incoming)
+                },
+                .Invoke { normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                    opt_col_bp_rec_edge(bb_idx, normal_bb, normal_args, mut incoming)
+                    opt_col_bp_rec_edge(bb_idx, unwind_bb, unwind_args, mut incoming)
+                },
+                _ => {},
+            }
+        }
+        let subst: Map<u64, u64> = Map.new()
+        let drop_params: Map<u64, Set<u64>> = Map.new()
+        for bi in 1u64..f.blocks.len() {
+            if f.blocks[bi].params.is_empty() { continue }
+            for pi in 0u64..f.blocks[bi].params.len() {
+                if pi >= 1024u64 { break }
+                let p = f.blocks[bi].params[pi]
+                if p.rc == .Unboxed { continue }
+                let lst = match incoming.lookup((bi * 1024u64) + pi) { .Some(l) => l, .None => continue }
+                if lst.is_empty() { continue }
+                let first = lst[0]
+                if first == p.val { continue }
+                let all_same = true
+                for a in lst { if a != first { all_same = false; break } }
+                if !all_same { continue }
+                if def_bi.lookup(first) == .Some(bi) { continue }
+                let first_ok = false
+                for blk2 in f.blocks {
+                    for bp2 in blk2.params {
+                        if bp2.val == first {
+                            if bp2.rc != .Unboxed && (p.ty == .Dynamic || (bp2.ty == p.ty && bp2.prov == p.prov)) {
+                                first_ok = true
+                            }
+                            break
+                        }
+                    }
+                    if first_ok { break }
+                    for inst2 in blk2.insts {
+                        if ssa_inst_def(inst2) == .Some(first) {
+                            let ftv = ssa_inst_typed_val(inst2)
+                            if ftv.rc != .Unboxed && (p.ty == .Dynamic || (ftv.ty == p.ty && ftv.prov == p.prov)) {
+                                first_ok = true
+                            }
+                            break
+                        }
+                    }
+                    if first_ok { break }
+                }
+                if !first_ok { continue }
+                subst.insert(p.val, first)
+                let ds = drop_params.lookup(bi) ?? Set.new()
+                ds.insert(pi)
+                drop_params.insert(bi, move ds)
+            }
+        }
+        if subst.is_empty() { break }
+        changed_any = true
+        for bi in 0u64..f.blocks.len() {
+            if drop_params.lookup(bi) is .Some(ds) {
+                let np: Vec<SsaBlockParam> = []
+                for pi in 0u64..f.blocks[bi].params.len() {
+                    if !ds.contains(pi) { np.push(f.blocks[bi].params[pi]) }
+                }
+                f.blocks[bi].params = move np
+            }
+            for ii in 0u64..f.blocks[bi].insts.len() {
+                f.blocks[bi].insts[ii] = opt_col_subst_val_in_inst(f.blocks[bi].insts[ii], subst)
+            }
+            let t = opt_col_subst_val_in_term(f.blocks[bi].term, subst)
+            f.blocks[bi].term = match t {
+                .Br { target, args } => .Br { target, args: opt_col_bp_filter_args(bb_idx, drop_params, target, args) },
+                .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+                    .CondBr { cond, then_bb, then_args: opt_col_bp_filter_args(bb_idx, drop_params, then_bb, then_args), else_bb, else_args: opt_col_bp_filter_args(bb_idx, drop_params, else_bb, else_args) }
+                },
+                .Switch { val, cases, default_bb, default_args } => {
+                    let nc: Vec<SsaSwitchCase> = []
+                    for sc in cases {
+                        nc.push(SsaSwitchCase { val: sc.val, target: sc.target, args: opt_col_bp_filter_args(bb_idx, drop_params, sc.target, sc.args) })
+                    }
+                    .Switch { val, cases: move nc, default_bb, default_args: opt_col_bp_filter_args(bb_idx, drop_params, default_bb, default_args) }
+                },
+                .Invoke { dst, fn_id, args, normal_bb, normal_args, unwind_bb, unwind_args, tv } => {
+                    .Invoke { dst, fn_id, args, normal_bb, normal_args: opt_col_bp_filter_args(bb_idx, drop_params, normal_bb, normal_args), unwind_bb, unwind_args: opt_col_bp_filter_args(bb_idx, drop_params, unwind_bb, unwind_args), tv }
+                },
+                other => other,
+            }
+        }
+    }
+    changed_any
+}
+
+fn opt_col_forward_const_obj_fields(m: SsaModule, mut f: SsaFunc) -> bool {
+    if f.is_generator || f.blocks.is_empty() { return false }
+    let is_mod_init = (m.module_init_fn_id is .Some(mid) && mid == f.id)
+        || (for mid in m.module_init_fn_ids { if mid == f.id { break true } } else { false })
+    if is_mod_init { return false }
+    let has_suspend = for b in f.blocks {
+        let hit = for inst in b.insts {
+            if inst is .Await { .. } | .Yield { .. } | .YieldStar { .. } { break true }
+        } else { false }
+        if hit { break true }
+    } else { false }
+    if has_suspend { return false }
+
+    let val_tv: Map<u64, SsaTypedVal> = Map.new()
+    let rc_touched: Set<u64> = Set.new()
+    let cands: Vec<(u64, u64, u64, u64)> = []
+    for bi in 0u64..f.blocks.len() {
+        for p in f.blocks[bi].params {
+            val_tv.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+        }
+        for ii in 0u64..f.blocks[bi].insts.len() {
+            let inst = f.blocks[bi].insts[ii]
+            if ssa_inst_def(inst) is .Some(d) {
+                val_tv.insert(d, ssa_inst_typed_val(inst))
+            }
+            match inst {
+                .RcDup { src, .. } | .RcFree { src } => { rc_touched.insert(src) },
+                _ => {},
+            }
+            if inst is .NewAotObject { dst, shape_id, .. } && shape_id < m.shapes.len() {
+                cands.push((bi, ii, dst, shape_id))
+            }
+        }
+        if f.blocks[bi].term is .Invoke { dst, tv, .. } {
+            val_tv.insert(dst, tv)
+        }
+    }
+    if cands.is_empty() { return false }
+
+    let dyn_tv = SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+    let changed = false
+    for (obi, oii, obj, sid) in cands {
+        let init_fields: Map<str, (u64, SsaTypedVal)> = Map.new()
+        let init_end = oii + 1u64
+        let init_ok = true
+        while init_end < f.blocks[obi].insts.len() {
+            match f.blocks[obi].insts[init_end] {
+                .FieldSet { obj: fo, shape_id: fs, field_idx, val } if fo == obj && fs == sid => {
+                    let fi = field_idx.to_u64()
+                    if fi >= m.shapes[sid].fields.len() { init_ok = false; break }
+                    let nid = m.shapes[sid].fields[fi].name_id
+                    if nid >= m.strings.len() { init_ok = false; break }
+                    let fname = m.strings[nid]
+                    if init_fields.lookup(fname) is .Some(_) { init_ok = false; break }
+                    let vtv = val_tv.lookup(val) ?? dyn_tv
+                    if vtv.rc == .Unboxed { init_ok = false; break }
+                    if val == obj { init_ok = false; break }
+                    init_fields.insert(fname.clone(), (val, vtv))
+                    init_end += 1u64
+                },
+                _ => break,
+            }
+        }
+        if !init_ok || init_fields.is_empty() { continue }
+
+        let aliases: Set<u64> = Set.new()
+        aliases.insert(obj)
+        let alias_chg = true
+        while alias_chg {
+            alias_chg = false
+            for blk in f.blocks {
+                for inst in blk.insts {
+                    if inst is .Narrow { dst, src, .. } && aliases.contains(src) && !aliases.contains(dst) {
+                        aliases.insert(dst)
+                        alias_chg = true
+                    }
+                }
+            }
+        }
+
+        let ok = true
+        let read_subst: Map<u64, u64> = Map.new()
+        let drop_insts: Set<u64> = Set.new()
+        let guard_repls: Map<u64, (u64, u64, bool)> = Map.new()
+        for bi in 0u64..f.blocks.len() {
+            if !ok { break }
+            let tuses: Vec<u64> = []
+            ssa_term_uses(f.blocks[bi].term, mut tuses)
+            for u in tuses { if aliases.contains(u) { ok = false; break } }
+            if !ok { break }
+            for ii in 0u64..f.blocks[bi].insts.len() {
+                if bi == obi && ii >= oii && ii < init_end { continue }
+                let inst = f.blocks[bi].insts[ii]
+                let uses: Vec<u64> = []
+                ssa_inst_uses(inst, mut uses)
+                let hits: u64 = 0u64
+                for u in uses { if aliases.contains(u) { hits += 1u64 } }
+                if hits == 0u64 { continue }
+                let key = (bi << 32u64) | ii
+                match inst {
+                    .Narrow { dst, src, .. } if hits == 1u64 && aliases.contains(src) && aliases.contains(dst) => {
+                        drop_insts.insert(key)
+                    },
+                    .TypeGuard { dst, src, kind: .IsShape { shape_id: gsid } } if hits == 1u64 && aliases.contains(src) => {
+                        guard_repls.insert(key, (dst, gsid, gsid == sid))
+                    },
+                    .FieldGet { dst, obj: go, shape_id: gs, field_idx, tv } if hits == 1u64 && aliases.contains(go) && gs < m.shapes.len() => {
+                        let fi = field_idx.to_u64()
+                        if fi >= m.shapes[gs].fields.len() { ok = false; break }
+                        let nid = m.shapes[gs].fields[fi].name_id
+                        if nid >= m.strings.len() { ok = false; break }
+                        let fname = m.strings[nid]
+                        match init_fields.lookup(fname) {
+                            .Some((fval, ftv)) if !rc_touched.contains(dst) && !rc_touched.contains(fval) && !aliases.contains(fval) && (tv.ty == .Dynamic || (tv.ty == ftv.ty && tv.rc != .Unboxed)) => {
+                                read_subst.insert(dst, fval)
+                                drop_insts.insert(key)
+                            },
+                            _ => { ok = false; break },
+                        }
+                    },
+                    .IcGet { dst, obj: go, name_id, tv, .. } if hits == 1u64 && aliases.contains(go) && name_id < m.strings.len() => {
+                        let fname = m.strings[name_id]
+                        match init_fields.lookup(fname) {
+                            .Some((fval, ftv)) if !rc_touched.contains(dst) && !rc_touched.contains(fval) && !aliases.contains(fval) && (tv.ty == .Dynamic || (tv.ty == ftv.ty && tv.rc != .Unboxed)) => {
+                                read_subst.insert(dst, fval)
+                                drop_insts.insert(key)
+                            },
+                            _ => { ok = false; break },
+                        }
+                    },
+                    _ => { ok = false; break },
+                }
+            }
+        }
+        if !ok { continue }
+        for ii in oii..init_end {
+            drop_insts.insert((obi << 32u64) | ii)
+        }
+        for bi in 0u64..f.blocks.len() {
+            let out_insts: Vec<SsaInst> = []
+            for ii in 0u64..f.blocks[bi].insts.len() {
+                let key = (bi << 32u64) | ii
+                if drop_insts.contains(key) { continue }
+                if guard_repls.lookup(key) is .Some((gdst, _, gval)) {
+                    out_insts.push(.ConstBool { dst: gdst, val: gval })
+                    continue
+                }
+                out_insts.push(opt_col_subst_val_in_inst(f.blocks[bi].insts[ii], read_subst))
+            }
+            f.blocks[bi].insts = move out_insts
+            f.blocks[bi].term = opt_col_subst_val_in_term(f.blocks[bi].term, read_subst)
+        }
+        changed = true
+        break
+    }
+    if changed {
+        let _ = opt_col_fold_uniform_block_params(mut f)
+    }
+    changed
+}
