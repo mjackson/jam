@@ -81,6 +81,7 @@ priv struct OptHsMethodClass {
 priv struct OptHsFnLocalInfo {
     val_tv: Map<u64, SsaTypedVal>
     fresh_allocs: Set<u64>
+    fresh_arrays: Set<u64>
     global_ns_vals: Map<u64, u8>
     local_cells: Set<u64>
     strict_param_alias: Map<u64, u64>
@@ -1754,6 +1755,7 @@ priv fn opt_hs_prop_alias_edge(
 priv fn opt_hs_build_fn_local_info(m: SsaModule, f: SsaFunc, ta_cap_pidxs: Map<u64, bool>) -> OptHsFnLocalInfo {
     let val_tv: Map<u64, SsaTypedVal> = Map.new()
     let fresh_allocs: Set<u64> = Set.new()
+    let fresh_arrays: Set<u64> = Set.new()
     let const_strs: Map<u64, u64> = Map.new()
     let global_ns_vals: Map<u64, u8> = Map.new()
     let local_cells: Set<u64> = Set.new()
@@ -1831,6 +1833,7 @@ priv fn opt_hs_build_fn_local_info(m: SsaModule, f: SsaFunc, ta_cap_pidxs: Map<u
                 },
                 .ArrayNew { dst, tier, .. } => {
                     fresh_allocs.insert(dst)
+                    fresh_arrays.insert(dst)
                     if tier == .QuickJsHeap {
                         qjs_arrays.insert(dst)
                     }
@@ -1865,6 +1868,7 @@ priv fn opt_hs_build_fn_local_info(m: SsaModule, f: SsaFunc, ta_cap_pidxs: Map<u
 
     let chg = true
     let iter = 0u64
+    let fresh_arr_slot: Map<u64, bool> = Map.new()
     while chg && iter < 32u64 {
         chg = false
         iter += 1u64
@@ -1875,6 +1879,9 @@ priv fn opt_hs_build_fn_local_info(m: SsaModule, f: SsaFunc, ta_cap_pidxs: Map<u
                     .Narrow { dst, src, .. } | .RcDup { dst, src } => {
                         if fresh_allocs.contains(src) {
                             if fresh_allocs.insert(dst) { chg = true }
+                        }
+                        if fresh_arrays.contains(src) {
+                            if fresh_arrays.insert(dst) { chg = true }
                         }
                         if global_ns_vals.lookup(src) is .Some(nk) && global_ns_vals.lookup(dst) is .None {
                             global_ns_vals.insert(dst, nk)
@@ -1898,6 +1905,11 @@ priv fn opt_hs_build_fn_local_info(m: SsaModule, f: SsaFunc, ta_cap_pidxs: Map<u
                         }
                     },
                     .StoreLocal { slot, src } => {
+                        if fresh_arrays.contains(src) {
+                            if fresh_arr_slot.lookup(slot) is .None { fresh_arr_slot.insert(slot, true); chg = true }
+                        } else if fresh_arr_slot.lookup(slot) != .Some(false) {
+                            fresh_arr_slot.insert(slot, false); chg = true
+                        }
                         if !poison_slot.contains(slot) {
                             if !poison_alias.contains(src) && strict_param_alias.lookup(src) is .Some(pm) {
                                 let prev = slot_param_alias.lookup(slot) ?? 0u64
@@ -1913,6 +1925,7 @@ priv fn opt_hs_build_fn_local_info(m: SsaModule, f: SsaFunc, ta_cap_pidxs: Map<u
                         }
                     },
                     .LoadLocal { dst, slot, .. } => {
+                        if fresh_arr_slot.lookup(slot) == .Some(true) && fresh_arrays.insert(dst) { chg = true }
                         if poison_slot.contains(slot) {
                             if opt_hs_poison_val(dst, mut strict_param_alias, mut poison_alias) { chg = true }
                         } else if slot_param_alias.lookup(slot) is .Some(pm) {
@@ -2013,6 +2026,7 @@ priv fn opt_hs_build_fn_local_info(m: SsaModule, f: SsaFunc, ta_cap_pidxs: Map<u
     OptHsFnLocalInfo {
         val_tv: move val_tv,
         fresh_allocs: move fresh_allocs,
+        fresh_arrays: move fresh_arrays,
         global_ns_vals: move global_ns_vals,
         local_cells: move local_cells,
         strict_param_alias: move strict_param_alias,
@@ -2062,6 +2076,8 @@ priv struct OptHsCwSafety {
     fn_is_ctor: Set<u64>
     ctor_fields: Map<u64, Map<str, bool>>
     ctor_dyn_write: Set<u64>
+    ctor_unsafe_this: Set<u64>
+    ctor_may_ret_nonfresh: Set<u64>
     ctor_super: Map<u64, u64>
     has_global_non_scalar_write: bool = false
     has_dyn_obj_write: bool = false
@@ -2076,6 +2092,56 @@ priv fn opt_hs_is_readonly_global_name(s: str) -> bool {
         || s == "JSON" || s == "Object" || s == "Array" || s == "RegExp"
         || s == "parseInt" || s == "parseFloat" || s == "isNaN" || s == "isFinite"
         || s == "Error" || s == "TypeError" || s == "RangeError" || s == "SyntaxError"
+}
+
+priv fn opt_hs_is_pure_coercion_global(m: SsaModule, const_strs: Map<u64, u64>, arg: u64) -> bool {
+    if const_strs.lookup(arg) is .Some(sid) && sid < m.strings.len() {
+        let s = m.strings[sid]
+        return s == "String" || s == "Number" || s == "Boolean"
+            || s == "parseInt" || s == "parseFloat" || s == "isNaN" || s == "isFinite"
+    }
+    false
+}
+
+priv fn opt_hs_collect_pure_coercion_vals(m: SsaModule, f: SsaFunc) -> Set<u64> {
+    let cs: Map<u64, u64> = Map.new()
+    let out: Set<u64> = Set.new()
+    let slot_ok: Map<u64, bool> = Map.new()
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .ConstStr { dst, str_id } { cs.insert(dst, str_id) }
+        }
+    }
+    let chg = true
+    let iter = 0u64
+    while chg && iter < 16u64 {
+        chg = false
+        iter += 1u64
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .IntrinsicCall { dst, intrinsic_id, args, .. } if intrinsic_id == 0x10000u32 && !args.is_empty() => {
+                        if opt_hs_is_pure_coercion_global(m, cs, args[0]) && out.insert(dst) { chg = true }
+                    },
+                    .Narrow { dst, src, .. } | .RcDup { dst, src } => {
+                        if out.contains(src) && out.insert(dst) { chg = true }
+                    },
+                    .StoreLocal { slot, src } => {
+                        if out.contains(src) {
+                            if slot_ok.lookup(slot) is .None { slot_ok.insert(slot, true); chg = true }
+                        } else if slot_ok.lookup(slot) != .Some(false) {
+                            slot_ok.insert(slot, false); chg = true
+                        }
+                    },
+                    .LoadLocal { dst, slot, .. } => {
+                        if slot_ok.lookup(slot) == .Some(true) && out.insert(dst) { chg = true }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    move out
 }
 
 priv fn opt_hs_collect_imm_fn_bindings(m: SsaModule) -> (Map<u64, u64>, Set<u64>, Map<u64, u64>) {
@@ -2099,62 +2165,95 @@ priv fn opt_hs_collect_imm_fn_bindings(m: SsaModule) -> (Map<u64, u64>, Set<u64>
 
     let init_ids = opt_hs_init_fn_ids(m)
     let bid_fn: Map<u64, u64> = Map.new()
+    let pending_supers: Vec<(u64, u64)> = []
     for init_id in init_ids {
         let init_fi = opt_hs_find_fn_idx(m, init_id) ?? { continue }
         let f = m.functions[init_fi]
         let val_fn: Map<u64, u64> = Map.new()
         let slot_fn: Map<u64, u64> = Map.new()
         let slot_bad: Set<u64> = Set.new()
-        for b in f.blocks {
-            for inst in b.insts {
-                match inst {
-                    .MakeClosure { dst, fn_id, .. } => { val_fn.insert(dst, fn_id) },
-                    .NewClass { dst, ctor_fn_id, super_ctor, .. } => {
-                        val_fn.insert(dst, ctor_fn_id)
-                        if super_ctor is .Some(sc) {
-                            if val_fn.lookup(sc) is .Some(sfn) {
-                                ctor_super.insert(ctor_fn_id, sfn)
+        let ichg = true
+        let iiter = 0u64
+        while ichg && iiter < 16u64 {
+            ichg = false
+            iiter += 1u64
+            for b in f.blocks {
+                for inst in b.insts {
+                    match inst {
+                        .MakeClosure { dst, fn_id, .. } => {
+                            if val_fn.lookup(dst) is .None { val_fn.insert(dst, fn_id); ichg = true }
+                        },
+                        .NewClass { dst, ctor_fn_id, super_ctor, .. } => {
+                            if val_fn.lookup(dst) is .None { val_fn.insert(dst, ctor_fn_id); ichg = true }
+                            if super_ctor is .Some(sc) {
+                                if val_fn.lookup(sc) is .Some(sfn) {
+                                    if ctor_super.lookup(ctor_fn_id) is .None {
+                                        ctor_super.insert(ctor_fn_id, sfn)
+                                        ichg = true
+                                    }
+                                } else {
+                                    pending_supers.push((ctor_fn_id, sc))
+                                }
                             }
-                        }
-                    },
-                    .Narrow { dst, src, .. } | .RcDup { dst, src } => {
-                        if val_fn.lookup(src) is .Some(fid) { val_fn.insert(dst, fid) }
-                    },
-                    .StoreLocal { slot, src } => {
-                        if val_fn.lookup(src) is .Some(fid) && !slot_bad.contains(slot) {
-                            if slot_fn.lookup(slot) is .Some(prev) && prev != fid {
-                                slot_fn.remove(slot); slot_bad.insert(slot)
+                        },
+                        .Narrow { dst, src, .. } | .RcDup { dst, src } => {
+                            if val_fn.lookup(src) is .Some(fid) && val_fn.lookup(dst) is .None {
+                                val_fn.insert(dst, fid); ichg = true
+                            }
+                        },
+                        .StoreLocal { slot, src } => {
+                            if val_fn.lookup(src) is .Some(fid) && !slot_bad.contains(slot) {
+                                if slot_fn.lookup(slot) is .Some(prev) && prev != fid {
+                                    slot_fn.remove(slot); slot_bad.insert(slot); ichg = true
+                                } else if slot_fn.lookup(slot) is .None {
+                                    slot_fn.insert(slot, fid); ichg = true
+                                }
+                            } else if slot_fn.lookup(slot) is .Some(_) {
+                                slot_fn.remove(slot); slot_bad.insert(slot); ichg = true
                             } else {
-                                slot_fn.insert(slot, fid)
+                                slot_bad.insert(slot)
                             }
-                        } else {
-                            slot_fn.remove(slot); slot_bad.insert(slot)
-                        }
-                    },
-                    .LoadLocal { dst, slot, .. } => {
-                        if !slot_bad.contains(slot) && slot_fn.lookup(slot) is .Some(fid) {
-                            val_fn.insert(dst, fid)
-                        }
-                    },
-                    .ModuleGet { dst, binding_id, .. } => {
-                        if bid_fn.lookup(binding_id) is .Some(fid) { val_fn.insert(dst, fid) }
-                    },
-                    .ModuleSet { binding_id, val } => {
-                        let c = (mod_counts.lookup(binding_id) ?? 0u64) + 1u64
-                        mod_counts.insert(binding_id, c)
-                        if c > 1u64 {
-                            poisoned_bids.insert(binding_id)
-                        } else if val_fn.lookup(val) is .Some(fid) {
-                            mod_candidate.insert(binding_id, fid)
-                            bid_fn.insert(binding_id, fid)
-                        } else {
-                            poisoned_bids.insert(binding_id)
-                        }
-                    },
-                    _ => {},
+                        },
+                        .LoadLocal { dst, slot, .. } => {
+                            if !slot_bad.contains(slot) && slot_fn.lookup(slot) is .Some(fid) && val_fn.lookup(dst) is .None {
+                                val_fn.insert(dst, fid); ichg = true
+                            }
+                        },
+                        .ModuleGet { dst, binding_id, .. } => {
+                            if bid_fn.lookup(binding_id) is .Some(fid) && val_fn.lookup(dst) is .None {
+                                val_fn.insert(dst, fid); ichg = true
+                            }
+                        },
+                        .ModuleSet { binding_id, val } => {
+                            if iiter == 1u64 {
+                                let c = (mod_counts.lookup(binding_id) ?? 0u64) + 1u64
+                                mod_counts.insert(binding_id, c)
+                                if c > 1u64 {
+                                    poisoned_bids.insert(binding_id)
+                                } else if val_fn.lookup(val) is .Some(fid) {
+                                    mod_candidate.insert(binding_id, fid)
+                                    bid_fn.insert(binding_id, fid)
+                                } else {
+                                    poisoned_bids.insert(binding_id)
+                                }
+                            } else if !poisoned_bids.contains(binding_id) && mod_candidate.lookup(binding_id) is .None {
+                                if val_fn.lookup(val) is .Some(fid) {
+                                    mod_candidate.insert(binding_id, fid)
+                                    bid_fn.insert(binding_id, fid)
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
                 }
             }
         }
+        for ps in pending_supers {
+            if ctor_super.lookup(ps.0) is .None && val_fn.lookup(ps.1) is .Some(sfn) {
+                ctor_super.insert(ps.0, sfn)
+            }
+        }
+        pending_supers = []
     }
     // Check non-init functions do not overwrite candidate bindings.
     let init_set: Set<u64> = Set.new()
@@ -2182,6 +2281,7 @@ priv fn opt_hs_collect_imm_fn_bindings(m: SsaModule) -> (Map<u64, u64>, Set<u64>
 priv fn opt_hs_trace_local_fns_and_ctors(
     f: SsaFunc,
     imm_fn_bindings: Map<u64, u64>,
+    ctor_may_ret_nonfresh: Set<u64>,
 ) -> (Map<u64, u64>, Map<u64, u64>) {
     let val_fn: Map<u64, u64> = Map.new()
     let val_ctor_cls: Map<u64, u64> = Map.new()
@@ -2209,7 +2309,10 @@ priv fn opt_hs_trace_local_fns_and_ctors(
                         }
                     },
                     .Construct { dst, ctor, .. } => {
-                        if val_fn.lookup(ctor) is .Some(cfid) && val_ctor_class_absent(val_ctor_cls, dst) {
+                        if val_fn.lookup(ctor) is .Some(cfid)
+                            && !ctor_may_ret_nonfresh.contains(cfid)
+                            && val_ctor_class_absent(val_ctor_cls, dst)
+                        {
                             val_ctor_cls.insert(dst, cfid); chg = true
                         }
                     },
@@ -2286,24 +2389,30 @@ priv fn opt_hs_collect_cw_safety(
         fn_is_ctor: fn_is_ctor.clone(),
         ctor_fields: Map.new(),
         ctor_dyn_write: Set.new(),
+        ctor_unsafe_this: Set.new(),
+        ctor_may_ret_nonfresh: Set.new(),
         ctor_super: ctor_super.clone(),
         non_ctor_mutated_fields: Map.new(),
     }
 
-    // Also inspect all class constructors' own `this` field sets (even if also initialized via super).
-    let shape_fields_by_id: Map<u64, Set<str>> = Map.new()
-    for si in 0..m.shapes.len() {
-        let fset: Set<str> = Set.new()
-        for fd in m.shapes[si].fields {
-            if fd.name_id < m.strings.len() {
-                fset.insert(m.strings[fd.name_id].clone())
+    // Detect if any init fn is ever called from a non-init fn (then its ModuleSets count!).
+    let called_inits: Set<u64> = Set.new()
+    for f in m.functions {
+        if init_set.contains(f.id) { continue }
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .CallDirect { fn_id, .. } && init_set.contains(fn_id) {
+                    called_inits.insert(fn_id)
+                }
+            }
+            if b.term is .Invoke { fn_id, .. } && init_set.contains(fn_id) {
+                called_inits.insert(fn_id)
             }
         }
-        shape_fields_by_id.insert(si, move fset)
     }
 
     for f in m.functions {
-        if init_set.contains(f.id) { continue }
+        let is_uncalled_init = init_set.contains(f.id) && !called_inits.contains(f.id)
         let is_ctor = fn_is_ctor.contains(f.id)
         let this_vals: Set<u64> = Set.new()
         if f.has_this && !f.blocks.is_empty() && !f.blocks[0].params.is_empty() {
@@ -2382,6 +2491,24 @@ priv fn opt_hs_collect_cw_safety(
                 }
             }
         }
+        // Check if ctor has SuperCall or returns a non-fresh/non-scalar/non-this value.
+        let ctor_this_fresh = is_ctor
+        if is_ctor {
+            for b in f.blocks {
+                for inst in b.insts {
+                    if inst is .SuperCall { .. } {
+                        cw.ctor_unsafe_this.insert(f.id)
+                        cw.ctor_may_ret_nonfresh.insert(f.id)
+                        ctor_this_fresh = false
+                    }
+                }
+                if b.term is .Ret { val: .Some(rv) } {
+                    if !opt_hs_val_is_scalar(val_tv, rv) && !fresh_allocs.contains(rv) && !this_vals.contains(rv) {
+                        cw.ctor_may_ret_nonfresh.insert(f.id)
+                    }
+                }
+            }
+        }
         // Record any non-local/escaping cell or global or non-fresh non-scalar write.
         for b in f.blocks {
             for inst in b.insts {
@@ -2391,7 +2518,7 @@ priv fn opt_hs_collect_cw_safety(
                         cw.has_global_non_scalar_write = true
                     },
                     .ModuleSet { val, .. } => {
-                        if !opt_hs_val_is_scalar(val_tv, val) {
+                        if !is_uncalled_init && !opt_hs_val_is_scalar(val_tv, val) {
                             cw.has_global_non_scalar_write = true
                         }
                     },
@@ -2409,8 +2536,8 @@ priv fn opt_hs_collect_cw_safety(
                             ctor_fset.insert(fname.clone(), true)
                         }
                         if !opt_hs_val_is_scalar(val_tv, val) && !fresh_allocs.contains(obj) {
-                            if is_ctor && this_vals.contains(obj) {
-                                // Constructor writing to brand-new `this`.
+                            if ctor_this_fresh && this_vals.contains(obj) {
+                                // Constructor writing to guaranteed-fresh `this`.
                             } else if !fname.is_empty() {
                                 cw.non_ctor_mutated_fields.insert(fname, true)
                             } else {
@@ -2424,8 +2551,8 @@ priv fn opt_hs_collect_cw_safety(
                             ctor_fset.insert(fname.clone(), true)
                         }
                         if !opt_hs_val_is_scalar(val_tv, val) && !fresh_allocs.contains(obj) {
-                            if is_ctor && this_vals.contains(obj) {
-                                // Constructor writing to brand-new `this`.
+                            if ctor_this_fresh && this_vals.contains(obj) {
+                                // Constructor writing to guaranteed-fresh `this`.
                             } else if !fname.is_empty() {
                                 cw.non_ctor_mutated_fields.insert(fname, true)
                             } else {
@@ -2438,17 +2565,28 @@ priv fn opt_hs_collect_cw_safety(
                             cw.ctor_dyn_write.insert(f.id)
                         }
                         if (!opt_hs_val_is_scalar(val_tv, val) || !opt_hs_val_is_scalar(val_tv, key)) && !fresh_allocs.contains(obj) {
-                            if is_ctor && this_vals.contains(obj) {
+                            if ctor_this_fresh && this_vals.contains(obj) {
                                 // Fresh ctor `this`.
-                            } else if opt_hs_val_is_scalar(val_tv, key) {
-                                cw.has_non_fresh_arr_write = true
                             } else {
-                                cw.has_dyn_obj_write = true
+                                let is_proven_arr = match val_tv.lookup(obj) {
+                                    .Some(otv) => otv.prov == .Proven && match otv.ty { .Array { .. } => true, _ => false },
+                                    .None => false,
+                                }
+                                if is_proven_arr && opt_hs_val_is_scalar(val_tv, key) {
+                                    cw.has_non_fresh_arr_write = true
+                                } else {
+                                    cw.has_dyn_obj_write = true
+                                }
                             }
                         }
                     },
                     .ArraySet { arr, val, .. } | .ArrayPush { arr, val, .. } => {
                         if !opt_hs_val_is_scalar(val_tv, val) && !fresh_allocs.contains(arr) {
+                            cw.has_non_fresh_arr_write = true
+                        }
+                    },
+                    .ArraySpread { dst_arr, .. } => {
+                        if !fresh_allocs.contains(dst_arr) {
                             cw.has_non_fresh_arr_write = true
                         }
                     },
@@ -2478,7 +2616,9 @@ priv fn opt_hs_collect_cw_safety(
                                 if !fresh_allocs.contains(recv) {
                                     cw.has_non_fresh_map_set_write = true
                                 }
-                            } else if mn == "assign" || mn == "defineProperty" || mn == "defineProperties" || mn == "setPrototypeOf" {
+                            } else if mn == "assign" || mn == "defineProperty" || mn == "defineProperties"
+                                || mn == "setPrototypeOf" || mn == "call" || mn == "apply" || mn == "bind"
+                            {
                                 cw.has_global_non_scalar_write = true
                             }
                         }
@@ -2488,6 +2628,12 @@ priv fn opt_hs_collect_cw_safety(
                             if args.len() < 2u64 || !opt_hs_val_is_scalar(val_tv, args[1]) {
                                 cw.has_global_non_scalar_write = true
                             }
+                        } else if intrinsic_id == 0x1001Eu32 { // OBJ_SPREAD
+                            if args.is_empty() || !fresh_allocs.contains(args[0]) {
+                                cw.has_dyn_obj_write = true
+                            }
+                        } else if intrinsic_id == 0x1001Fu32 || intrinsic_id == 0x10021u32 { // CALL_SPREAD / CONSTRUCT_SPREAD
+                            cw.has_global_non_scalar_write = true
                         } else if intrinsic_id == SSA_INTR_ARENA_FIELD_SET {
                             if args.len() >= 2u64 && !opt_hs_val_is_scalar(val_tv, args[1]) && !fresh_allocs.contains(args[0]) {
                                 cw.has_unknown_non_scalar_store = true
@@ -2507,28 +2653,27 @@ priv fn opt_hs_collect_cw_safety(
             cw.ctor_fields.insert(f.id, move ctor_fset)
         }
     }
-    // Include any superclass fields in derived constructors' field sets.
-    for _ in 0..8 {
-        let chg = false
+    // Propagate superclass fields and safety flags to fixpoint.
+    let schg = true
+    while schg {
+        schg = false
         for cid in cw.ctor_super.keys() {
             let sid = cw.ctor_super.lookup(cid) ?? { continue }
-            if cw.ctor_dyn_write.contains(sid) && cw.ctor_dyn_write.insert(cid) {
-                chg = true
-            }
+            if cw.ctor_dyn_write.contains(sid) && cw.ctor_dyn_write.insert(cid) { schg = true }
+            if cw.ctor_unsafe_this.contains(sid) && cw.ctor_unsafe_this.insert(cid) { schg = true }
+            if cw.ctor_may_ret_nonfresh.contains(sid) && cw.ctor_may_ret_nonfresh.insert(cid) { schg = true }
             if cw.ctor_fields.lookup(sid) is .Some(sfs) {
                 let cfs = cw.ctor_fields.lookup(cid) ?? Map.new()
                 let added = false
                 for fnm in sfs.keys() {
                     if cfs.lookup(fnm) is .None {
-                        cfs.insert(fnm.clone(), true); added = true; chg = true
+                        cfs.insert(fnm.clone(), true); added = true; schg = true
                     }
                 }
                 if added { cw.ctor_fields.insert(cid, move cfs) }
             }
         }
-        if !chg { break }
     }
-    let _ = shape_fields_by_id
     move cw
 }
 
@@ -2536,6 +2681,7 @@ priv fn opt_hs_cw_outer_val_safe(
     idx: OptHsIndex,
     local_fn_vals: Map<u64, u64>,
     local_ctor_class: Map<u64, u64>,
+    callee_summaries: Map<u64, OptHsCalleeSummary>,
     cw: OptHsCwSafety,
     v: u64,
 ) -> bool {
@@ -2545,8 +2691,11 @@ priv fn opt_hs_cw_outer_val_safe(
     if idx.global_ns_vals.lookup(v) is .Some(nk) && nk != 0u8 {
         return true
     }
-    if local_fn_vals.lookup(v) is .Some(_) {
-        return true
+    if local_fn_vals.lookup(v) is .Some(fid) {
+        return match callee_summaries.lookup(fid) {
+            .Some(csum) => !csum.writes_outer_state && !csum.has_direct_outer_write && csum.mutated_param_mask == 0u64,
+            .None => false,
+        }
     }
     if opt_hs_is_ta_val(idx.val_tv, v) || idx.imm_ta_vals.contains(v) {
         return true
@@ -2564,27 +2713,11 @@ priv fn opt_hs_cw_outer_val_safe(
         }
     }
     if local_ctor_class.lookup(v) is .Some(cid) {
-        if cw.ctor_dyn_write.contains(cid) { return false }
-        if cw.ctor_fields.lookup(cid) is .Some(fset) {
-            for fnm in cw.non_ctor_mutated_fields.keys() {
-                if fset.lookup(fnm) is .Some(_) {
-                    return false
-                }
-                // Reject if mutated field isn't declared on any other class constructor
-                // (prevents sound escape via adding a brand-new expando field to `v`).
-                let owned_by_other = false
-                for ocid in cw.ctor_fields.keys() {
-                    if ocid != cid {
-                        if cw.ctor_fields.lookup(ocid) is .Some(ofs) && ofs.lookup(fnm) is .Some(_) {
-                            owned_by_other = true
-                            break
-                        }
-                    }
-                }
-                if !owned_by_other {
-                    return false
-                }
-            }
+        if cw.ctor_dyn_write.contains(cid) || cw.ctor_unsafe_this.contains(cid) || cw.ctor_may_ret_nonfresh.contains(cid) {
+            return false
+        }
+        // Fail closed when any non-ctor field write exists (expando writes can hit any class instance).
+        if cw.non_ctor_mutated_fields.is_empty() && cw.ctor_fields.lookup(cid) is .Some(_) {
             return true
         }
     }
@@ -2596,16 +2729,25 @@ priv fn opt_hs_cw_call_safe(
     body_set: Set<u64>,
     local_fn_vals: Map<u64, u64>,
     local_ctor_class: Map<u64, u64>,
+    callee_summaries: Map<u64, OptHsCalleeSummary>,
     cw: OptHsCwSafety,
     has_custom_coercion: bool,
     outer_vals: Vec<u64>,
 ) -> bool {
-    if has_custom_coercion || cw.has_global_non_scalar_write || cw.has_dyn_obj_write || cw.has_unknown_non_scalar_store {
+    // B1: indirect/unknown calls may capture or reach any mutable non-fresh container in the closed world.
+    if has_custom_coercion
+        || cw.has_global_non_scalar_write
+        || cw.has_dyn_obj_write
+        || cw.has_unknown_non_scalar_store
+        || cw.has_non_fresh_arr_write
+        || cw.has_non_fresh_map_set_write
+        || !cw.non_ctor_mutated_fields.is_empty()
+    {
         return false
     }
     for v in outer_vals {
         if opt_hs_is_outer_val(idx, body_set, v) && !opt_hs_val_is_scalar(idx.val_tv, v) {
-            if !opt_hs_cw_outer_val_safe(idx, local_fn_vals, local_ctor_class, cw, v) {
+            if !opt_hs_cw_outer_val_safe(idx, local_fn_vals, local_ctor_class, callee_summaries, cw, v) {
                 return false
             }
         }
@@ -2633,9 +2775,11 @@ priv fn opt_hs_build_callee_arena_summaries(
     let iter = 0u64
     let changed = true
     let local_fn_maps: Vec<Map<u64, u64>> = []
+    let pure_coercions: Vec<Set<u64>> = []
     for fi in 0..n_fns {
-        let (lfn, _) = opt_hs_trace_local_fns_and_ctors(m.functions[fi], cw.imm_fn_bindings)
+        let (lfn, _) = opt_hs_trace_local_fns_and_ctors(m.functions[fi], cw.imm_fn_bindings, cw.ctor_may_ret_nonfresh)
         local_fn_maps.push(move lfn)
+        pure_coercions.push(opt_hs_collect_pure_coercion_vals(m, m.functions[fi]))
     }
     while changed && iter < 64u64 {
         changed = false
@@ -2681,16 +2825,19 @@ priv fn opt_hs_build_callee_arena_summaries(
                                     let pk = if c_has_this { k + 1u64 } else { k }
                                     if pk >= 64u64 {
                                         next.writes_outer_state = true
+                                        next.has_direct_outer_write = true
                                     } else if (csum.mutated_param_mask & (1u64 << pk)) != 0u64 {
                                         if !info.poison_alias.contains(a) && info.strict_param_alias.lookup(a) is .Some(pm) {
                                             next.mutated_param_mask = next.mutated_param_mask | pm
                                         } else {
                                             next.writes_outer_state = true
+                                            next.has_direct_outer_write = true
                                         }
                                     }
                                 }
                             } else {
                                 next.writes_outer_state = true
+                                next.has_direct_outer_write = true
                             }
                         },
                         .SuperCall { super_ctor, args, .. } => {
@@ -2704,6 +2851,7 @@ priv fn opt_hs_build_callee_arena_summaries(
                                         next.mutated_param_mask = next.mutated_param_mask | 1u64
                                     } else {
                                         next.writes_outer_state = true
+                                        next.has_direct_outer_write = true
                                     }
                                 }
                                 for k in 0..args.len() {
@@ -2714,21 +2862,33 @@ priv fn opt_hs_build_callee_arena_summaries(
                                     let pk = if s_has_this { k + 1u64 } else { k }
                                     if pk >= 64u64 {
                                         next.writes_outer_state = true
+                                        next.has_direct_outer_write = true
                                     } else if (csum.mutated_param_mask & (1u64 << pk)) != 0u64 {
                                         if !info.poison_alias.contains(a) && info.strict_param_alias.lookup(a) is .Some(pm) {
                                             next.mutated_param_mask = next.mutated_param_mask | pm
                                         } else {
                                             next.writes_outer_state = true
+                                            next.has_direct_outer_write = true
                                         }
                                     }
                                 }
                             } else {
                                 next.writes_outer_state = true
+                                next.has_direct_outer_write = true
                             }
                         },
-                        .CallIndirect { .. }
-                        | .NewClass { .. } => {
+                        .CallIndirect { callee, .. } => {
+                            next.may_alloc_qjs = true
+                            if !has_custom_coercion && pure_coercions[fi].contains(callee) {
+                                // Pure frozen global coercion builtin (e.g. String(x), Number(x)).
+                            } else {
+                                next.writes_outer_state = true
+                                next.has_direct_outer_write = true
+                            }
+                        },
+                        .NewClass { .. } => {
                             next.writes_outer_state = true
+                            next.has_direct_outer_write = true
                             next.may_alloc_qjs = true
                         },
                         .CellSet { cell, val } => {
@@ -2796,11 +2956,13 @@ priv fn opt_hs_build_callee_arena_summaries(
                                         }
                                         if k >= 64u64 {
                                             next.writes_outer_state = true
+                                            next.has_direct_outer_write = true
                                         } else if (csum.mutated_param_mask & (1u64 << k)) != 0u64 {
                                             if !info.poison_alias.contains(a) && info.strict_param_alias.lookup(a) is .Some(pm) {
                                                 next.mutated_param_mask = next.mutated_param_mask | pm
                                             } else {
                                                 next.writes_outer_state = true
+                                                next.has_direct_outer_write = true
                                             }
                                         }
                                     }
@@ -2812,7 +2974,16 @@ priv fn opt_hs_build_callee_arena_summaries(
                             if mcls.allocs_arena { next.may_alloc_arena = true }
                             if mcls.allocs_qjs || !opt_hs_is_unboxed_scalar(tv) { next.may_alloc_qjs = true }
                             if !mcls.allowed {
-                                next.writes_outer_state = true
+                                let is_fresh_arr_push = !has_custom_coercion
+                                    && info.fresh_arrays.contains(recv)
+                                    && name_id < m.strings.len()
+                                    && m.strings[name_id] == "push"
+                                if is_fresh_arr_push {
+                                    next.may_alloc_arena = true
+                                } else {
+                                    next.writes_outer_state = true
+                                    next.has_direct_outer_write = true
+                                }
                             } else if mcls.mutates_recv {
                                 opt_hs_mark_mutated_target(info, recv, mut next)
                                 for a in args {
@@ -2827,6 +2998,7 @@ priv fn opt_hs_build_callee_arena_summaries(
                             } else if intrinsic_id == SSA_INTR_ARENA_FIELD_SET {
                                 if args.len() < 2u64 {
                                     next.writes_outer_state = true
+                                    next.has_direct_outer_write = true
                                 } else if !opt_hs_val_is_scalar(info.val_tv, args[1]) {
                                     opt_hs_mark_mutated_target(info, args[0], mut next)
                                     opt_hs_mark_stored_val(info, args[0], args[1], mut next)
@@ -2856,11 +3028,13 @@ priv fn opt_hs_build_callee_arena_summaries(
                                 }
                                 if k >= 64u64 {
                                     next.writes_outer_state = true
+                                    next.has_direct_outer_write = true
                                 } else if (csum.mutated_param_mask & (1u64 << k)) != 0u64 {
                                     if !info.poison_alias.contains(a) && info.strict_param_alias.lookup(a) is .Some(pm) {
                                         next.mutated_param_mask = next.mutated_param_mask | pm
                                     } else {
                                         next.writes_outer_state = true
+                                        next.has_direct_outer_write = true
                                     }
                                 }
                             }
@@ -3123,7 +3297,7 @@ priv fn opt_hs_check_loop(
                             }
                             if csum.writes_outer_state {
                                 if !csum.has_direct_outer_write
-                                    && opt_hs_cw_call_safe(idx, lp.body_set, local_fn_vals, local_ctor_class, cw, has_custom_coercion, args)
+                                    && opt_hs_cw_call_safe(idx, lp.body_set, local_fn_vals, local_ctor_class, callee_summaries, cw, has_custom_coercion, args)
                                 {
                                     has_arena_alloc = true
                                 } else {
@@ -3153,12 +3327,17 @@ priv fn opt_hs_check_loop(
                     }
                 },
                 .CallIndirect { callee, this_val, args, .. } => {
-                    let cw_vals: Vec<u64> = [callee, this_val]
-                    for a in args { cw_vals.push(a) }
-                    if opt_hs_cw_call_safe(idx, lp.body_set, local_fn_vals, local_ctor_class, cw, has_custom_coercion, cw_vals) {
+                    let is_pure_cg = !has_custom_coercion && opt_hs_collect_pure_coercion_vals(m, f).contains(callee)
+                    if is_pure_cg {
                         has_arena_alloc = true
                     } else {
-                        arena_eff_ok = false
+                        let cw_vals: Vec<u64> = [callee, this_val]
+                        for a in args { cw_vals.push(a) }
+                        if opt_hs_cw_call_safe(idx, lp.body_set, local_fn_vals, local_ctor_class, callee_summaries, cw, has_custom_coercion, cw_vals) {
+                            has_arena_alloc = true
+                        } else {
+                            arena_eff_ok = false
+                        }
                     }
                     if opt_hs_is_outer_ptr(idx, lp.body_set, callee)
                         || opt_hs_is_outer_ptr(idx, lp.body_set, this_val)
@@ -3196,7 +3375,7 @@ priv fn opt_hs_check_loop(
                     }
                     if ctor_ok {
                         has_arena_alloc = true
-                    } else if opt_hs_cw_call_safe(idx, lp.body_set, local_fn_vals, local_ctor_class, cw, has_custom_coercion, args) {
+                    } else if opt_hs_cw_call_safe(idx, lp.body_set, local_fn_vals, local_ctor_class, callee_summaries, cw, has_custom_coercion, args) {
                         has_arena_alloc = true
                     } else {
                         arena_eff_ok = false
@@ -3222,7 +3401,7 @@ priv fn opt_hs_check_loop(
                     }
                 },
                 .SuperCall { super_ctor, args, .. } => {
-                    if opt_hs_cw_call_safe(idx, lp.body_set, local_fn_vals, local_ctor_class, cw, has_custom_coercion, args) {
+                    if opt_hs_cw_call_safe(idx, lp.body_set, local_fn_vals, local_ctor_class, callee_summaries, cw, has_custom_coercion, args) {
                         has_arena_alloc = true
                     } else {
                         arena_eff_ok = false
@@ -3251,7 +3430,7 @@ priv fn opt_hs_check_loop(
                     if !mcls.allowed {
                         let cw_vals: Vec<u64> = [recv]
                         for a in args { cw_vals.push(a) }
-                        if opt_hs_cw_call_safe(idx, lp.body_set, local_fn_vals, local_ctor_class, cw, has_custom_coercion, cw_vals) {
+                        if opt_hs_cw_call_safe(idx, lp.body_set, local_fn_vals, local_ctor_class, callee_summaries, cw, has_custom_coercion, cw_vals) {
                             has_arena_alloc = true
                         } else {
                             arena_eff_ok = false
@@ -3833,7 +4012,7 @@ priv fn opt_handle_scope_func(
                     continue
                 }
                 let idx = opt_hs_index_func(m, cur, ta_cap_pidxs)
-                let (local_fn_vals, local_ctor_class) = opt_hs_trace_local_fns_and_ctors(cur, cw.imm_fn_bindings)
+                let (local_fn_vals, local_ctor_class) = opt_hs_trace_local_fns_and_ctors(cur, cw.imm_fn_bindings, cw.ctor_may_ret_nonfresh)
                 let (do_qjs, keep_phi_idxs, do_arena, arena_keep_idxs) = opt_hs_check_loop(m, cur, cfg, lp, idx, cat, callee_summaries, has_custom_coercion, cw, local_fn_vals, local_ctor_class, qjs_wrapped_ids, want_qjs, want_arena, mut stats)
                 if do_qjs || do_arena {
                     let body_ids: Vec<u64> = []
