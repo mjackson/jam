@@ -54,7 +54,8 @@ priv struct OptHsIndex {
     qjs_cells: Set<u64>
     qjs_arrays: Set<u64>
     arena_vals: Set<u64>
-    fresh_allocs: Set<u64>
+    fresh_origin_bb: Map<u64, u64>
+    global_ns_vals: Map<u64, u8>
     local_ptr_loads: Set<u64>
     arena_taint: Set<u64>
     imm_ta_vals: Set<u64>
@@ -77,9 +78,9 @@ priv struct OptHsMethodClass {
 }
 
 priv struct OptHsFnLocalInfo {
-    fn_id: u64
     val_tv: Map<u64, SsaTypedVal>
     fresh_allocs: Set<u64>
+    global_ns_vals: Map<u64, u8>
     local_cells: Set<u64>
     strict_param_alias: Map<u64, u64>
     poison_alias: Set<u64>
@@ -183,11 +184,8 @@ priv fn opt_hs_is_outer_val(idx: OptHsIndex, body_set: Set<u64>, v: u64) -> bool
 }
 
 priv fn opt_hs_is_fresh_loop_local(idx: OptHsIndex, body_set: Set<u64>, v: u64) -> bool {
-    if !idx.fresh_allocs.contains(v) {
-        return false
-    }
-    if idx.val_def_bb.lookup(v) is .Some(def_bi) {
-        return body_set.contains(def_bi)
+    if idx.fresh_origin_bb.lookup(v) is .Some(orig_bi) {
+        return body_set.contains(orig_bi)
     }
     false
 }
@@ -196,12 +194,84 @@ priv fn opt_hs_val_is_str_or_scalar(val_tv: Map<u64, SsaTypedVal>, v: u64) -> bo
     opt_hs_val_is_scalar(val_tv, v) || opt_hs_val_is_str_pu(val_tv, v)
 }
 
+priv fn opt_hs_global_ns_kind(m: SsaModule, const_strs: Map<u64, u64>, arg: u64) -> u8 {
+    if const_strs.lookup(arg) is .Some(str_id) && str_id < m.strings.len() {
+        let s = m.strings[str_id]
+        if s == "JSON" { return 1u8 }
+        if s == "Object" { return 2u8 }
+        if s == "Array" { return 3u8 }
+    }
+    0u8
+}
+
+// Returns proven builtin receiver kind:
+//   0 = unknown/custom (never allowlisted)
+//   1 = JSON namespace (GLOBAL_GET("JSON"))
+//   2 = Object namespace (GLOBAL_GET("Object"))
+//   3 = Array namespace (GLOBAL_GET("Array"))
+//   4 = String instance (.Str.P)
+//   5 = Array instance (.Array.P)
+//   6 = Map instance (.WebObj{Map}.P)
+//   7 = Set instance (.WebObj{Set}.P)
+//   8 = RegExp instance (.WebObj{RegExp}.P)
+priv fn opt_hs_recv_builtin_kind(
+    val_tv: Map<u64, SsaTypedVal>,
+    global_ns_vals: Map<u64, u8>,
+    recv: u64,
+) -> u8 {
+    if global_ns_vals.lookup(recv) is .Some(nk) && nk != 0u8 {
+        return nk
+    }
+    match val_tv.lookup(recv) {
+        .Some(tv) if tv.prov == .Proven => match tv.ty {
+            .Str => 4u8,
+            .Array { .. } => 5u8,
+            .WebObj { kind } => match kind {
+                .Map => 6u8,
+                .Set => 7u8,
+                .RegExp => 8u8,
+                _ => 0u8,
+            },
+            _ => 0u8,
+        },
+        _ => 0u8,
+    }
+}
+
+priv fn opt_hs_is_regexp_val(val_tv: Map<u64, SsaTypedVal>, v: u64) -> bool {
+    match val_tv.lookup(v) {
+        .Some(tv) => tv.prov == .Proven && tv.ty == .WebObj { kind: .RegExp },
+        .None => false,
+    }
+}
+
 priv fn opt_hs_module_has_custom_coercion(m: SsaModule) -> bool {
+    for s in m.strings {
+        if s == "toPrimitive" || s == "Symbol.toPrimitive" || s == "Symbol.iterator"
+            || s == "Symbol.match" || s == "Symbol.replace"
+        {
+            return true
+        }
+    }
     for f in m.functions {
         if f.name == "toJSON" || f.name == "valueOf" || f.name == "toString"
             || f.name.starts_with("get ") || f.name.starts_with("set ")
         {
             return true
+        }
+        let fn_val_tv: Map<u64, SsaTypedVal> = Map.new()
+        for b in f.blocks {
+            for p in b.params {
+                fn_val_tv.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+            }
+            for inst in b.insts {
+                if ssa_inst_def(inst) is .Some(d) {
+                    fn_val_tv.insert(d, ssa_inst_typed_val(inst))
+                }
+            }
+            if b.term is .Invoke { dst, tv, .. } {
+                fn_val_tv.insert(dst, tv)
+            }
         }
         for b in f.blocks {
             for inst in b.insts {
@@ -209,15 +279,34 @@ priv fn opt_hs_module_has_custom_coercion(m: SsaModule) -> bool {
                     .IcSet { name_id, .. } => {
                         if name_id < m.strings.len() {
                             let s = m.strings[name_id]
-                            if s == "toJSON" || s == "valueOf" || s == "toString" {
+                            if s == "toJSON" || s == "valueOf" || s == "toString"
+                                || s == "__proto__" || s == "defineProperty" || s == "defineProperties"
+                                || s == "toPrimitive" || s == "iterator" || s == "match" || s == "replace"
+                            {
                                 return true
                             }
+                        }
+                    },
+                    .IcSetElem { obj, key, .. } => {
+                        let is_safe = match fn_val_tv.lookup(obj) {
+                            .Some(otv) => {
+                                opt_hs_is_ta_tv(otv) || (otv.prov == .Proven && match otv.ty {
+                                    .Array { .. } => opt_hs_is_num_key(fn_val_tv, key),
+                                    _ => false,
+                                })
+                            },
+                            .None => false,
+                        }
+                        if !is_safe {
+                            return true
                         }
                     },
                     .IcCallMethod { name_id, .. } => {
                         if name_id < m.strings.len() {
                             let s = m.strings[name_id]
-                            if s == "defineProperty" || s == "defineProperties" {
+                            if s == "defineProperty" || s == "defineProperties"
+                                || s == "setPrototypeOf" || s == "assign"
+                            {
                                 return true
                             }
                         }
@@ -231,7 +320,9 @@ priv fn opt_hs_module_has_custom_coercion(m: SsaModule) -> bool {
         for fd in sh.fields {
             if fd.name_id < m.strings.len() {
                 let s = m.strings[fd.name_id]
-                if s == "toJSON" || s == "valueOf" || s == "toString" {
+                if s == "toJSON" || s == "valueOf" || s == "toString"
+                    || s == "toPrimitive" || s == "iterator" || s == "match" || s == "replace"
+                {
                     return true
                 }
             }
@@ -242,75 +333,158 @@ priv fn opt_hs_module_has_custom_coercion(m: SsaModule) -> bool {
 
 priv fn opt_hs_classify_ic_method(
     m: SsaModule,
+    recv: u64,
     name_id: u64,
     args: Vec<u64>,
     val_tv: Map<u64, SsaTypedVal>,
+    global_ns_vals: Map<u64, u8>,
     has_custom_coercion: bool,
 ) -> OptHsMethodClass {
+    let deny = OptHsMethodClass { allowed: false, mutates_recv: false, allocs_arena: true, allocs_qjs: true }
     if name_id >= m.strings.len() {
-        return OptHsMethodClass { allowed: false, mutates_recv: false, allocs_arena: true, allocs_qjs: true }
+        return deny
+    }
+    let rk = opt_hs_recv_builtin_kind(val_tv, global_ns_vals, recv)
+    if rk == 0u8 {
+        return deny
     }
     let name = m.strings[name_id]
-    if name == "push" || name == "unshift" || name == "splice" || name == "set" || name == "add" {
-        return OptHsMethodClass { allowed: true, mutates_recv: true, allocs_arena: true, allocs_qjs: false }
-    }
-    if name == "pop" || name == "shift" || name == "delete" || name == "clear" {
-        return OptHsMethodClass { allowed: true, mutates_recv: true, allocs_arena: false, allocs_qjs: false }
-    }
-    if name == "charCodeAt" || name == "codePointAt"
-        || name == "indexOf" || name == "lastIndexOf"
-        || name == "startsWith" || name == "endsWith" || name == "includes"
-        || name == "test" || name == "has" || name == "get" || name == "isArray"
-    {
-        return OptHsMethodClass { allowed: true, mutates_recv: false, allocs_arena: false, allocs_qjs: false }
-    }
-    if name == "charAt" || name == "slice" || name == "substring" || name == "substr"
-        || name == "trim" || name == "trimStart" || name == "trimEnd"
-        || name == "toLowerCase" || name == "toUpperCase"
-        || name == "split" || name == "concat" || name == "repeat"
-        || name == "padStart" || name == "padEnd"
-        || name == "match" || name == "exec"
-    {
-        return OptHsMethodClass { allowed: true, mutates_recv: false, allocs_arena: true, allocs_qjs: false }
-    }
-    if name == "join" {
-        let ok = !has_custom_coercion
-        return OptHsMethodClass { allowed: ok, mutates_recv: false, allocs_arena: true, allocs_qjs: !ok }
-    }
-    if name == "replace" || name == "replaceAll" {
-        let ok = args.len() == 2u64 && opt_hs_val_is_str_or_scalar(val_tv, args[1])
-        return OptHsMethodClass { allowed: ok, mutates_recv: false, allocs_arena: true, allocs_qjs: !ok }
-    }
-    if name == "from" {
-        let ok = args.len() <= 1u64
-        return OptHsMethodClass { allowed: ok, mutates_recv: false, allocs_arena: true, allocs_qjs: !ok }
-    }
-    if name == "stringify" {
-        let args_ok = if args.len() <= 1u64 {
-            true
-        } else if args.len() == 2u64 {
-            opt_hs_val_is_scalar(val_tv, args[1])
-        } else if args.len() == 3u64 {
-            opt_hs_val_is_scalar(val_tv, args[1]) && opt_hs_val_is_str_or_scalar(val_tv, args[2])
-        } else {
-            false
+    // JSON namespace
+    if rk == 1u8 {
+        if name == "stringify" {
+            let args_ok = if args.len() <= 1u64 {
+                true
+            } else if args.len() == 2u64 {
+                opt_hs_val_is_scalar(val_tv, args[1])
+            } else if args.len() == 3u64 {
+                opt_hs_val_is_scalar(val_tv, args[1]) && opt_hs_val_is_str_or_scalar(val_tv, args[2])
+            } else {
+                false
+            }
+            let ok = !has_custom_coercion && args_ok
+            return OptHsMethodClass { allowed: ok, mutates_recv: false, allocs_arena: true, allocs_qjs: !ok }
         }
-        let ok = !has_custom_coercion && args_ok
-        return OptHsMethodClass { allowed: ok, mutates_recv: false, allocs_arena: true, allocs_qjs: !ok }
+        if name == "parse" {
+            let ok = args.len() <= 1u64
+            return OptHsMethodClass { allowed: ok, mutates_recv: false, allocs_arena: true, allocs_qjs: !ok }
+        }
+        return deny
     }
-    if name == "parse" {
-        let ok = args.len() <= 1u64
-        return OptHsMethodClass { allowed: ok, mutates_recv: false, allocs_arena: true, allocs_qjs: !ok }
+    // Object namespace
+    if rk == 2u8 {
+        if name == "keys" || name == "values" || name == "entries" {
+            let ok = !has_custom_coercion
+            return OptHsMethodClass { allowed: ok, mutates_recv: false, allocs_arena: true, allocs_qjs: !ok }
+        }
+        return deny
     }
-    if name == "keys" || name == "values" || name == "entries" {
-        let ok = !has_custom_coercion
-        return OptHsMethodClass { allowed: ok, mutates_recv: false, allocs_arena: true, allocs_qjs: !ok }
+    // Array namespace
+    if rk == 3u8 {
+        if name == "isArray" {
+            return OptHsMethodClass { allowed: true, mutates_recv: false, allocs_arena: false, allocs_qjs: false }
+        }
+        if name == "from" {
+            let arg_ok = args.len() == 1u64 && {
+                let ak = opt_hs_recv_builtin_kind(val_tv, global_ns_vals, args[0])
+                ak == 4u8 || ak == 5u8 || ak == 6u8 || ak == 7u8
+            }
+            let ok = !has_custom_coercion && arg_ok
+            return OptHsMethodClass { allowed: ok, mutates_recv: false, allocs_arena: true, allocs_qjs: !ok }
+        }
+        return deny
     }
-    if name == "toString" || name == "valueOf" {
-        let ok = !has_custom_coercion
-        return OptHsMethodClass { allowed: ok, mutates_recv: false, allocs_arena: name == "toString", allocs_qjs: !ok }
+    // String instance
+    if rk == 4u8 {
+        if name == "charCodeAt" || name == "codePointAt"
+            || name == "indexOf" || name == "lastIndexOf"
+            || name == "startsWith" || name == "endsWith" || name == "includes"
+        {
+            return OptHsMethodClass { allowed: true, mutates_recv: false, allocs_arena: false, allocs_qjs: false }
+        }
+        if name == "charAt" || name == "slice" || name == "substring" || name == "substr"
+            || name == "trim" || name == "trimStart" || name == "trimEnd"
+            || name == "toLowerCase" || name == "toUpperCase"
+            || name == "split" || name == "concat" || name == "repeat"
+            || name == "padStart" || name == "padEnd"
+            || name == "toString" || name == "valueOf"
+        {
+            return OptHsMethodClass { allowed: true, mutates_recv: false, allocs_arena: name != "valueOf", allocs_qjs: false }
+        }
+        if name == "match" {
+            let ok = !has_custom_coercion && (args.len() == 1u64 && (opt_hs_val_is_str_or_scalar(val_tv, args[0]) || opt_hs_is_regexp_val(val_tv, args[0])))
+            return OptHsMethodClass { allowed: ok, mutates_recv: false, allocs_arena: true, allocs_qjs: !ok }
+        }
+        if name == "replace" || name == "replaceAll" {
+            let pat_ok = args.len() == 2u64 && (opt_hs_val_is_str_or_scalar(val_tv, args[0]) || (!has_custom_coercion && opt_hs_is_regexp_val(val_tv, args[0])))
+            let rep_ok = args.len() == 2u64 && opt_hs_val_is_str_or_scalar(val_tv, args[1])
+            let ok = pat_ok && rep_ok
+            return OptHsMethodClass { allowed: ok, mutates_recv: false, allocs_arena: true, allocs_qjs: !ok }
+        }
+        return deny
     }
-    OptHsMethodClass { allowed: false, mutates_recv: false, allocs_arena: true, allocs_qjs: true }
+    // Array instance
+    if rk == 5u8 {
+        if name == "push" || name == "unshift" || name == "splice" {
+            return OptHsMethodClass { allowed: true, mutates_recv: true, allocs_arena: true, allocs_qjs: false }
+        }
+        if name == "pop" || name == "shift" {
+            return OptHsMethodClass { allowed: true, mutates_recv: true, allocs_arena: false, allocs_qjs: false }
+        }
+        if name == "indexOf" || name == "lastIndexOf" || name == "includes" {
+            return OptHsMethodClass { allowed: true, mutates_recv: false, allocs_arena: false, allocs_qjs: false }
+        }
+        if name == "slice" || name == "concat" {
+            return OptHsMethodClass { allowed: true, mutates_recv: false, allocs_arena: true, allocs_qjs: false }
+        }
+        if name == "join" || name == "toString" {
+            let ok = !has_custom_coercion
+            return OptHsMethodClass { allowed: ok, mutates_recv: false, allocs_arena: true, allocs_qjs: !ok }
+        }
+        return deny
+    }
+    // Map instance
+    if rk == 6u8 {
+        if name == "set" {
+            return OptHsMethodClass { allowed: true, mutates_recv: true, allocs_arena: true, allocs_qjs: false }
+        }
+        if name == "delete" || name == "clear" {
+            return OptHsMethodClass { allowed: true, mutates_recv: true, allocs_arena: false, allocs_qjs: false }
+        }
+        if name == "has" || name == "get" {
+            return OptHsMethodClass { allowed: true, mutates_recv: false, allocs_arena: false, allocs_qjs: false }
+        }
+        if name == "keys" || name == "values" || name == "entries" {
+            return OptHsMethodClass { allowed: true, mutates_recv: false, allocs_arena: true, allocs_qjs: false }
+        }
+        return deny
+    }
+    // Set instance
+    if rk == 7u8 {
+        if name == "add" {
+            return OptHsMethodClass { allowed: true, mutates_recv: true, allocs_arena: true, allocs_qjs: false }
+        }
+        if name == "delete" || name == "clear" {
+            return OptHsMethodClass { allowed: true, mutates_recv: true, allocs_arena: false, allocs_qjs: false }
+        }
+        if name == "has" {
+            return OptHsMethodClass { allowed: true, mutates_recv: false, allocs_arena: false, allocs_qjs: false }
+        }
+        if name == "keys" || name == "values" || name == "entries" {
+            return OptHsMethodClass { allowed: true, mutates_recv: false, allocs_arena: true, allocs_qjs: false }
+        }
+        return deny
+    }
+    // RegExp instance
+    if rk == 8u8 {
+        if name == "test" {
+            return OptHsMethodClass { allowed: true, mutates_recv: false, allocs_arena: false, allocs_qjs: false }
+        }
+        if name == "exec" {
+            return OptHsMethodClass { allowed: true, mutates_recv: false, allocs_arena: true, allocs_qjs: false }
+        }
+        return deny
+    }
+    deny
 }
 
 priv fn opt_hs_is_outer_ptr(idx: OptHsIndex, body_set: Set<u64>, v: u64) -> bool {
@@ -1089,13 +1263,15 @@ priv fn opt_hs_collect_imm_ta_caps(m: SsaModule) -> Map<u64, Map<u64, bool>> {
     move fn_ta_caps
 }
 
-priv fn opt_hs_index_func(f: SsaFunc, ta_cap_pidxs: Map<u64, bool>) -> OptHsIndex {
+priv fn opt_hs_index_func(m: SsaModule, f: SsaFunc, ta_cap_pidxs: Map<u64, bool>) -> OptHsIndex {
     let val_tv: Map<u64, SsaTypedVal> = Map.new()
     let val_def_bb: Map<u64, u64> = Map.new()
     let qjs_cells: Set<u64> = Set.new()
     let qjs_arrays: Set<u64> = Set.new()
     let arena_vals: Set<u64> = Set.new()
-    let fresh_allocs: Set<u64> = Set.new()
+    let fresh_origin_bb: Map<u64, u64> = Map.new()
+    let const_strs: Map<u64, u64> = Map.new()
+    let global_ns_vals: Map<u64, u8> = Map.new()
     let local_ptr_loads: Set<u64> = Set.new()
     let arena_taint: Set<u64> = Set.new()
     let tainted_locals: Set<u64> = Set.new()
@@ -1143,11 +1319,14 @@ priv fn opt_hs_index_func(f: SsaFunc, ta_cap_pidxs: Map<u64, bool>) -> OptHsInde
         }
         for inst in b.insts {
             match inst {
+                .ConstStr { dst, str_id } => {
+                    const_strs.insert(dst, str_id)
+                },
                 .NewObject { dst } => {
-                    fresh_allocs.insert(dst)
+                    fresh_origin_bb.insert(dst, bi)
                 },
                 .CellNew { dst, tier, .. } => {
-                    fresh_allocs.insert(dst)
+                    fresh_origin_bb.insert(dst, bi)
                     if tier == .QuickJsHeap {
                         qjs_cells.insert(dst)
                     } else {
@@ -1156,7 +1335,7 @@ priv fn opt_hs_index_func(f: SsaFunc, ta_cap_pidxs: Map<u64, bool>) -> OptHsInde
                     }
                 },
                 .ArrayNew { dst, tier, .. } => {
-                    fresh_allocs.insert(dst)
+                    fresh_origin_bb.insert(dst, bi)
                     if tier == .QuickJsHeap {
                         qjs_arrays.insert(dst)
                     } else {
@@ -1167,20 +1346,25 @@ priv fn opt_hs_index_func(f: SsaFunc, ta_cap_pidxs: Map<u64, bool>) -> OptHsInde
                 .NewAotObject { dst, tier, .. }
                 | .MakeClosure { dst, tier, .. }
                 | .MakeAsyncFrame { dst, tier, .. } => {
-                    fresh_allocs.insert(dst)
+                    fresh_origin_bb.insert(dst, bi)
                     if tier != .QuickJsHeap {
                         arena_vals.insert(dst)
                         arena_taint.insert(dst)
                     }
                 },
-                .IntrinsicCall { dst, intrinsic_id, tv, .. } => {
-                    if intrinsic_id == SSA_INTR_ARENA_URL_NEW
+                .IntrinsicCall { dst, intrinsic_id, args, tv, .. } => {
+                    if intrinsic_id == 0x10000u32 && !args.is_empty() {
+                        let nk = opt_hs_global_ns_kind(m, const_strs, args[0])
+                        if nk != 0u8 {
+                            global_ns_vals.insert(dst, nk)
+                        }
+                    } else if intrinsic_id == SSA_INTR_ARENA_URL_NEW
                         || intrinsic_id == SSA_INTR_ARENA_HEADERS_NEW
                         || intrinsic_id == SSA_INTR_ARENA_RESPONSE_NEW
                         || intrinsic_id == SSA_INTR_ARENA_MAP_NEW
                         || intrinsic_id == SSA_INTR_ARENA_SET_NEW
                     {
-                        fresh_allocs.insert(dst)
+                        fresh_origin_bb.insert(dst, bi)
                         arena_vals.insert(dst)
                         arena_taint.insert(dst)
                     } else if opt_hs_is_arena_alloc_intr(intrinsic_id)
@@ -1228,16 +1412,26 @@ priv fn opt_hs_index_func(f: SsaFunc, ta_cap_pidxs: Map<u64, bool>) -> OptHsInde
                         if !opt_hs_is_unboxed_scalar(tv) && arena_taint.contains(src) {
                             if arena_taint.insert(dst) { changed = true }
                         }
-                        if fresh_allocs.contains(src) {
-                            if fresh_allocs.insert(dst) { changed = true }
+                        if fresh_origin_bb.lookup(src) is .Some(orig_bi) && fresh_origin_bb.lookup(dst) is .None {
+                            fresh_origin_bb.insert(dst, orig_bi)
+                            changed = true
+                        }
+                        if global_ns_vals.lookup(src) is .Some(nk) && global_ns_vals.lookup(dst) is .None {
+                            global_ns_vals.insert(dst, nk)
+                            changed = true
                         }
                     },
                     .RcDup { dst, src } => {
                         if arena_taint.contains(src) {
                             if arena_taint.insert(dst) { changed = true }
                         }
-                        if fresh_allocs.contains(src) {
-                            if fresh_allocs.insert(dst) { changed = true }
+                        if fresh_origin_bb.lookup(src) is .Some(orig_bi) && fresh_origin_bb.lookup(dst) is .None {
+                            fresh_origin_bb.insert(dst, orig_bi)
+                            changed = true
+                        }
+                        if global_ns_vals.lookup(src) is .Some(nk) && global_ns_vals.lookup(dst) is .None {
+                            global_ns_vals.insert(dst, nk)
+                            changed = true
                         }
                     },
                     .BoxJsVal { dst, src } => {
@@ -1356,7 +1550,8 @@ priv fn opt_hs_index_func(f: SsaFunc, ta_cap_pidxs: Map<u64, bool>) -> OptHsInde
         qjs_cells: move qjs_cells,
         qjs_arrays: move qjs_arrays,
         arena_vals: move arena_vals,
-        fresh_allocs: move fresh_allocs,
+        fresh_origin_bb: move fresh_origin_bb,
+        global_ns_vals: move global_ns_vals,
         local_ptr_loads: move local_ptr_loads,
         arena_taint: move arena_taint,
         imm_ta_vals: move imm_ta_vals,
@@ -1554,11 +1749,12 @@ priv fn opt_hs_prop_alias_edge(
     ec
 }
 
-priv fn opt_hs_build_fn_local_info(f: SsaFunc, ta_cap_pidxs: Map<u64, bool>) -> OptHsFnLocalInfo {
+priv fn opt_hs_build_fn_local_info(m: SsaModule, f: SsaFunc, ta_cap_pidxs: Map<u64, bool>) -> OptHsFnLocalInfo {
     let val_tv: Map<u64, SsaTypedVal> = Map.new()
     let fresh_allocs: Set<u64> = Set.new()
+    let const_strs: Map<u64, u64> = Map.new()
+    let global_ns_vals: Map<u64, u8> = Map.new()
     let local_cells: Set<u64> = Set.new()
-    let arena_cells: Set<u64> = Set.new()
     let strict_param_alias: Map<u64, u64> = Map.new()
     let poison_alias: Set<u64> = Set.new()
     let slot_param_alias: Map<u64, u64> = Map.new()
@@ -1621,15 +1817,15 @@ priv fn opt_hs_build_fn_local_info(f: SsaFunc, ta_cap_pidxs: Map<u64, bool>) -> 
                 val_tv.insert(d, ssa_inst_typed_val(inst))
             }
             match inst {
+                .ConstStr { dst, str_id } => {
+                    const_strs.insert(dst, str_id)
+                },
                 .NewObject { dst } => {
                     fresh_allocs.insert(dst)
                 },
-                .CellNew { dst, tier, .. } => {
+                .CellNew { dst, .. } => {
                     fresh_allocs.insert(dst)
                     local_cells.insert(dst)
-                    if tier != .QuickJsHeap {
-                        arena_cells.insert(dst)
-                    }
                 },
                 .ArrayNew { dst, tier, .. } => {
                     fresh_allocs.insert(dst)
@@ -1642,8 +1838,13 @@ priv fn opt_hs_build_fn_local_info(f: SsaFunc, ta_cap_pidxs: Map<u64, bool>) -> 
                 | .MakeAsyncFrame { dst, .. } => {
                     fresh_allocs.insert(dst)
                 },
-                .IntrinsicCall { dst, intrinsic_id, .. } => {
-                    if intrinsic_id == SSA_INTR_ARENA_URL_NEW
+                .IntrinsicCall { dst, intrinsic_id, args, .. } => {
+                    if intrinsic_id == 0x10000u32 && !args.is_empty() {
+                        let nk = opt_hs_global_ns_kind(m, const_strs, args[0])
+                        if nk != 0u8 {
+                            global_ns_vals.insert(dst, nk)
+                        }
+                    } else if intrinsic_id == SSA_INTR_ARENA_URL_NEW
                         || intrinsic_id == SSA_INTR_ARENA_HEADERS_NEW
                         || intrinsic_id == SSA_INTR_ARENA_RESPONSE_NEW
                         || intrinsic_id == SSA_INTR_ARENA_MAP_NEW
@@ -1672,6 +1873,10 @@ priv fn opt_hs_build_fn_local_info(f: SsaFunc, ta_cap_pidxs: Map<u64, bool>) -> 
                     .Narrow { dst, src, .. } | .RcDup { dst, src } => {
                         if fresh_allocs.contains(src) {
                             if fresh_allocs.insert(dst) { chg = true }
+                        }
+                        if global_ns_vals.lookup(src) is .Some(nk) && global_ns_vals.lookup(dst) is .None {
+                            global_ns_vals.insert(dst, nk)
+                            chg = true
                         }
                         if poison_alias.contains(src) {
                             if opt_hs_poison_val(dst, mut strict_param_alias, mut poison_alias) { chg = true }
@@ -1803,11 +2008,10 @@ priv fn opt_hs_build_fn_local_info(f: SsaFunc, ta_cap_pidxs: Map<u64, bool>) -> 
         }
     }
 
-    let _ = arena_cells
     OptHsFnLocalInfo {
-        fn_id: f.id,
         val_tv: move val_tv,
         fresh_allocs: move fresh_allocs,
+        global_ns_vals: move global_ns_vals,
         local_cells: move local_cells,
         strict_param_alias: move strict_param_alias,
         poison_alias: move poison_alias,
@@ -1861,7 +2065,7 @@ priv fn opt_hs_build_callee_arena_summaries(
     for fi in 0..n_fns {
         let f = m.functions[fi]
         let ta_pidxs = fn_ta_caps.lookup(f.id) ?? Map.new()
-        infos.push(opt_hs_build_fn_local_info(f, ta_pidxs))
+        infos.push(opt_hs_build_fn_local_info(m, f, ta_pidxs))
         summaries.insert(f.id, OptHsCalleeSummary {})
     }
 
@@ -1974,9 +2178,9 @@ priv fn opt_hs_build_callee_arena_summaries(
                             }
                         },
                         .IcCallMethod { recv, name_id, args, tv, .. } => {
-                            let mcls = opt_hs_classify_ic_method(m, name_id, args, info.val_tv, has_custom_coercion)
+                            let mcls = opt_hs_classify_ic_method(m, recv, name_id, args, info.val_tv, info.global_ns_vals, has_custom_coercion)
                             if mcls.allocs_arena { next.may_alloc_arena = true }
-                            if mcls.allocs_qjs && !opt_hs_is_unboxed_scalar(tv) { next.may_alloc_qjs = true }
+                            if mcls.allocs_qjs || !opt_hs_is_unboxed_scalar(tv) { next.may_alloc_qjs = true }
                             if !mcls.allowed {
                                 next.writes_outer_state = true
                             } else if mcls.mutates_recv {
@@ -2247,10 +2451,10 @@ priv fn opt_hs_check_loop(
                         qjs_eff_ok = false
                         eff_fail_reason = 1u8
                     }
-                    if opt_hs_is_outer_val(idx, lp.body_set, obj) && opt_hs_is_arena_or_str(idx, val) {
+                    if opt_hs_is_arena_or_str(idx, val) && !opt_hs_is_fresh_loop_local(idx, lp.body_set, obj) {
                         arena_eff_ok = false
                     }
-                    if !opt_hs_is_outer_val(idx, lp.body_set, obj) && opt_hs_is_outer_val(idx, lp.body_set, val) && !opt_hs_val_is_scalar(idx.val_tv, val) {
+                    if opt_hs_is_fresh_loop_local(idx, lp.body_set, obj) && opt_hs_is_outer_val(idx, lp.body_set, val) && !opt_hs_val_is_scalar(idx.val_tv, val) {
                         arena_eff_ok = false
                     }
                 },
@@ -2259,10 +2463,10 @@ priv fn opt_hs_check_loop(
                         qjs_eff_ok = false
                         eff_fail_reason = 1u8
                     }
-                    if opt_hs_is_outer_val(idx, lp.body_set, arr) && opt_hs_is_arena_or_str(idx, val) {
+                    if opt_hs_is_arena_or_str(idx, val) && !opt_hs_is_fresh_loop_local(idx, lp.body_set, arr) {
                         arena_eff_ok = false
                     }
-                    if !opt_hs_is_outer_val(idx, lp.body_set, arr) && opt_hs_is_outer_val(idx, lp.body_set, val) && !opt_hs_val_is_scalar(idx.val_tv, val) {
+                    if opt_hs_is_fresh_loop_local(idx, lp.body_set, arr) && opt_hs_is_outer_val(idx, lp.body_set, val) && !opt_hs_val_is_scalar(idx.val_tv, val) {
                         arena_eff_ok = false
                     }
                 },
@@ -2359,11 +2563,11 @@ priv fn opt_hs_check_loop(
                     }
                 },
                 .IcCallMethod { recv, name_id, args, tv, .. } => {
-                    let mcls = opt_hs_classify_ic_method(m, name_id, args, idx.val_tv, has_custom_coercion)
+                    let mcls = opt_hs_classify_ic_method(m, recv, name_id, args, idx.val_tv, idx.global_ns_vals, has_custom_coercion)
                     if mcls.allocs_arena {
                         has_arena_alloc = true
                     }
-                    if mcls.allocs_qjs && !opt_hs_is_unboxed_scalar(tv) {
+                    if mcls.allocs_qjs || !opt_hs_is_unboxed_scalar(tv) {
                         has_qjs_alloc = true
                     }
                     if !mcls.allowed {
@@ -2391,9 +2595,9 @@ priv fn opt_hs_check_loop(
                         qjs_eff_ok = false
                         arena_eff_ok = false
                         eff_fail_reason = 1u8
-                    } else if opt_hs_is_outer_val(idx, lp.body_set, obj) && opt_hs_is_arena_or_str(idx, val) {
+                    } else if opt_hs_is_arena_or_str(idx, val) && !opt_hs_is_fresh_loop_local(idx, lp.body_set, obj) {
                         arena_eff_ok = false
-                    } else if !opt_hs_is_outer_val(idx, lp.body_set, obj) && opt_hs_is_outer_val(idx, lp.body_set, val) && !opt_hs_val_is_scalar(idx.val_tv, val) {
+                    } else if opt_hs_is_fresh_loop_local(idx, lp.body_set, obj) && opt_hs_is_outer_val(idx, lp.body_set, val) && !opt_hs_val_is_scalar(idx.val_tv, val) {
                         arena_eff_ok = false
                     }
                 },
@@ -2410,11 +2614,9 @@ priv fn opt_hs_check_loop(
                         qjs_eff_ok = false
                         arena_eff_ok = false
                         eff_fail_reason = 1u8
-                    } else if opt_hs_is_outer_val(idx, lp.body_set, obj) && opt_hs_is_arena_or_str(idx, val) {
+                    } else if (opt_hs_is_arena_or_str(idx, val) || !opt_hs_val_is_scalar(idx.val_tv, key)) && !opt_hs_is_fresh_loop_local(idx, lp.body_set, obj) {
                         arena_eff_ok = false
-                    } else if !opt_hs_is_outer_val(idx, lp.body_set, obj) && opt_hs_is_outer_val(idx, lp.body_set, val) && !opt_hs_val_is_scalar(idx.val_tv, val) {
-                        arena_eff_ok = false
-                    } else if opt_hs_is_outer_val(idx, lp.body_set, obj) && !opt_hs_val_is_scalar(idx.val_tv, key) {
+                    } else if opt_hs_is_fresh_loop_local(idx, lp.body_set, obj) && opt_hs_is_outer_val(idx, lp.body_set, val) && !opt_hs_val_is_scalar(idx.val_tv, val) {
                         arena_eff_ok = false
                     }
                 },
@@ -2440,8 +2642,8 @@ priv fn opt_hs_check_loop(
                             eff_fail_reason = 1u8
                         }
                         if args.len() < 2u64
-                            || (opt_hs_is_outer_val(idx, lp.body_set, args[0]) && opt_hs_is_arena_or_str(idx, args[1]))
-                            || (!opt_hs_is_outer_val(idx, lp.body_set, args[0]) && opt_hs_is_outer_val(idx, lp.body_set, args[1]) && !opt_hs_val_is_scalar(idx.val_tv, args[1]))
+                            || (opt_hs_is_arena_or_str(idx, args[1]) && !opt_hs_is_fresh_loop_local(idx, lp.body_set, args[0]))
+                            || (opt_hs_is_fresh_loop_local(idx, lp.body_set, args[0]) && opt_hs_is_outer_val(idx, lp.body_set, args[1]) && !opt_hs_val_is_scalar(idx.val_tv, args[1]))
                         {
                             arena_eff_ok = false
                         }
@@ -2939,7 +3141,7 @@ priv fn opt_handle_scope_func(
                 if !want_qjs && !want_arena {
                     continue
                 }
-                let idx = opt_hs_index_func(cur, ta_cap_pidxs)
+                let idx = opt_hs_index_func(m, cur, ta_cap_pidxs)
                 let (do_qjs, keep_phi_idxs, do_arena, arena_keep_idxs) = opt_hs_check_loop(m, cur, cfg, lp, idx, cat, callee_summaries, has_custom_coercion, qjs_wrapped_ids, want_qjs, want_arena, mut stats)
                 if do_qjs || do_arena {
                     let body_ids: Vec<u64> = []
