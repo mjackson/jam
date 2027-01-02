@@ -2743,6 +2743,8 @@ priv fn opt_shapes_transform_func(
     }
     // Maps bb_id -> list of (obj, fname, stored_scalar_val) guaranteed clean on block exit.
     let bb_fwd_out: Map<u64, Vec<(u64, str, u64)>> = Map.new()
+    // Maps bb_id -> list of (alias_val, root_val) live on block exit for single-pred alias invalidation.
+    let bb_alias_out: Map<u64, Vec<(u64, u64)>> = Map.new()
     let rewrote_math = false
     let new_blocks: Vec<SsaBlock> = []
 
@@ -2764,6 +2766,7 @@ priv fn opt_shapes_transform_func(
         let def_epoch: Map<u64, u64> = Map.new()
         let fwd_fields: Map<u64, Map<str, u64>> = Map.new()
         let fwd_alias_root: Map<u64, u64> = Map.new()
+        let fwd_alias_list: Vec<(u64, u64)> = []
         let fwd_list: Vec<(u64, str, u64)> = []
         let fwd_epoch: Map<u64, u64> = Map.new()
         let entry_bb_id = if !f.blocks.is_empty() { f.blocks[0].id } else { 0u64 }
@@ -2774,6 +2777,12 @@ priv fn opt_shapes_transform_func(
         } else if !fn_has_delete && cfg.exc_preds[bi].is_empty() && cfg.norm_preds[bi].len() == 1u64 {
             let pred_bi = cfg.norm_preds[bi][0]
             if pred_bi < f.blocks.len() && !(f.blocks[pred_bi].term is .Invoke { .. }) {
+                if bb_alias_out.lookup(f.blocks[pred_bi].id) is .Some(palias) {
+                    for (aval, aroot) in palias {
+                        fwd_alias_root.insert(aval, aroot)
+                        fwd_alias_list.push((aval, aroot))
+                    }
+                }
                 if bb_fwd_out.lookup(f.blocks[pred_bi].id) is .Some(pfwd) {
                     for (fobj, fname, fval) in pfwd {
                         let fm = match fwd_fields.lookup(fobj) {
@@ -3083,8 +3092,12 @@ priv fn opt_shapes_transform_func(
                     }
                 },
                 .IcSet { site_id, obj, name_id, val } => {
-                    if fwd_alias_root.lookup(obj) is .Some(root) {
-                        fwd_fields.remove(root)
+                    let inv_root = fwd_alias_root.lookup(obj) ?? obj
+                    if inv_root != obj { fwd_fields.remove(inv_root) }
+                    for (fobj, _, _) in fwd_list {
+                        if fobj != obj && fwd_alias_root.lookup(fobj) == .Some(inv_root) {
+                            fwd_fields.remove(fobj)
+                        }
                     }
                     let fname_opt = opt_shapes_resolve_name(strings, name_id)
                     let otv_opt = val_tv.lookup(obj)
@@ -3255,17 +3268,19 @@ priv fn opt_shapes_transform_func(
                     }
                 },
                 .Narrow { dst, src, .. } | .RcDup { dst, src } => {
-                    if fwd_alias_root.lookup(src) is .Some(root) {
-                        fwd_alias_root.insert(dst, root)
-                    } else {
-                        fwd_alias_root.insert(dst, src)
-                    }
+                    let root = fwd_alias_root.lookup(src) ?? src
+                    fwd_alias_root.insert(dst, root)
+                    fwd_alias_list.push((dst, root))
                     cur_block.insts.push(inst.clone())
                 },
                 .FieldSet { obj, shape_id, field_idx, val } => {
                     cur_block.insts.push(inst.clone())
-                    if fwd_alias_root.lookup(obj) is .Some(root) {
-                        fwd_fields.remove(root)
+                    let inv_root = fwd_alias_root.lookup(obj) ?? obj
+                    if inv_root != obj { fwd_fields.remove(inv_root) }
+                    for (fobj, _, _) in fwd_list {
+                        if fobj != obj && fwd_alias_root.lookup(fobj) == .Some(inv_root) {
+                            fwd_fields.remove(fobj)
+                        }
                     }
                     if fwd_fields.lookup(obj) is .Some(fm) {
                         if shape_id < tbl.shapes.len() && field_idx.to_u64() < tbl.shapes[shape_id].fields.len() {
@@ -3316,6 +3331,9 @@ priv fn opt_shapes_transform_func(
             }
             if !exit_fwd.is_empty() {
                 bb_fwd_out.insert(b.id, move exit_fwd)
+            }
+            if !fwd_alias_list.is_empty() {
+                bb_alias_out.insert(b.id, fwd_alias_list.clone())
             }
         }
         cur_block.term = b.term.clone()
@@ -3389,18 +3407,23 @@ priv fn opt_shapes_is_reserved_ctor_prop(name: str) -> bool {
     name == "__proto__" || name == "prototype" || name == "constructor"
         || name == "then" || name == "toString" || name == "valueOf" || name == "toJSON"
         || name == "hasOwnProperty" || name == "__defineSetter__" || name == "__defineGetter__"
+        || name == "propertyIsEnumerable"
 }
 
 /// Returns true if any function escapes a reflection/inspection builtin
-/// (`Object.keys`/`values`/`entries`/`assign`/`defineProperty`/`defineProperties`/...,
-/// `Reflect.*`, `JSON.stringify`, `hasOwnProperty`, `__defineSetter__`) as a first-class
-/// value instead of calling it directly at a single `CallIndirect` site.
+/// (`Object`, `Reflect`, `JSON`, `console`, `Response`, `structuredClone`, or their
+/// hazard methods, or `hasOwnProperty`/`__defineSetter__`/`propertyIsEnumerable`)
+/// instead of calling it directly.
 priv fn opt_shapes_module_has_escaped_reflection_builtin(m: SsaModule) -> bool {
     for f in m.functions {
         let cstrs: Map<u64, str> = Map.new()
         let obj_ctors: Set<u64> = Set.new()
         let refl_objs: Set<u64> = Set.new()
         let json_objs: Set<u64> = Set.new()
+        let console_objs: Set<u64> = Set.new()
+        let resp_objs: Set<u64> = Set.new()
+        let sc_fns: Set<u64> = Set.new()
+        let guarded_all: Set<u64> = Set.new()
         let use_counts: Map<u64, u64> = Map.new()
         let tuses: Vec<u64> = []
         for b in f.blocks {
@@ -3418,9 +3441,12 @@ priv fn opt_shapes_module_has_escaped_reflection_builtin(m: SsaModule) -> bool {
                         if intrinsic_id == 0x10000u32 && args.len() == 1u64 =>
                     {
                         if cstrs.lookup(args[0]) is .Some(gn) {
-                            if gn == "Object" { obj_ctors.insert(dst) }
-                            else if gn == "Reflect" { refl_objs.insert(dst) }
-                            else if gn == "JSON" { json_objs.insert(dst) }
+                            if gn == "Object" { obj_ctors.insert(dst); guarded_all.insert(dst) }
+                            else if gn == "Reflect" { refl_objs.insert(dst); guarded_all.insert(dst) }
+                            else if gn == "JSON" { json_objs.insert(dst); guarded_all.insert(dst) }
+                            else if gn == "console" { console_objs.insert(dst); guarded_all.insert(dst) }
+                            else if gn == "Response" { resp_objs.insert(dst); guarded_all.insert(dst) }
+                            else if gn == "structuredClone" { sc_fns.insert(dst); guarded_all.insert(dst) }
                         }
                     },
                     _ => {},
@@ -3432,34 +3458,54 @@ priv fn opt_shapes_module_has_escaped_reflection_builtin(m: SsaModule) -> bool {
                 use_counts.insert(u, (use_counts.lookup(u) ?? 0u64) + 1u64)
             }
         }
-        // Any non-call escape of `Object`, `Reflect`, or `JSON` or a reflection method value fails closed.
-        let single_call_callee: Set<u64> = Set.new()
-        let method_vals: Map<u64, u64> = Map.new() // method_dst -> expected_recv
+        // Track all `IcGet` method loads on guarded builtins (hazard methods require a single `CallIndirect`).
+        let all_obj_mgets: Map<u64, u64> = Map.new()
+        let method_vals: Map<u64, u64> = Map.new()
         for b in f.blocks {
             for inst in b.insts {
                 if inst is .IcGet { dst, obj, name_id, .. } && name_id < m.strings.len() {
                     let pn = m.strings[name_id]
-                    if obj_ctors.contains(obj) && opt_shapes_is_object_hazard_method(pn) {
-                        method_vals.insert(dst, obj)
+                    if obj_ctors.contains(obj) {
+                        all_obj_mgets.insert(dst, obj)
+                        if opt_shapes_is_object_hazard_method(pn) {
+                            method_vals.insert(dst, obj)
+                        }
                     } else if refl_objs.contains(obj) {
+                        all_obj_mgets.insert(dst, obj)
                         method_vals.insert(dst, obj)
-                    } else if json_objs.contains(obj) && pn == "stringify" {
+                    } else if json_objs.contains(obj) {
+                        all_obj_mgets.insert(dst, obj)
+                        if pn == "stringify" {
+                            method_vals.insert(dst, obj)
+                        }
+                    } else if console_objs.contains(obj) {
+                        all_obj_mgets.insert(dst, obj)
                         method_vals.insert(dst, obj)
-                    } else if pn == "hasOwnProperty" || pn == "__defineSetter__" {
+                    } else if resp_objs.contains(obj) {
+                        all_obj_mgets.insert(dst, obj)
+                        if pn == "json" {
+                            method_vals.insert(dst, obj)
+                        }
+                    } else if pn == "hasOwnProperty" || pn == "__defineSetter__" || pn == "propertyIsEnumerable" {
+                        return true
+                    }
+                } else if inst is .IcGet { obj, .. } {
+                    if guarded_all.contains(obj) {
                         return true
                     }
                 }
                 if inst is .IcGetElem { obj, .. } {
-                    if obj_ctors.contains(obj) || refl_objs.contains(obj) || json_objs.contains(obj) {
+                    if guarded_all.contains(obj) {
                         return true
                     }
                 }
             }
         }
+        let single_call_callee: Set<u64> = Set.new()
         for b in f.blocks {
             for inst in b.insts {
                 if inst is .CallIndirect { callee, this_val, .. } {
-                    if method_vals.lookup(callee) is .Some(recv) {
+                    if all_obj_mgets.lookup(callee) is .Some(recv) {
                         if this_val == recv && (use_counts.lookup(callee) ?? 0u64) == 1u64 {
                             single_call_callee.insert(callee)
                         }
@@ -3474,6 +3520,44 @@ priv fn opt_shapes_module_has_escaped_reflection_builtin(m: SsaModule) -> bool {
                         return true
                     }
                 }
+                // Check whether any guarded builtin object/function itself escapes (e.g. `const O = Object`).
+                match inst {
+                    .RcFree { .. } => {},
+                    .IcGet { obj, name_id, .. } => {
+                        if name_id >= m.strings.len() && guarded_all.contains(obj) { return true }
+                        if sc_fns.contains(obj) { return true }
+                    },
+                    .IcCallMethod { recv, args, .. } => {
+                        if sc_fns.contains(recv) { return true }
+                        for a in args { if guarded_all.contains(a) { return true } }
+                    },
+                    .CallIndirect { callee, this_val, args, .. } => {
+                        if this_val != callee && sc_fns.contains(this_val) { return true }
+                        if !sc_fns.contains(callee) && guarded_all.contains(callee) { return true }
+                        let ok_this = match all_obj_mgets.lookup(callee) {
+                            .Some(recv) => this_val == recv && single_call_callee.contains(callee),
+                            .None => false,
+                        }
+                        if !ok_this && guarded_all.contains(this_val) { return true }
+                        for a in args { if guarded_all.contains(a) { return true } }
+                    },
+                    .Construct { ctor, args, .. } => {
+                        if guarded_all.contains(ctor) && !resp_objs.contains(ctor) { return true }
+                        for a in args { if guarded_all.contains(a) { return true } }
+                    },
+                    _ => {
+                        tuses = []
+                        ssa_inst_uses(inst, mut tuses)
+                        for u in tuses {
+                            if guarded_all.contains(u) { return true }
+                        }
+                    },
+                }
+            }
+            tuses = []
+            ssa_term_uses(b.term, mut tuses)
+            for u in tuses {
+                if guarded_all.contains(u) { return true }
             }
         }
     }
@@ -3633,7 +3717,11 @@ priv fn opt_shapes_collect_setter_props(m: SsaModule) -> (Set<str>, bool) {
                             }
                         } else if mn == "assign" && obj_ctors.contains(recv) {
                             for a in args { desc_unsafe.insert(a) }
-                        } else if !(obj_ctors.contains(recv) && mn == "defineProperty") {
+                        } else if obj_ctors.contains(recv) && mn == "defineProperty" {
+                            if args.len() >= 1u64 { desc_unsafe.insert(args[0]) }
+                            if args.len() >= 2u64 { desc_unsafe.insert(args[1]) }
+                            for ai in 3u64..args.len() { desc_unsafe.insert(args[ai]) }
+                        } else {
                             desc_unsafe.insert(recv)
                             for a in args { desc_unsafe.insert(a) }
                         }
@@ -4528,12 +4616,17 @@ priv fn opt_shapes_elim_dead_ctor_stores(mut m: SsaModule) -> u64 {
                     for inst in b.insts {
                         match inst {
                             .MakeClosure { .. } | .MakeAsyncFrame { .. }
-                            | .NewClass { .. } | .Narrow { .. } | .RcDup { .. }
+                            | .Narrow { .. } | .RcDup { .. }
                             | .BoxJsVal { .. } | .UnboxJsVal { .. } | .StoreLocal { .. }
                             | .LoadLocal { .. } | .CellNew { .. } | .CellSet { .. }
                             | .CellGet { .. } | .ModuleSet { .. } | .ModuleGet { .. }
                             | .RcFree { .. } => {},
-                            .IntrinsicCall { intrinsic_id, .. } if intrinsic_id == 0x1000Du32 => {},
+                            .NewClass { super_ctor, .. } => {
+                                if super_ctor is .Some(sc) && cls_f.contains(sc) { disqualified = true }
+                            },
+                            .IntrinsicCall { intrinsic_id, args, .. } if intrinsic_id == 0x1000Du32 => {
+                                if args.len() >= 2u64 && cls_f.contains(args[1]) { disqualified = true }
+                            },
                             .Construct { ctor, args, .. } => {
                                 let _ = ctor
                                 for a in args { if cls_f.contains(a) { disqualified = true } }
@@ -4737,7 +4830,8 @@ priv fn opt_shapes_elim_dead_ctor_stores(mut m: SsaModule) -> u64 {
                                     if passes_c {
                                         if name_id < m.strings.len()
                                             && (m.strings[name_id] == "hasOwnProperty"
-                                                || m.strings[name_id] == "__defineSetter__")
+                                                || m.strings[name_id] == "__defineSetter__"
+                                                || m.strings[name_id] == "propertyIsEnumerable")
                                         {
                                             disqualified = true
                                         } else if obj_ctor_vals.contains(recv) && name_id < m.strings.len()
@@ -5079,7 +5173,8 @@ priv fn opt_shapes_elim_dead_ctor_stores(mut m: SsaModule) -> u64 {
                                         if passes_d {
                                             if name_id < m.strings.len()
                                                 && (m.strings[name_id] == "hasOwnProperty"
-                                                    || m.strings[name_id] == "__defineSetter__")
+                                                    || m.strings[name_id] == "__defineSetter__"
+                                                    || m.strings[name_id] == "propertyIsEnumerable")
                                             {
                                                 disqualified = true
                                             } else if obj_d.contains(recv) && name_id < m.strings.len()
@@ -5307,14 +5402,9 @@ priv fn opt_shapes_elim_dead_ctor_stores(mut m: SsaModule) -> u64 {
             for fi in 0u64..nfns {
                 if dead_fns.contains(fi) { continue }
                 let f = m.functions[fi]
-                let is_non_cb_proto = match clean_proto_owner.lookup(fi) {
-                    .Some(owner_fi) => owner_fi != cfi,
-                    .None => false,
-                }
                 let is_safe_own = ctor_own_methods.contains(fi) && !unsafe_own_methods.contains(fi)
                 let is_cb_cand = passed_to_unknown_cb
                     && fi != cfi
-                    && !is_non_cb_proto
                     && !is_safe_own
                 let cb_tainted: Set<u64> = Set.new()
                 if is_cb_cand && !f.blocks.is_empty() {
@@ -5373,9 +5463,20 @@ priv fn opt_shapes_elim_dead_ctor_stores(mut m: SsaModule) -> u64 {
                                             cb_tainted.insert(dst); cb_changed = true
                                         }
                                     },
-                                    .IcSet { obj, val, .. } | .FieldSet { obj, val, .. } => {
+                                    .IcSet { obj, val, .. } | .FieldSet { obj, val, .. }
+                                    | .IcSetElem { obj, val, .. } => {
                                         if cb_tainted.contains(val) && !cb_tainted.contains(obj) {
                                             cb_tainted.insert(obj); cb_changed = true
+                                        }
+                                    },
+                                    .ArrayPush { arr, val, .. } | .ArraySet { arr, val, .. } => {
+                                        if cb_tainted.contains(val) && !cb_tainted.contains(arr) {
+                                            cb_tainted.insert(arr); cb_changed = true
+                                        }
+                                    },
+                                    .ArraySpread { dst_arr, src_iter, .. } => {
+                                        if cb_tainted.contains(src_iter) && !cb_tainted.contains(dst_arr) {
+                                            cb_tainted.insert(dst_arr); cb_changed = true
                                         }
                                     },
                                     _ => {},
@@ -5459,6 +5560,12 @@ priv fn opt_shapes_elim_dead_ctor_stores(mut m: SsaModule) -> u64 {
                                 if is_cb_cand {
                                     let passes_cb = cb_tainted.contains(recv)
                                     for a in args { if cb_tainted.contains(a) { passes_cb = true } }
+                                    if passes_cb && (m.strings[name_id] == "hasOwnProperty"
+                                        || m.strings[name_id] == "__defineSetter__"
+                                        || m.strings[name_id] == "propertyIsEnumerable")
+                                    {
+                                        cb_disq = true
+                                    }
                                     if passes_cb && obj_ctor_vals.contains(recv) && opt_shapes_is_object_hazard_method(m.strings[name_id]) {
                                         cb_disq = true
                                     }
@@ -5466,6 +5573,15 @@ priv fn opt_shapes_elim_dead_ctor_stores(mut m: SsaModule) -> u64 {
                                         cb_disq = true
                                     }
                                 }
+                            },
+                            .Construct { args, .. } if is_cb_cand => {
+                                for a in args { if cb_tainted.contains(a) { cb_disq = true } }
+                            },
+                            .CallDirect { args, .. } if is_cb_cand => {
+                                for a in args { if cb_tainted.contains(a) { cb_disq = true } }
+                            },
+                            .ModuleSet { val, .. } if is_cb_cand && cb_tainted.contains(val) => {
+                                cb_disq = true
                             },
                             .FieldGet { obj, shape_id, field_idx, .. } => {
                                 if tainted[fi].contains(obj) || cb_tainted.contains(obj) {
@@ -5490,6 +5606,9 @@ priv fn opt_shapes_elim_dead_ctor_stores(mut m: SsaModule) -> u64 {
                             },
                             _ => {},
                         }
+                    }
+                    if is_cb_cand && b.term is .Invoke { args, .. } {
+                        for a in args { if cb_tainted.contains(a) { cb_disq = true } }
                     }
                 }
             }
