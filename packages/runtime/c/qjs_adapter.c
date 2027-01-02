@@ -3668,7 +3668,7 @@ uint64_t jam_qjs_bridge_aot_rt_op(JamRequestCtx *req, uint32_t op, uint64_t a0, 
                 JSValue keep[8];
                 uint32_t nkeep = 0u;
                 for (uint32_t k = 0u; k < argc; k++) {
-                    if ((uint32_t)(argv[k] >> 48) == JAM_TAG_ARENA_CELL) continue;
+                    if (is_jam_arena_val(argv[k])) continue;
                     JSValue kv = lookup_jsval(q, argv[k]);
                     if (JS_VALUE_HAS_REF_COUNT(kv)) {
                         keep[nkeep++] = JS_DupValue(c, kv);
