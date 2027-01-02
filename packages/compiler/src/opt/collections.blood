@@ -1538,21 +1538,103 @@ priv fn opt_col_val_only_safe_ro_uses(m: SsaModule, f: SsaFunc, v: u64) -> bool 
     true
 }
 
-priv fn opt_col_array_proto_safe(m: SsaModule, mg: OptColModGlobals) -> bool {
-    if !opt_col_global_is_stable(mg, "Array") || !opt_col_global_is_stable(mg, "Object") {
+priv fn opt_col_is_compiler_ns_getter_accessor(m: SsaModule, f_acc: SsaFunc, inst: SsaInst) -> bool {
+    if m.module_init_fn_id != .Some(f_acc.id) || f_acc.name != "__jam_mod_init" {
         return false
     }
-    // Reject any module with JS getters/setters (`define_accessor`, 0x1000F) so
-    // `obj[k]` reads cannot invoke arbitrary accessor code.
+    let (ns_obj, key_v, getter_v, is_setter_v) = match inst {
+        .IntrinsicCall { intrinsic_id, args, .. }
+            if intrinsic_id == 0x1000Fu32 && args.len() == 4u64 => (args[0], args[1], args[2], args[3]),
+        _ => return false,
+    }
+    let obj_is_fresh_new = false
+    let key_is_str = false
+    let is_setter_false = false
+    let getter_fn_id: Option<u64> = .None
+    for blk in f_acc.blocks {
+        for binst in blk.insts {
+            match binst {
+                .NewObject { dst } if dst == ns_obj => { obj_is_fresh_new = true },
+                .ConstStr { dst, .. } if dst == key_v => { key_is_str = true },
+                .ConstBool { dst, val } if dst == is_setter_v && !val => { is_setter_false = true },
+                .MakeClosure { dst, fn_id, captures, .. } if dst == getter_v && captures.is_empty() => {
+                    getter_fn_id = .Some(fn_id)
+                },
+                _ => {},
+            }
+        }
+    }
+    if !obj_is_fresh_new || !key_is_str || !is_setter_false { return false }
+    let gfid = match getter_fn_id {
+        .Some(id) => id,
+        .None => return false,
+    }
+    for blk in f_acc.blocks {
+        for binst in blk.insts {
+            match binst {
+                .IntrinsicCall { intrinsic_id, args, .. }
+                    if intrinsic_id == 0x1000Fu32 && args.len() == 4u64 && args[0] == ns_obj => {
+                    if args[1] == ns_obj || args[2] == ns_obj || args[3] == ns_obj { return false }
+                },
+                .ModuleSet { val, .. } if val == ns_obj => {},
+                .RcFree { src } if src == ns_obj => {},
+                other => {
+                    let uses: Vec<u64> = []
+                    ssa_inst_uses(other, mut uses)
+                    for u in uses {
+                        if u == ns_obj { return false }
+                    }
+                },
+            }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(blk.term, mut tuses)
+        for u in tuses {
+            if u == ns_obj { return false }
+        }
+    }
+    for gf in m.functions {
+        if gf.id == gfid {
+            if gf.blocks.len() != 1u64 || !gf.blocks[0].params.is_empty() || gf.blocks[0].insts.len() != 1u64 {
+                return false
+            }
+            let mg_dst = match gf.blocks[0].insts[0] {
+                .ModuleGet { dst, .. } => dst,
+                _ => return false,
+            }
+            return match gf.blocks[0].term {
+                .Ret { val: .Some(rv) } => rv == mg_dst,
+                _ => false,
+            }
+        }
+    }
+    false
+}
+
+priv fn opt_col_has_user_accessor(m: SsaModule) -> bool {
     for f_acc in m.functions {
         for blk in f_acc.blocks {
             for inst in blk.insts {
                 if inst is .IntrinsicCall { intrinsic_id, .. } && intrinsic_id == 0x1000Fu32 {
-                    return false
+                    if !opt_col_is_compiler_ns_getter_accessor(m, f_acc, inst) {
+                        return true
+                    }
                 }
             }
         }
     }
+    false
+}
+
+priv fn opt_col_array_proto_safe(m: SsaModule, mg: OptColModGlobals) -> bool {
+    if !opt_col_global_is_stable(mg, "Array") || !opt_col_global_is_stable(mg, "Object") {
+        return false
+    }
+    // Track user-defined JS getters/setters (`define_accessor`, 0x1000F) separately
+    // from compiler-generated ES-module namespace getters (`__jam_mod_init` calling
+    // 1-inst `[ModuleGet, Ret]` thunks) so ES modules keep arena object-graph & array
+    // optimizations while `obj[k]` Object.keys relaxation still rejects user accessors.
+    let has_user_accessor = opt_col_has_user_accessor(m)
     for f in m.functions {
         let strs: Map<u64, str> = Map.new()
         let safe_prim_keys: Set<u64> = Set.new()
@@ -1877,7 +1959,7 @@ priv fn opt_col_array_proto_safe(m: SsaModule, mg: OptColModGlobals) -> bool {
                                     // (ToPropertyKey never invokes user code). Track separately from
                                     // safe_prim_keys so writes/deletes still reject it.
                                     obj_keys_elems.insert(dst)
-                                } else if obj_keys_elems.contains(key) && opt_col_val_only_safe_ro_uses(m, f, dst) {
+                                } else if !has_user_accessor && obj_keys_elems.contains(key) && opt_col_val_only_safe_ro_uses(m, f, dst) {
                                     // Reading a string key from Object.keys(...) cannot invoke ToPropertyKey,
                                     // and `dst` (and all aliases) is never coerced/mutated/called/escaped.
                                 } else if !safe_prim_keys.contains(key) {
@@ -4515,7 +4597,7 @@ priv fn opt_col_try_lower_obj_spread(
     mut stats: OptCollectionsStats,
 ) -> Option<OptColRewrite> {
     if m.ic_site_count == 0u32 { return .None }
-    if !opt_col_array_proto_safe(m, mg) || mg.has_eval || mg.has_dyn_global_set {
+    if !opt_col_array_proto_safe(m, mg) || opt_col_has_user_accessor(m) || mg.has_eval || mg.has_dyn_global_set {
         return .None
     }
     let target = args[0]
